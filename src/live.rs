@@ -1420,19 +1420,23 @@ impl App {
                 .unwrap_or(Value::Null);
             // sessions /clear moved away are read too; the cache misses them from the day of the first move on
             let (first, moved) = crate::usage::moved(&crate::sweep::folder());
-            let st = match first {
-                Some(f) => crate::usage::trim(&st, f - 1),
-                None => st,
-            };
-            let after = st["lastComputedDate"]
-                .as_str()
-                .and_then(crate::usage::day_of)
-                .unwrap_or(today - 1)
-                .min(today - 1);
             let mut roots = vec![std::path::PathBuf::from(format!("{dir}/projects"))];
-            roots.extend(moved);
-            let lv = crate::usage::live(&roots, after, tz);
-            let all = crate::usage::merge(&st, &lv, today);
+            let all = match first {
+                Some(f) => {
+                    roots.extend(moved.iter().cloned());
+                    let keep = std::path::PathBuf::from(crate::sys::cfgfile("stats-counted.json"));
+                    crate::usage::counted(&st, &roots, &moved, f, &keep, today, tz)
+                }
+                None => {
+                    let after = st["lastComputedDate"]
+                        .as_str()
+                        .and_then(crate::usage::day_of)
+                        .unwrap_or(today - 1)
+                        .min(today - 1);
+                    let lv = crate::usage::live(&roots, after, today, tz);
+                    crate::usage::merge(&st, &lv, today)
+                }
+            };
             if let Some(k) = &mut self.pk {
                 k.st = all;
             }
