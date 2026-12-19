@@ -1,0 +1,619 @@
+//! The chat body: turns the app's blocks into wrapped, styled lines and groups runs of read-only tools.
+
+use crate::*;
+
+pub(crate) fn hid(a: &App, i: usize, b: &B) -> bool {
+    match b {
+        B::Th(s) => s.trim().is_empty() && a.streaming() != Some(i),
+        B::Ask(k) => matches!(k.ans, Some('y') | Some('a')),
+        B::Tl(t) => t.nm == "askuserquestion",
+        _ => false,
+    }
+}
+
+pub(crate) fn gok(b: &B) -> bool {
+    matches!(b, B::Tl(t) if matches!(t.k, Tk::Read | Tk::Grep | Tk::Web | Tk::Oth) && t.st != St::Err && t.nm != "askuserquestion")
+}
+
+pub(crate) fn groups(a: &App) -> Vec<Option<(usize, Vec<usize>)>> {
+    let n = a.bs.len();
+    let mut g: Vec<Option<(usize, Vec<usize>)>> = (0..n).map(|_| None).collect();
+    if a.open {
+        return g;
+    }
+    let mut i = 0;
+    while i < n {
+        if !gok(&a.bs[i]) {
+            i += 1;
+            continue;
+        }
+        let mut m = vec![i];
+        let mut j = i + 1;
+        while j < n {
+            if gok(&a.bs[j]) {
+                m.push(j);
+            } else if !hid(a, j, &a.bs[j]) {
+                break;
+            }
+            j += 1;
+        }
+        if m.len() >= 2 {
+            for &x in &m {
+                g[x] = Some((i, vec![]));
+            }
+            g[i] = Some((i, m));
+        }
+        i = j;
+    }
+    g
+}
+
+pub(crate) fn gline(a: &App, ix: &[usize], w: usize) -> Vec<Line<'static>> {
+    let ts: Vec<&noname::Tool> = ix
+        .iter()
+        .filter_map(|&i| {
+            if let B::Tl(t) = &a.bs[i] {
+                Some(t)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let run = ts.iter().any(|t| t.st == St::Run);
+    let cnt = |k: Tk| ts.iter().filter(|t| t.k == k).count();
+    let mut rd: Vec<&str> = ts
+        .iter()
+        .filter(|t| t.k == Tk::Read)
+        .map(|t| t.a.as_str())
+        .collect();
+    rd.sort();
+    rd.dedup();
+    let parts: [(usize, [&str; 2], &str, &str); 5] = [
+        (cnt(Tk::Bash), ["ran", "running"], "command", "commands"),
+        (rd.len(), ["read", "reading"], "file", "files"),
+        (
+            cnt(Tk::Grep),
+            ["searched for", "searching for"],
+            "pattern",
+            "patterns",
+        ),
+        (cnt(Tk::Web), ["fetched", "fetching"], "page", "pages"),
+        (cnt(Tk::Oth), ["called", "calling"], "tool", "tools"),
+    ];
+    let sd = ix[0] as u64 * 7 + 3;
+    let mut l = vec![pad(2)];
+    if run {
+        l.extend(noise(1, a.t, sd, &gd()));
+    } else {
+        let (c, col) = sy(ts.last().map(|t| t.k).unwrap_or(Tk::Oth));
+        l.push(Span::styled(c, st(col).bold()));
+    }
+    l.push(pad(1));
+    let mut first = true;
+    for (n, vb, one, many) in parts {
+        if n == 0 {
+            continue;
+        }
+        if !first {
+            l.push(Span::styled(", ", st(MU())));
+        }
+        let v = vb[run as usize];
+        let v = if first {
+            format!("{}{}", v[..1].to_uppercase(), &v[1..])
+        } else {
+            v.to_string()
+        };
+        first = false;
+        l.push(Span::styled(format!("{v} "), st(MU())));
+        l.push(Span::styled(n.to_string(), st(FG()).bold()));
+        l.push(Span::styled(
+            format!(" {}", if n == 1 { one } else { many }),
+            st(MU()),
+        ));
+    }
+    let t0 = ts
+        .iter()
+        .map(|t| t.t0)
+        .filter(|&x| x > 0)
+        .min()
+        .unwrap_or(0);
+    let r = if run {
+        let mut r = noise(6, a.t, sd + 1, &gd());
+        r.push(Span::styled(
+            format!("  {:.1}s", a.t.saturating_sub(t0) as f32 / 30.0),
+            st(FA()),
+        ));
+        r
+    } else {
+        vec![]
+    };
+    let mut v = vec![lr(l, r, w)];
+    if run && let Some(t) = ts.iter().rev().find(|t| t.st == St::Run) {
+        let (c, _) = sy(t.k);
+        let mut s = t.a.clone();
+        let mx = w.saturating_sub(10);
+        if s.chars().count() > mx {
+            s = s.chars().take(mx.saturating_sub(1)).collect::<String>() + "~";
+        }
+        v.push(Line::from(vec![
+            pad(4),
+            Span::styled(format!("{c} "), st(FA())),
+            Span::styled(s, st(FA())),
+        ]));
+    }
+    v
+}
+
+pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
+    LK.with(|l| l.borrow_mut().clear());
+    let m = mdt();
+    let mut v: Vec<Line<'static>> = vec![];
+    let mut pk = 0u8;
+    let mut tl0 = 0usize;
+    let lu = a.bs.iter().rposition(|b| matches!(b, B::U(..)));
+    let fly = a.ts > 0 && a.hist.last().is_some_and(|h| !h.starts_with('/'));
+    let gs = groups(a);
+    for (i, b) in a.bs.iter().enumerate() {
+        if hid(a, i, b) {
+            continue;
+        }
+        if let Some((s0, ix)) = &gs[i] {
+            if *s0 != i {
+                continue;
+            }
+            if !v.is_empty() && (pk != 4 || v.len() > tl0 + 1) {
+                v.push(Line::default());
+            }
+            pk = 4;
+            tl0 = v.len();
+            v.extend(gline(a, ix, w));
+            continue;
+        }
+        let k = match b {
+            B::U(..) => 1,
+            B::T(_) => 2,
+            B::Th(_) => 3,
+            B::Tl(_) => 4,
+            B::Ask(_) => 7,
+            B::Sys(_) | B::Qa(..) => 5,
+            B::Rc(..) => 6,
+        };
+        if !v.is_empty() && k != 6 && (k != pk || k == 1 || k == 2 || (k == 4 && v.len() > tl0 + 1))
+        {
+            v.push(Line::default());
+            if k == 1 {
+                v.push(Line::default());
+            }
+        }
+        pk = k;
+        tl0 = v.len();
+        match b {
+            B::U(s, _) => {
+                let s = &*if s.contains('\u{2060}') {
+                    std::borrow::Cow::Owned(s.replace('\u{2060}', ""))
+                } else {
+                    std::borrow::Cow::Borrowed(s.as_str())
+                };
+                let el = if fly && lu == Some(i) {
+                    a.t.saturating_sub(a.ts) * 3
+                } else {
+                    u64::MAX / 2
+                };
+                for (j, l) in wrap(s, w - 4).into_iter().enumerate() {
+                    let mut sp = vec![Span::styled(
+                        if j == 0 { "> " } else { "  " },
+                        st(LI()).bold(),
+                    )];
+                    sp.extend(decode(
+                        &l,
+                        el.saturating_sub(j as u64 * 30),
+                        a.t,
+                        300 + j as u64,
+                        st(WH()).bold(),
+                        &gd(),
+                    ));
+                    v.push(Line::from(sp));
+                }
+            }
+            B::Th(s) if s.trim().is_empty() => {
+                let mut sp = vec![pad(2), Span::styled("~ ", st(FA()))];
+                sp.extend(noise(6, a.t, i as u64, &gd()));
+                sp.push(Span::styled("  thinking", st(FA())));
+                v.push(Line::from(sp));
+            }
+            B::Th(s) => {
+                let ls = wrap(s, w - 6);
+                let n = if a.open || a.streaming() == Some(i) {
+                    ls.len()
+                } else {
+                    1
+                };
+                for (j, l) in ls.iter().take(n).enumerate() {
+                    let mut sp = vec![
+                        pad(2),
+                        Span::styled(if j == 0 { "~ " } else { "  " }, st(FA())),
+                        Span::styled(l.clone(), st(MU()).italic()),
+                    ];
+                    if j == n - 1 && n < ls.len() {
+                        sp.push(Span::styled(" ...", st(FA())));
+                    }
+                    v.push(Line::from(sp));
+                }
+                if a.streaming() == Some(i) {
+                    tail_nz(&mut v, a, i as u64);
+                }
+            }
+            B::T(s) => {
+                for l in md(s, w - 2, &m) {
+                    let mut sp = vec![pad(2)];
+                    sp.extend(l.spans);
+                    v.push(Line::from(sp));
+                }
+                if a.streaming() == Some(i) {
+                    tail_nz(&mut v, a, i as u64);
+                }
+            }
+            B::Tl(t) => {
+                let (c, col) = sy(t.k);
+                let sd = i as u64 * 7 + 3;
+                let ea = if t.t0 > 0 {
+                    a.t.saturating_sub(t.t0)
+                } else {
+                    a.t
+                };
+                let ef = if t.t0 > 0 {
+                    a.t.saturating_sub(t.t1)
+                } else {
+                    a.t
+                };
+                let mut l = vec![pad(2)];
+                if t.st == St::Run {
+                    l.extend(noise(1, a.t, sd, &gd()));
+                } else {
+                    let cc = if t.st == St::Err { RD() } else { col };
+                    l.push(Span::styled(
+                        if t.st == St::Err { "x" } else { c }.to_string(),
+                        st(cc).bold(),
+                    ));
+                }
+                l.push(pad(1));
+                l.push(Span::styled(format!("{:<6} ", t.nm), st(MU())));
+                l.extend(decode(&t.a, ea, a.t, sd, st(FG()), &gd()));
+                let r = if t.st == St::Run {
+                    let mut r = noise(6, a.t, sd + 1, &gd());
+                    r.push(Span::styled(format!("  {:.1}s", a.secs(t)), st(FA())));
+                    r
+                } else if t.st == St::Err {
+                    vec![Span::styled(t.sum.clone(), st(RD()))]
+                } else if t.k == Tk::Edit {
+                    let (ad, de) = t.sum.split_once(' ').unwrap_or((&t.sum, ""));
+                    let mut r = decode(ad, ef, a.t, sd, st(GR()), &gd());
+                    r.push(pad(1));
+                    r.extend(decode(
+                        de,
+                        ef.saturating_sub(2),
+                        a.t,
+                        sd + 5,
+                        st(RD()),
+                        &gd(),
+                    ));
+                    r
+                } else if t.k == Tk::Bash && !a.open {
+                    let n = t.body.len();
+                    let s = if n == 0 {
+                        "no output".to_string()
+                    } else if n == 1 {
+                        "1 line".into()
+                    } else {
+                        format!("{n} lines")
+                    };
+                    decode(&s, ef, a.t, sd, st(FA()), &gd())
+                } else {
+                    decode(&t.sum, ef, a.t, sd, st(FA()), &gd())
+                };
+                let line = lr(l, r, w);
+                if matches!(t.k, Tk::Read | Tk::Edit) && !t.a.is_empty() {
+                    link(
+                        v.len(),
+                        11,
+                        unicode_width::UnicodeWidthStr::width(t.a.as_str())
+                            .min(w.saturating_sub(12)),
+                        &t.a,
+                    );
+                }
+                if t.st == St::Err {
+                    let el = a.t.saturating_sub(t.t1);
+                    let mut sp: Vec<Span<'static>> = line
+                        .spans
+                        .into_iter()
+                        .map(|x| {
+                            if x.style.fg == Some(FG()) || x.style.fg == Some(MU()) {
+                                Span::styled(x.content, st(RD()))
+                            } else {
+                                x
+                            }
+                        })
+                        .collect();
+                    sp = glitch(sp, el, a.t);
+                    v.push(Line::from(sp));
+                } else {
+                    v.push(line);
+                }
+                if t.k == Tk::Task && t.st == St::Run && !a.open {
+                    let ps: Vec<&String> = t
+                        .body
+                        .iter()
+                        .filter_map(|l| if let Ln::P(x) = l { Some(x) } else { None })
+                        .collect();
+                    if ps.len() > 3 {
+                        v.push(Line::from(vec![
+                            pad(4),
+                            Span::styled("| ", st(FA())),
+                            Span::styled(
+                                format!("+{} more tool uses", ps.len() - 3),
+                                st(FA()).italic(),
+                            ),
+                        ]));
+                    }
+                    for x in ps
+                        .iter()
+                        .rev()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                    {
+                        let mut x = (*x).clone();
+                        if x.chars().count() > w.saturating_sub(10) {
+                            x = x.chars().take(w.saturating_sub(11)).collect::<String>() + "~";
+                        }
+                        v.push(Line::from(vec![
+                            pad(4),
+                            Span::styled("| ", st(FA())),
+                            Span::styled(x, st(FA())),
+                        ]));
+                    }
+                }
+                if t.k == Tk::Bash && t.st == St::Ok && !a.open && !t.body.is_empty() {
+                    let n = t.body.len();
+                    let k = if n > 5 { 4 } else { n };
+                    if n > k {
+                        v.push(Line::from(vec![
+                            pad(4),
+                            Span::styled("| ", st(FA())),
+                            Span::styled(format!("+{} lines · ctrl+o", n - k), st(FA()).italic()),
+                        ]));
+                    }
+                    for ln in &t.body[n - k..] {
+                        if let Ln::P(x) = ln {
+                            let mut x = x.clone();
+                            if x.chars().count() > w.saturating_sub(8) {
+                                x = x.chars().take(w.saturating_sub(9)).collect::<String>() + "~";
+                            }
+                            let c = if x.contains("FAIL")
+                                || (x.contains("failed") && !x.contains(" 0 failed"))
+                                || x.starts_with("error")
+                            {
+                                RD()
+                            } else {
+                                MU()
+                            };
+                            v.push(Line::from(vec![
+                                pad(4),
+                                Span::styled("| ", st(FA())),
+                                Span::styled(x, st(c)),
+                            ]));
+                        }
+                    }
+                }
+                let show = t.st != St::Run && (t.k == Tk::Edit || t.st == St::Err || a.open);
+                let auto = t.k == Tk::Edit || t.st == St::Err;
+                let base = if auto {
+                    if t.t0 > 0 { t.t1 } else { 0 }
+                } else {
+                    a.to
+                };
+                let kk = if auto && a.open {
+                    usize::MAX
+                } else {
+                    a.t.saturating_sub(base) as usize + 1
+                };
+                if show {
+                    let el = a.t.saturating_sub(base);
+                    let nd = t.body.iter().filter(|x| matches!(x, Ln::D(..))).count() as u64;
+                    let fx = t.k == Tk::Edit && !a.open;
+                    let (mut jd, mut ja) = (0u64, 0u64);
+                    for ln in t.body.iter().take(if fx { usize::MAX } else { kk }) {
+                        let (n, s, c, mk) = match ln {
+                            Ln::P(s) => (
+                                String::new(),
+                                s.clone(),
+                                if s.contains("FAIL") || s.contains("failed") {
+                                    RD()
+                                } else {
+                                    MU()
+                                },
+                                ' ',
+                            ),
+                            Ln::A(n, s) => (fnum(*n), s.clone(), GR(), '+'),
+                            Ln::D(n, s) => (fnum(*n), s.clone(), RD(), '-'),
+                            Ln::C(n, s) => (fnum(*n), s.clone(), FA(), ' '),
+                        };
+                        let mut s = s;
+                        if s.chars().count() > w.saturating_sub(14) {
+                            s = s.chars().take(w.saturating_sub(15)).collect::<String>() + "~";
+                        }
+                        if t.k == Tk::Grep
+                            && let Ln::P(x) = ln
+                        {
+                            let tok = x.split_whitespace().next().unwrap_or("");
+                            let fp = tok.split(':').next().unwrap_or("");
+                            if !fp.is_empty() && std::path::Path::new(fp).is_file() {
+                                let tg = tok
+                                    .trim_end_matches(':')
+                                    .split(':')
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                                    .join(":");
+                                link(v.len(), 12, tok.chars().count(), &tg);
+                            }
+                        }
+                        let mut sp = vec![
+                            pad(4),
+                            Span::styled("| ", st(FA())),
+                            Span::styled(format!("{n:>3} "), st(FA())),
+                        ];
+                        match ln {
+                            Ln::D(..) if fx => {
+                                let ts = nd + 5 + jd;
+                                jd += 1;
+                                if el < jd {
+                                    continue;
+                                }
+                                let (col, md) = if el < ts {
+                                    (RD(), Modifier::empty())
+                                } else {
+                                    let f = ((el - ts) as f32 / 10.0).min(1.0);
+                                    (
+                                        grad(&[RD(), grad(&[RD(), BASE()], 0.5)], f),
+                                        Modifier::CROSSED_OUT,
+                                    )
+                                };
+                                sp.push(Span::styled("- ", st(col)));
+                                sp.push(Span::styled(s, st(col).add_modifier(md)));
+                            }
+                            Ln::A(..) if fx => {
+                                let sa = if nd > 0 { nd + 7 } else { 0 } + ja * 2;
+                                ja += 1;
+                                if el < sa {
+                                    continue;
+                                }
+                                let nc = ((el - sa) * 6) as usize;
+                                let cs: Vec<char> = s.chars().collect();
+                                sp.push(Span::styled("+ ", st(GR())));
+                                if nc >= cs.len() {
+                                    sp.push(Span::styled(s, st(GR())));
+                                } else {
+                                    sp.push(Span::styled(
+                                        cs[..nc].iter().collect::<String>(),
+                                        st(GR()),
+                                    ));
+                                    sp.push(Span::styled(cs[nc].to_string(), st(WH()).bold()));
+                                }
+                            }
+                            _ => {
+                                sp.push(Span::styled(format!("{mk} "), st(c)));
+                                sp.push(Span::styled(s, st(c)));
+                            }
+                        }
+                        v.push(Line::from(sp));
+                    }
+                    pk = 0;
+                }
+            }
+            B::Ask(k) => match k.ans {
+                None => {
+                    let iw = w.min(64) - 4;
+                    let pc = grad(&[PK(), grad(&[PK(), BASE()], 0.75)], pulse(a.t, 60.0));
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled("+- ", st(pc)),
+                        Span::styled("permission", st(PK()).bold()),
+                        Span::styled(format!(" {}+", "-".repeat(iw.saturating_sub(13))), st(pc)),
+                    ]));
+                    let row = |sp: Vec<Span<'static>>| {
+                        let n = sw(&sp);
+                        let mut x = vec![pad(2), Span::styled("| ", st(pc))];
+                        x.extend(sp);
+                        x.push(pad(iw.saturating_sub(n + 1)));
+                        x.push(Span::styled("|", st(pc)));
+                        Line::from(x)
+                    };
+                    v.push(row(vec![]));
+                    v.push(row(vec![Span::styled(k.cmd.clone(), st(WH()).bold())]));
+                    v.push(row(vec![]));
+                    v.push(row(vec![
+                        Span::styled("[y]", st(GR()).bold()),
+                        Span::styled(" allow   ", st(FG())),
+                        Span::styled("[n]", st(RD()).bold()),
+                        Span::styled(" deny   ", st(FG())),
+                        Span::styled("[a]", st(LI()).bold()),
+                        Span::styled(" always allow", st(FG())),
+                    ]));
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled(format!("+{}+", "-".repeat(iw)), st(pc)),
+                    ]));
+                }
+                Some(c) => {
+                    let (t, col) = if c == 'n' {
+                        ("denied", RD())
+                    } else {
+                        ("allowed", GR())
+                    };
+                    v.push(lr(
+                        vec![
+                            pad(2),
+                            Span::styled("! ", st(PK()).bold()),
+                            Span::styled(format!("{:<6}", "ask"), st(MU())),
+                            Span::styled(k.cmd.clone(), st(FG())),
+                        ],
+                        vec![Span::styled(t, st(col))],
+                        w,
+                    ));
+                }
+            },
+            B::Qa(q, r) => {
+                v.push(Line::from(vec![
+                    pad(2),
+                    Span::styled("? ", st(CY()).bold()),
+                    Span::styled(q.clone(), st(MU())),
+                ]));
+                v.push(Line::from(vec![pad(4), Span::styled(r.clone(), st(WH()))]));
+            }
+            B::Rc(x, t0) => {
+                let el = a.t.saturating_sub(*t0) * 2;
+                let mut sp = vec![pad(2)];
+                sp.extend(decode(x, el, a.t, i as u64 + 900, st(FA()), &gd()));
+                v.push(Line::from(sp));
+            }
+            B::Sys(s) => v.push(Line::from(vec![
+                pad(2),
+                Span::styled("- ", st(FA())),
+                Span::styled(s.clone(), st(MU())),
+            ])),
+        }
+    }
+    if a.busy
+        && a.ask.is_none()
+        && a.streaming().is_none()
+        && !matches!(a.bs.last(), Some(B::Tl(t)) if t.st == St::Run)
+    {
+        v.push(Line::default());
+        let mut sp = vec![pad(2)];
+        sp.extend(noise(8, a.t, 99, &gd()));
+        match &a.retry {
+            Some((m, until)) => {
+                let s = until.saturating_sub(a.t) as f32 / 30.0;
+                sp.push(Span::styled(
+                    format!(
+                        "  retrying{}  ",
+                        if s >= 0.5 {
+                            format!(" in {s:.0}s")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    st(PE()),
+                ));
+                sp.push(Span::styled(m.clone(), st(FA())));
+            }
+            None => sp.push(Span::styled(
+                format!("  thinking  {:.1}s", a.turn_secs()),
+                st(FA()),
+            )),
+        }
+        v.push(Line::from(sp));
+    }
+    v
+}
