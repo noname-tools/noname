@@ -1,0 +1,131 @@
+//! HTTP through the system `curl`, like the self-updater, so noname needs no TLS stack.
+//! URL, headers and body go to curl as a config on stdin: API keys never show up in the
+//! process list or on disk.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+/// The running request, so another thread can kill it to stop a turn.
+pub(crate) type Running = Arc<Mutex<Option<Child>>>;
+
+/// A string as a double-quoted curl config value.
+fn q(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The curl config for one request.
+pub(crate) fn config(url: &str, headers: &[(String, String)], body: Option<&Value>) -> String {
+    let mut c = format!("url = {}\nsilent\nshow-error\nno-buffer\n", q(url));
+    for (k, v) in headers {
+        c.push_str(&format!("header = {}\n", q(&format!("{k}: {v}"))));
+    }
+    if let Some(b) = body {
+        c.push_str("header = \"Content-Type: application/json\"\n");
+        c.push_str(&format!("data-binary = {}\n", q(&b.to_string())));
+    }
+    c
+}
+
+fn spawn(cfg: String) -> Result<Child, String> {
+    let curl = crate::sys::systool("curl").ok_or("the native engine needs curl")?;
+    let mut cmd = Command::new(curl);
+    cmd.args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::live::guard_pub(&mut cmd);
+    let mut ch = cmd
+        .spawn()
+        // lint-allow(flattened-error): the message is shown in the chat, which takes text
+        .map_err(|e| format!("curl failed to start: {e}"))?;
+    crate::live::track_child(&ch);
+    let mut si = ch.stdin.take().ok_or("curl has no stdin")?;
+    si.write_all(cfg.as_bytes())
+        // lint-allow(flattened-error): the message is shown in the chat, which takes text
+        .map_err(|e| format!("curl did not take the request: {e}"))?;
+    Ok(ch)
+}
+
+fn finish(ch: &mut Child) -> Result<(), String> {
+    crate::live::untrack_pid(ch.id() as i32);
+    // lint-allow(flattened-error): the message is shown in the chat, which takes text
+    let st = ch.wait().map_err(|e| format!("curl: {e}"))?;
+    if st.success() {
+        return Ok(());
+    }
+    let mut e = String::new();
+    if let Some(er) = ch.stderr.as_mut() {
+        let _ = er.read_to_string(&mut e);
+    }
+    Err(match e.trim() {
+        "" => format!("request failed ({st})"),
+        m => m.lines().last().unwrap_or(m).to_string(),
+    })
+}
+
+/// POSTs `body` and calls `line` for every line of the answer as it streams in.
+/// `run` holds curl while it runs; killing it ends the stream early.
+///
+/// # Errors
+///
+/// Returns why the request failed: no curl, no connection, an error status.
+pub(crate) fn stream(
+    url: &str,
+    headers: &[(String, String)],
+    body: &Value,
+    run: &Running,
+    mut line: impl FnMut(&str),
+) -> Result<(), String> {
+    let mut ch = spawn(config(url, headers, Some(body)))?;
+    let out = ch.stdout.take().ok_or("curl has no stdout")?;
+    if let Ok(mut r) = run.lock() {
+        *r = Some(ch);
+    }
+    for l in BufReader::new(out).lines() {
+        // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
+        let Ok(l) = l else { break };
+        line(&l);
+    }
+    let ch = run.lock().ok().and_then(|mut r| r.take());
+    match ch {
+        Some(mut ch) => finish(&mut ch),
+        None => Err("stopped".into()),
+    }
+}
+
+/// GETs `url` and returns the body.
+///
+/// # Errors
+///
+/// Returns why the request failed.
+pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, String> {
+    let mut ch = spawn(config(url, headers, None))?;
+    let mut s = String::new();
+    if let Some(o) = ch.stdout.as_mut() {
+        o.read_to_string(&mut s)
+            // lint-allow(flattened-error): the message is shown in the chat, which takes text
+            .map_err(|e| format!("curl output: {e}"))?;
+    }
+    finish(&mut ch)?;
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_quotes_everything() {
+        let c = config(
+            "https://x/v1",
+            &[("Authorization".into(), "Bearer a\"b".into())],
+            Some(&serde_json::json!({"t": "line\nwith \\ and \""})),
+        );
+        assert!(c.contains("url = \"https://x/v1\"\n"));
+        assert!(c.contains("header = \"Authorization: Bearer a\\\"b\"\n"));
+        assert!(c.contains(r#"data-binary = "{\"t\":\"line\\nwith \\\\ and \\\"\"}""#));
+    }
+}

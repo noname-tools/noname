@@ -1375,6 +1375,10 @@ impl App {
             self.lanswer(c);
             return;
         }
+        if self.en.is_some() {
+            self.eanswer(c);
+            return;
+        }
         let Some(i) = self.ask.take() else { return };
         if let Some(B::Ask(a)) = self.bs.get_mut(i) {
             a.ans = Some(c);
@@ -3937,7 +3941,6 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let eng = engine_name(&args, std::env::var("NONAME_ENGINE").ok());
-    let cx = eng.is_some();
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
         live::setcodemode(/* on = */ true);
     }
@@ -3954,12 +3957,19 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         .filter(|x| {
             !matches!(
                 x.as_str(),
-                "--codex" | "--opencode" | "--agy" | "--antigravity" | "--codemode" | "--code-mode"
+                "--native"
+                    | "--codex"
+                    | "--opencode"
+                    | "--agy"
+                    | "--antigravity"
+                    | "--codemode"
+                    | "--code-mode"
             )
         })
         .collect();
     let solo = args.first().is_some_and(|x| x == "code");
-    let env = pick_env(asked, std::env::var("NONAME_ENV").ok(), solo, cx)?;
+    let env = pick_env(asked, std::env::var("NONAME_ENV").ok(), solo);
+    let mut envdir = None;
     if let Some(e) = env {
         // only plain names, so the value can never walk out of the envs folder
         if e.is_empty()
@@ -3977,8 +3987,12 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                 "environment {e}: no {d}/.claude folder (put its skills in {d}/.claude/skills)"
             )));
         }
-        // claude loads .claude/skills from every --add-dir folder, so the env's skills come along
-        args.push(format!("--add-dir={d}"));
+        // claude loads .claude/skills from every --add-dir folder, so the env's skills come along;
+        // the other engines get them through Engine::set_env
+        if eng.is_none() {
+            args.push(format!("--add-dir={d}"));
+        }
+        envdir = Some(std::path::PathBuf::from(d));
         ENV.get_or_init(|| e);
     }
     let mut a = if solo {
@@ -3986,8 +4000,9 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     } else if std::env::var("NONAME_MOCK").is_ok() {
         App::new()
     } else if let Some(n) = eng {
-        let e = engine::by_name(n, args)
+        let mut e = engine::by_name(n, args)
             .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
+        e.set_env(envdir.into_iter().collect());
         App::with_engine(e)?
     } else {
         App::live(args)?
@@ -4935,12 +4950,14 @@ fn take_env(
     Ok((env, out))
 }
 
-/// The engine asked for with `--codex`, `--opencode` or `--agy` (`--antigravity`), else by
-/// `NONAME_ENGINE`; `None` means Claude. opencode wins over agy, and both over codex.
+/// The engine asked for with `--native`, `--codex`, `--opencode` or `--agy` (`--antigravity`),
+/// else by `NONAME_ENGINE`; `None` means Claude. In that order, the first one wins.
 fn engine_name(args: &[String], env: Option<String>) -> Option<&'static str> {
     let has = |f: &[&str]| args.iter().any(|x| f.contains(&x.as_str()));
     let env = env.unwrap_or_default();
-    if has(&["--opencode"]) || env == "opencode" {
+    if has(&["--native"]) || env == "native" {
+        Some("native")
+    } else if has(&["--opencode"]) || env == "opencode" {
         Some("opencode")
     } else if has(&["--agy", "--antigravity"]) || env == "agy" || env == "antigravity" {
         Some("agy")
@@ -4952,29 +4969,12 @@ fn engine_name(args: &[String], env: Option<String>) -> Option<&'static str> {
 }
 
 /// The environment to start in: the asked one, else `fallback` (NONAME_ENV).
-/// The code view never uses one, and other engines ignore NONAME_ENV.
-///
-/// # Errors
-///
-/// Returns an error when an environment is asked for with an engine other than claude.
-fn pick_env(
-    asked: Option<String>,
-    fallback: Option<String>,
-    solo: bool,
-    other: bool,
-) -> io::Result<Option<String>> {
+/// The code view never uses one.
+fn pick_env(asked: Option<String>, fallback: Option<String>, solo: bool) -> Option<String> {
     if solo {
-        return Ok(None);
+        return None;
     }
-    if other {
-        return match asked {
-            Some(e) => Err(io::Error::other(format!(
-                "environment {e}: environments need the claude engine"
-            ))),
-            None => Ok(None),
-        };
-    }
-    Ok(asked.or(fallback.filter(|x| !x.is_empty())))
+    asked.or(fallback.filter(|x| !x.is_empty()))
 }
 
 fn editor(s: &str) -> Option<String> {
@@ -5995,16 +5995,12 @@ mod fix_tests {
     }
 
     #[test]
-    fn env_is_picked_only_for_claude_chats() {
+    fn env_is_picked_for_every_chat_but_not_the_code_view() {
         let s = |x: &str| Some(x.to_string());
-        let p = |a, f, solo, other| pick_env(a, f, solo, other).expect("valid env");
-        assert_eq!(p(None, s("video"), false, false), s("video"));
-        assert_eq!(p(s("design"), s("video"), false, false), s("design"));
-        assert_eq!(p(None, s(""), false, false), None);
-        assert_eq!(p(s("design"), s("video"), true, false), None);
-        assert_eq!(p(None, s("video"), true, true), None);
-        assert_eq!(p(None, s("video"), false, true), None);
-        assert!(pick_env(s("design"), None, false, true).is_err());
+        assert_eq!(pick_env(None, s("video"), false), s("video"));
+        assert_eq!(pick_env(s("design"), s("video"), false), s("design"));
+        assert_eq!(pick_env(None, s(""), false), None);
+        assert_eq!(pick_env(s("design"), s("video"), true), None);
     }
 
     #[test]

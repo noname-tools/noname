@@ -71,6 +71,10 @@ pub(crate) struct Cli<P: Proto> {
     pub(crate) args: Vec<String>,
     ch: Option<Child>,
     rx: Option<Receiver<Value>>,
+    /// Environment folders with skills, announced in the first message of a session.
+    env: Vec<std::path::PathBuf>,
+    /// Whether this session's first message went out with the skills.
+    primed: bool,
 }
 
 impl<P: Proto> Cli<P> {
@@ -99,6 +103,8 @@ impl<P: Proto> Cli<P> {
             args: rest,
             ch: None,
             rx: None,
+            env: vec![],
+            primed: false,
         }
     }
 
@@ -145,6 +151,18 @@ impl<P: Proto> Engine for Cli<P> {
 
     fn send(&mut self, p: &Prompt) -> Result<(), String> {
         self.p.begin();
+        // the CLIs have no flag for extra skill folders, so a new session hears about them first;
+        // a resumed one heard it when it began
+        let sk = super::skills(&self.env);
+        let fresh = self.tid.is_none() && !self.last;
+        let text;
+        let p = if !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/') {
+            text = format!("{}\n\n---\n\n{}", super::skill_text(&sk), p.text);
+            &Prompt { text: &text, ..*p }
+        } else {
+            p
+        };
+        self.primed = true;
         let (mut cmd, inp) = self.build(p);
         cmd.stdin(if inp.is_some() {
             Stdio::piped()
@@ -259,6 +277,7 @@ impl<P: Proto> Engine for Cli<P> {
         self.kill();
         self.tid = None;
         self.last = false;
+        self.primed = false;
     }
 
     fn resume(&mut self, id: &str) {
@@ -279,5 +298,83 @@ impl<P: Proto> Engine for Cli<P> {
 
     fn limits(&self) -> bool {
         self.p.limits()
+    }
+
+    fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {
+        self.env = dirs;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A CLI that is never installed; it remembers the prompts it was asked to send.
+    struct Fake(RefCell<Vec<String>>);
+
+    impl Proto for Fake {
+        const NAME: &'static str = "fake";
+
+        fn cfg_model(&self) -> String {
+            "fake".into()
+        }
+
+        fn build(&self, r: &Req) -> (Command, Option<String>) {
+            self.0.borrow_mut().push(r.p.text.to_string());
+            (Command::new("noname-test-no-such-program"), None)
+        }
+
+        fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
+            vec![]
+        }
+    }
+
+    fn send(c: &mut Cli<Fake>, text: &str) -> String {
+        let p = Prompt {
+            text,
+            imgs: &[],
+            mode: 0,
+            t: 0,
+        };
+        assert!(c.send(&p).unwrap_err().contains("not found"));
+        c.p.0.borrow().last().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_new_session_hears_about_the_environment_skills_once() {
+        let tmp = crate::scratch::Scratch::new("env");
+        let d = tmp.path().to_path_buf();
+        let s = d.join(".claude").join("skills").join("x");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(
+            s.join("SKILL.md"),
+            "name: xray\ndescription: See through.\n",
+        )
+        .unwrap();
+        let mut c = Cli::new(Fake(RefCell::new(vec![])), vec![]);
+        c.set_env(vec![d.clone()]);
+        let first = send(&mut c, "hi");
+        assert!(first.contains("- xray: See through.") && first.ends_with("\n\nhi"));
+        assert_eq!(send(&mut c, "again"), "again");
+        c.reset();
+        assert!(send(&mut c, "new").contains("xray"));
+        let mut r = Cli::new(Fake(RefCell::new(vec![])), vec!["-r".into(), "abc".into()]);
+        r.set_env(vec![d.clone()]);
+        assert_eq!(send(&mut r, "resumed"), "resumed");
+    }
+
+    #[test]
+    fn flags_are_read_and_the_rest_passes_through() {
+        let c = Cli::new(
+            Fake(RefCell::new(vec![])),
+            ["-c", "--model", "m1", "--effort", "high"]
+                .map(String::from)
+                .to_vec(),
+        );
+        assert!(c.last && c.tid.is_none());
+        assert_eq!(c.args, ["-m", "m1", "--effort", "high"]);
+        assert_eq!(c.model(), "m1");
     }
 }

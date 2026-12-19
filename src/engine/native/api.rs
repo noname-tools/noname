@@ -1,0 +1,377 @@
+//! Request bodies and streamed answers for the two wire formats. The history is kept in
+//! OpenAI's chat format and converted for Anthropic when sent.
+
+use serde_json::{Map, Value, json};
+
+use super::prov::Api;
+
+/// One tool call the model asked for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Ask {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// Arguments as the JSON text the model wrote.
+    pub(crate) args: String,
+}
+
+/// What one model call produced.
+#[derive(Debug, Default)]
+pub(crate) struct Step {
+    pub(crate) text: String,
+    pub(crate) think: String,
+    pub(crate) calls: Vec<Ask>,
+    pub(crate) tok: u64,
+    /// An error the provider sent instead of an answer.
+    pub(crate) err: Option<String>,
+    /// Lines that were not server-sent events, kept to explain an error body.
+    raw: String,
+}
+
+/// A piece of the answer as it streams in.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Piece {
+    Text(String),
+    Think(String),
+}
+
+/// The URL path for a chat request.
+pub(crate) fn path(api: Api) -> &'static str {
+    match api {
+        Api::Openai => "/chat/completions",
+        Api::Anthropic => "/messages",
+    }
+}
+
+/// Request headers carrying `key`.
+pub(crate) fn headers(api: Api, key: &str) -> Vec<(String, String)> {
+    let mut h = vec![];
+    match api {
+        Api::Openai if !key.is_empty() => {
+            h.push(("Authorization".into(), format!("Bearer {key}")));
+        }
+        Api::Openai => {}
+        Api::Anthropic => {
+            h.push(("x-api-key".into(), key.into()));
+            h.push(("anthropic-version".into(), "2023-06-01".into()));
+        }
+    }
+    h
+}
+
+/// The request body for `model` with the history `msgs` and tool definitions `tools`.
+pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Value {
+    match api {
+        Api::Openai => json!({
+            "model": model,
+            "messages": msgs,
+            "tools": tools,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        }),
+        Api::Anthropic => {
+            let system: String = msgs
+                .iter()
+                .filter(|m| m["role"] == "system")
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let tools: Vec<Value> = tools
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    let f = &t["function"];
+                    json!({"name": f["name"], "description": f["description"], "input_schema": f["parameters"]})
+                })
+                .collect();
+            json!({
+                "model": model,
+                "max_tokens": 16000,
+                "system": system,
+                "messages": anthropic(msgs),
+                "tools": tools,
+                "stream": true,
+            })
+        }
+    }
+}
+
+/// An OpenAI content part as an Anthropic one.
+fn part(p: &Value) -> Value {
+    if p["type"] == "image_url" {
+        let u = p["image_url"]["url"].as_str().unwrap_or("");
+        let (mt, data) = u
+            .strip_prefix("data:")
+            .and_then(|r| r.split_once(";base64,"))
+            .unwrap_or(("image/png", ""));
+        json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}})
+    } else {
+        json!({"type": "text", "text": p["text"]})
+    }
+}
+
+/// The OpenAI history as Anthropic messages: tool calls become `tool_use` blocks and tool
+/// results go into the next user message.
+fn anthropic(msgs: &[Value]) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for m in msgs {
+        let (role, blocks): (&str, Vec<Value>) = match m["role"].as_str().unwrap_or("") {
+            "user" => (
+                "user",
+                match &m["content"] {
+                    Value::Array(a) => a.iter().map(part).collect(),
+                    c => vec![json!({"type": "text", "text": c.as_str().unwrap_or("")})],
+                },
+            ),
+            "assistant" => {
+                let mut b = vec![];
+                if let Some(t) = m["content"].as_str().filter(|t| !t.is_empty()) {
+                    b.push(json!({"type": "text", "text": t}));
+                }
+                for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    let f = &c["function"];
+                    let input: Value = serde_json::from_str(f["arguments"].as_str().unwrap_or(""))
+                        // lint-allow(result-to-default): the tool already answered that the arguments were not JSON
+                        .unwrap_or_else(|_| json!({}));
+                    b.push(json!({"type": "tool_use", "id": c["id"], "name": f["name"], "input": input}));
+                }
+                ("assistant", b)
+            }
+            "tool" => (
+                "user",
+                vec![
+                    json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}),
+                ],
+            ),
+            _ => continue,
+        };
+        if blocks.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(l) if l["role"] == role => {
+                if let Some(a) = l["content"].as_array_mut() {
+                    a.extend(blocks);
+                }
+            }
+            _ => out.push(json!({"role": role, "content": blocks})),
+        }
+    }
+    out
+}
+
+impl Step {
+    /// Takes one line of the streamed answer; returns the visible piece it carried, if any.
+    pub(crate) fn line(&mut self, api: Api, l: &str) -> Option<Piece> {
+        let Some(d) = l.strip_prefix("data:") else {
+            if !l.starts_with("event:") && !l.starts_with(':') && self.raw.len() < 8000 {
+                self.raw.push_str(l);
+                self.raw.push('\n');
+            }
+            return None;
+        };
+        let d = d.trim();
+        if d == "[DONE]" {
+            return None;
+        }
+        let v: Value = serde_json::from_str(d).ok()?;
+        if let Some(m) = v["error"]["message"].as_str().or(v["error"].as_str()) {
+            self.err = Some(m.to_string());
+            return None;
+        }
+        match api {
+            Api::Openai => self.openai(&v),
+            Api::Anthropic => self.anthropic(&v),
+        }
+    }
+
+    fn openai(&mut self, v: &Value) -> Option<Piece> {
+        if let Some(t) = v["usage"]["total_tokens"].as_u64() {
+            self.tok = t;
+        }
+        let d = &v["choices"][0]["delta"];
+        for c in d["tool_calls"].as_array().into_iter().flatten() {
+            let i = c["index"].as_u64().unwrap_or(self.calls.len() as u64) as usize;
+            while self.calls.len() <= i {
+                self.calls.push(Ask::default());
+            }
+            let a = &mut self.calls[i];
+            if let Some(id) = c["id"].as_str() {
+                a.id = id.into();
+            }
+            if let Some(n) = c["function"]["name"].as_str() {
+                a.name.push_str(n);
+            }
+            if let Some(x) = c["function"]["arguments"].as_str() {
+                a.args.push_str(x);
+            }
+        }
+        let th = d["reasoning_content"]
+            .as_str()
+            .or(d["reasoning"].as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(t) = th {
+            self.think.push_str(t);
+            return Some(Piece::Think(t.into()));
+        }
+        let t = d["content"].as_str().filter(|s| !s.is_empty())?;
+        self.text.push_str(t);
+        Some(Piece::Text(t.into()))
+    }
+
+    fn anthropic(&mut self, v: &Value) -> Option<Piece> {
+        match v["type"].as_str().unwrap_or("") {
+            "message_start" => {
+                let u = &v["message"]["usage"];
+                self.tok += u["input_tokens"].as_u64().unwrap_or(0)
+                    + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                None
+            }
+            "message_delta" => {
+                self.tok += v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                None
+            }
+            "content_block_start" => {
+                let b = &v["content_block"];
+                if b["type"] == "tool_use" {
+                    self.calls.push(Ask {
+                        id: b["id"].as_str().unwrap_or("").into(),
+                        name: b["name"].as_str().unwrap_or("").into(),
+                        args: String::new(),
+                    });
+                }
+                None
+            }
+            "content_block_delta" => {
+                let d = &v["delta"];
+                match d["type"].as_str().unwrap_or("") {
+                    "text_delta" => {
+                        let t = d["text"].as_str().unwrap_or("");
+                        self.text.push_str(t);
+                        Some(Piece::Text(t.into()))
+                    }
+                    "thinking_delta" => {
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        self.think.push_str(t);
+                        Some(Piece::Think(t.into()))
+                    }
+                    "input_json_delta" => {
+                        if let Some(a) = self.calls.last_mut() {
+                            a.args.push_str(d["partial_json"].as_str().unwrap_or(""));
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Called when the stream ended: an answer that was not a stream is an error body.
+    pub(crate) fn end(&mut self) {
+        if self.err.is_some() || !self.text.is_empty() || !self.calls.is_empty() {
+            return;
+        }
+        let r = self.raw.trim();
+        if r.is_empty() {
+            return;
+        }
+        let m = serde_json::from_str::<Value>(r).ok().and_then(|v| {
+            v["error"]["message"]
+                .as_str()
+                .or(v["error"].as_str())
+                .or(v["message"].as_str())
+                .map(String::from)
+        });
+        self.err = Some(m.unwrap_or_else(|| super::super::one(r, 200)));
+    }
+
+    /// The assistant message to add to the history.
+    pub(crate) fn message(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("role".into(), json!("assistant"));
+        m.insert("content".into(), json!(self.text));
+        if !self.calls.is_empty() {
+            let c: Vec<Value> = self
+                .calls
+                .iter()
+                .map(|a| json!({"id": a.id, "type": "function", "function": {"name": a.name, "arguments": if a.args.is_empty() { "{}" } else { a.args.as_str() }}}))
+                .collect();
+            m.insert("tool_calls".into(), Value::Array(c));
+        }
+        Value::Object(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_stream_collects_text_thinking_and_tool_calls() {
+        let mut s = Step::default();
+        let ls = [
+            r#"data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"pa"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]}}]}"#,
+            r#"data: {"choices":[],"usage":{"total_tokens":42}}"#,
+            "data: [DONE]",
+        ];
+        let p: Vec<_> = ls.iter().filter_map(|l| s.line(Api::Openai, l)).collect();
+        assert_eq!(p, [Piece::Think("hmm".into()), Piece::Text("Hi".into())]);
+        assert_eq!(s.calls[0].name, "read");
+        assert_eq!(s.calls[0].args, r#"{"path":"a"}"#);
+        assert_eq!(s.tok, 42);
+        assert_eq!(
+            s.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":"a"}"#
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_collects_blocks_and_usage() {
+        let mut s = Step::default();
+        for l in [
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Ok"}}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"bash"}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}"#,
+            r#"data: {"type":"message_delta","usage":{"output_tokens":5}}"#,
+        ] {
+            s.line(Api::Anthropic, l);
+        }
+        assert_eq!((s.text.as_str(), s.tok), ("Ok", 15));
+        assert_eq!(s.calls[0].name, "bash");
+        assert_eq!(s.calls[0].args, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn a_json_error_body_becomes_the_error() {
+        let mut s = Step::default();
+        s.line(Api::Openai, r#"{"error":{"message":"invalid api key"}}"#);
+        s.end();
+        assert_eq!(s.err.as_deref(), Some("invalid api key"));
+    }
+
+    #[test]
+    fn history_converts_to_anthropic_messages() {
+        let msgs = vec![
+            json!({"role": "system", "content": "be brief"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "data"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "and"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]}),
+        ];
+        let b = body(Api::Anthropic, "m", &msgs, &super::super::tools::defs());
+        assert_eq!(b["system"], "be brief");
+        let m = b["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[1]["content"][0]["type"], "tool_use");
+        assert_eq!(m[1]["content"][0]["input"]["path"], "a");
+        assert_eq!(m[2]["content"][0]["type"], "tool_result");
+        assert_eq!(m[2]["content"][2]["source"]["data"], "QUJD");
+        assert_eq!(b["tools"][0]["name"], "read");
+    }
+}

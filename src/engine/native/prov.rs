@@ -1,0 +1,261 @@
+//! Model providers as flat files: built-in ones for the common APIs, and
+//! `<config>/providers/<name>` files with `key = value` lines that add or override them.
+
+use std::collections::BTreeMap;
+
+/// The wire format a provider speaks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Api {
+    /// OpenAI chat completions, which most providers and local servers offer.
+    Openai,
+    /// Anthropic's messages API.
+    Anthropic,
+}
+
+/// Where and how to reach one provider.
+#[derive(Clone, Debug)]
+pub(crate) struct Prov {
+    pub(crate) name: String,
+    /// Base URL; `/chat/completions`, `/messages` or `/models` is appended.
+    pub(crate) url: String,
+    /// Where the API key comes from: `env:VAR`, `cmd:COMMAND`, `file:PATH`, or empty for none.
+    pub(crate) key: String,
+    pub(crate) api: Api,
+    /// Model used when only the provider is named.
+    pub(crate) model: String,
+}
+
+const BUILTIN: [(&str, &str, &str, Api, &str); 9] = [
+    (
+        "ollama",
+        "http://localhost:11434/v1",
+        "",
+        Api::Openai,
+        "qwen3",
+    ),
+    ("lmstudio", "http://localhost:1234/v1", "", Api::Openai, ""),
+    (
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "env:OPENROUTER_API_KEY",
+        Api::Openai,
+        "openrouter/auto",
+    ),
+    (
+        "openai",
+        "https://api.openai.com/v1",
+        "env:OPENAI_API_KEY",
+        Api::Openai,
+        "gpt-5",
+    ),
+    (
+        "anthropic",
+        "https://api.anthropic.com/v1",
+        "env:ANTHROPIC_API_KEY",
+        Api::Anthropic,
+        "claude-sonnet-5-5",
+    ),
+    (
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "env:GEMINI_API_KEY",
+        Api::Openai,
+        "gemini-2.5-pro",
+    ),
+    (
+        "groq",
+        "https://api.groq.com/openai/v1",
+        "env:GROQ_API_KEY",
+        Api::Openai,
+        "",
+    ),
+    (
+        "deepseek",
+        "https://api.deepseek.com/v1",
+        "env:DEEPSEEK_API_KEY",
+        Api::Openai,
+        "deepseek-chat",
+    ),
+    (
+        "mistral",
+        "https://api.mistral.ai/v1",
+        "env:MISTRAL_API_KEY",
+        Api::Openai,
+        "mistral-large-latest",
+    ),
+];
+
+/// Folder with the user's provider files.
+pub(crate) fn dir() -> String {
+    crate::sys::cfgfile("providers")
+}
+
+/// `key = value` lines of a flat file; `#` starts a comment line, keys are lowercase.
+pub(crate) fn kv(src: &str) -> BTreeMap<String, String> {
+    src.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+        .collect()
+}
+
+/// Provider `name` from file text `src`, on top of the built-in one of that name if any.
+fn parse(name: &str, src: &str, base: Option<Prov>) -> Prov {
+    let m = kv(src);
+    let mut p = base.unwrap_or(Prov {
+        name: name.to_string(),
+        url: String::new(),
+        key: String::new(),
+        api: Api::Openai,
+        model: String::new(),
+    });
+    if let Some(u) = m.get("url") {
+        p.url = u.trim_end_matches('/').to_string();
+    }
+    if let Some(k) = m.get("key") {
+        p.key = k.clone();
+    }
+    if let Some(a) = m.get("api") {
+        p.api = if a == "anthropic" {
+            Api::Anthropic
+        } else {
+            Api::Openai
+        };
+    }
+    if let Some(x) = m.get("model") {
+        p.model = x.clone();
+    }
+    p
+}
+
+fn builtin(name: &str) -> Option<Prov> {
+    BUILTIN
+        .iter()
+        .find(|b| b.0 == name)
+        .map(|&(n, u, k, a, m)| Prov {
+            name: n.into(),
+            url: u.into(),
+            key: k.into(),
+            api: a,
+            model: m.into(),
+        })
+}
+
+/// Provider `name`: the user's file wins over the built-in one, which it extends.
+pub(crate) fn get(name: &str) -> Option<Prov> {
+    let f = std::path::Path::new(&dir()).join(name);
+    match std::fs::read_to_string(f) {
+        Ok(src) => Some(parse(name, &src, builtin(name))),
+        Err(_) => builtin(name),
+    }
+}
+
+/// Every provider name, built-in and from files, sorted.
+pub(crate) fn names() -> Vec<String> {
+    let mut v: Vec<String> = BUILTIN.iter().map(|b| b.0.to_string()).collect();
+    if let Ok(rd) = std::fs::read_dir(dir()) {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str()
+                && !n.starts_with('.')
+                && !v.iter().any(|x| x == n)
+            {
+                v.push(n.to_string());
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+/// `provider/model` -> (provider, model); a model id may hold more slashes
+/// (`openrouter/anthropic/claude`). A bare name is a provider with its default model.
+pub(crate) fn split(spec: &str) -> (Prov, String) {
+    let (p, m) = spec.split_once('/').unwrap_or((spec, ""));
+    // lint-allow(result-to-default): an unknown provider keeps its name and an empty URL, which the turn reports
+    let prov = get(p).unwrap_or_else(|| Prov {
+        name: p.to_string(),
+        url: String::new(),
+        key: String::new(),
+        api: Api::Openai,
+        model: String::new(),
+    });
+    let m = if m.is_empty() {
+        prov.model.clone()
+    } else {
+        m.to_string()
+    };
+    (prov, m)
+}
+
+/// The API key of `p`, read from where its `key` points.
+///
+/// # Errors
+///
+/// Returns a message for the chat when the key source is set but empty or unreadable.
+pub(crate) fn key(p: &Prov) -> Result<String, String> {
+    let k = p.key.trim();
+    let got = if let Some(v) = k.strip_prefix("env:") {
+        std::env::var(v).map_err(|_| format!("{}: set {v} for the API key", p.name))?
+    } else if let Some(c) = k.strip_prefix("cmd:") {
+        let o = super::tools::shell(c)
+            .output()
+            // lint-allow(flattened-error): the message is shown in the chat, which takes text
+            .map_err(|e| format!("{}: key command failed: {e}", p.name))?;
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    } else if let Some(f) = k.strip_prefix("file:") {
+        // lint-allow(flattened-error): the message is shown in the chat, which takes text
+        std::fs::read_to_string(f).map_err(|e| format!("{}: key file {f}: {e}", p.name))?
+    } else {
+        k.to_string()
+    };
+    let got = got.trim().to_string();
+    if got.is_empty() && !k.is_empty() {
+        return Err(format!("{}: the API key is empty", p.name));
+    }
+    Ok(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_extends_the_builtin_provider() {
+        let p = parse(
+            "ollama",
+            "# mine\nurl = http://box:11434/v1/\nmodel = llama4\n",
+            builtin("ollama"),
+        );
+        assert_eq!(p.url, "http://box:11434/v1");
+        assert_eq!(p.model, "llama4");
+        assert_eq!(p.api, Api::Openai);
+        let q = parse(
+            "corp",
+            "url = https://x/v1\napi = anthropic\nkey = env:CORP",
+            None,
+        );
+        assert_eq!((q.api, q.key.as_str()), (Api::Anthropic, "env:CORP"));
+    }
+
+    #[test]
+    fn model_ids_keep_their_slashes() {
+        let (p, m) = split("openrouter/anthropic/claude-x");
+        assert_eq!(
+            (p.name.as_str(), m.as_str()),
+            ("openrouter", "anthropic/claude-x")
+        );
+        let (p, m) = split("deepseek");
+        assert_eq!((p.name.as_str(), m.as_str()), ("deepseek", "deepseek-chat"));
+    }
+
+    #[test]
+    fn keys_come_from_their_source() {
+        let mut p = builtin("ollama").unwrap();
+        assert_eq!(key(&p).unwrap(), "");
+        p.key = "env:NONAME_TEST_SURELY_UNSET".into();
+        assert!(key(&p).unwrap_err().contains("NONAME_TEST_SURELY_UNSET"));
+        p.key = "literal".into();
+        assert_eq!(key(&p).unwrap(), "literal");
+    }
+}

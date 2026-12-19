@@ -1,0 +1,714 @@
+//! The native engine: noname's own agent loop, talking straight to a model API (any
+//! OpenAI compatible provider, local or hosted, or Anthropic). Providers are flat files
+//! (`prov`), sessions are JSON lines files that can be resumed.
+
+mod api;
+mod http;
+pub(crate) mod prov;
+mod tools;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{Call, Engine, Ev, Prompt, Reply, one, skills};
+use crate::St;
+use tools::Need;
+
+/// What the agent thread sends back.
+enum Up {
+    Ev(Ev),
+    /// The history after the turn, to keep for the next one.
+    Hist(Vec<Value>),
+}
+
+/// Shared between the engine and its agent thread.
+struct Ctl {
+    stop: AtomicBool,
+    run: http::Running,
+    /// Answers to permission questions.
+    ans: Mutex<Option<Sender<char>>>,
+    /// Commands and tool kinds the user allowed for the whole session.
+    always: Mutex<HashSet<String>>,
+}
+
+/// The native engine.
+pub(crate) struct Native {
+    /// `provider/model`.
+    spec: String,
+    hist: Vec<Value>,
+    sid: String,
+    rx: Option<Receiver<Up>>,
+    ctl: Arc<Ctl>,
+    /// Events produced outside a turn (resumed history, command output).
+    pend: Arc<Mutex<Vec<Ev>>>,
+    /// Folders with extra skills (`<dir>/.claude/skills/<name>/SKILL.md`), from an environment.
+    skills: Vec<PathBuf>,
+    /// Whether the model was given with `-m`, so a resumed session does not replace it.
+    fixed: bool,
+}
+
+/// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
+/// `noname/sessions` under `XDG_DATA_HOME` or `~/.local/share`.
+fn sdir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(a) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(a).join("noname").join("sessions");
+    }
+    let b = std::env::var("XDG_DATA_HOME")
+        .unwrap_or_else(|_| format!("{}/.local/share", crate::sys::home()));
+    PathBuf::from(b).join("noname").join("sessions")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `y-m-d` of a Unix time, in UTC.
+fn date(t: u64) -> String {
+    let z = (t / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn cwd() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The saved model, from `NONAME_MODEL` or the `native-model` file.
+fn saved_model() -> Option<String> {
+    std::env::var("NONAME_MODEL")
+        .ok()
+        // lint-allow(swallowed-error): no readable model file means no saved model, the caller picks the default
+        .or_else(|| std::fs::read_to_string(crate::sys::cfgfile("native-model")).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads a session file: (working folder, model, messages).
+fn load(p: &std::path::Path) -> Option<(String, String, Vec<Value>)> {
+    // lint-allow(swallowed-error): the callers report a missing session themselves or skip the file
+    let t = std::fs::read_to_string(p).ok()?;
+    let mut ls = t.lines();
+    let meta: Value = serde_json::from_str(ls.next()?).ok()?;
+    let msgs = ls.filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let f = |k: &str| meta[k].as_str().unwrap_or("").to_string();
+    Some((f("cwd"), f("model"), msgs))
+}
+
+/// The newest session started in the working folder.
+fn latest() -> Option<String> {
+    let here = cwd();
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(sdir())
+        // lint-allow(swallowed-error): no sessions folder yet means there is no session to continue
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    v.sort();
+    v.iter()
+        .rev()
+        .find(|(_, p)| load(p).is_some_and(|(c, _, _)| c == here))
+        .and_then(|(_, p)| Some(p.file_stem()?.to_str()?.to_string()))
+}
+
+/// The system prompt: the setting, the project's agent rules and the available skills.
+fn system(skills: &[(String, String, PathBuf)]) -> String {
+    let mut s = format!(
+        "You are a coding agent running in noname, a terminal UI. Working folder: {}. OS: {}. Date: {}.\n\
+         Use the tools to read files, change them and run commands. Read before you edit. \
+         Keep answers short; markdown is rendered.",
+        cwd(),
+        std::env::consts::OS,
+        date(now())
+    );
+    for f in ["AGENTS.md", "CLAUDE.md"] {
+        if let Ok(t) = std::fs::read_to_string(f) {
+            let t: String = t.chars().take(20_000).collect();
+            s.push_str(&format!("\n\n# Project rules ({f})\n\n{t}"));
+            break;
+        }
+    }
+    if !skills.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&super::skill_text(skills));
+    }
+    s
+}
+
+/// Whether a tool that needs `n` may run in permission mode `mode` (an index of `MODES`):
+/// `Ok(true)` runs it, `Ok(false)` asks first, `Err` refuses with a reason.
+fn allowed(mode: usize, n: Need) -> Result<bool, &'static str> {
+    match (mode, n) {
+        (_, Need::Read) | (3 | 4, _) | (1, Need::Edit) => Ok(true),
+        (2, _) => Err("plan mode only reads; switch modes with shift+tab"),
+        _ => Ok(false),
+    }
+}
+
+/// What "always" remembers for a call: every edit, or this exact command.
+fn always_key(name: &str, a: &Value) -> String {
+    match tools::need(name) {
+        Need::Shell => format!("bash:{}", super::sv(a, "command")),
+        _ => "edit".into(),
+    }
+}
+
+struct Turn {
+    spec: String,
+    msgs: Vec<Value>,
+    sys: String,
+    mode: usize,
+    ctl: Arc<Ctl>,
+    tx: Sender<Up>,
+    ans: Receiver<char>,
+}
+
+impl Turn {
+    fn ev(&self, e: Ev) {
+        let _ = self.tx.send(Up::Ev(e));
+    }
+
+    fn stopped(&self) -> bool {
+        self.ctl.stop.load(Ordering::Relaxed)
+    }
+
+    /// Asks the user about `what`; `None` when the turn was stopped meanwhile.
+    fn ask(&self, what: String) -> Option<char> {
+        self.ev(Ev::Ask(what));
+        loop {
+            match self.ans.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => return Some(c),
+                Err(RecvTimeoutError::Timeout) if !self.stopped() => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn run(mut self) {
+        let mut tok = 0;
+        for n in 0..200 {
+            if self.stopped() {
+                break;
+            }
+            let (p, model) = prov::split(&self.spec);
+            if p.url.is_empty() {
+                self.ev(Ev::Reply(format!(
+                    "**native:** no provider `{}`. Built in: {}. Add one as a file in {}",
+                    p.name,
+                    prov::names().join(", "),
+                    prov::dir()
+                )));
+                break;
+            }
+            if model.is_empty() {
+                self.ev(Ev::Reply(format!(
+                    "**native:** which model? `/model {}/MODEL` (list them with `/models {}`)",
+                    p.name, p.name
+                )));
+                break;
+            }
+            let key = match prov::key(&p) {
+                Ok(k) => k,
+                Err(m) => {
+                    self.ev(Ev::Reply(format!("**native:** {m}")));
+                    break;
+                }
+            };
+            let mut msgs = vec![json!({"role": "system", "content": self.sys})];
+            msgs.extend(self.msgs.iter().cloned());
+            let body = api::body(p.api, &model, &msgs, &tools::defs());
+            let mut st = api::Step::default();
+            let (tk, hk) = (format!("t{n}"), format!("h{n}"));
+            let r = http::stream(
+                &format!("{}{}", p.url, api::path(p.api)),
+                &api::headers(p.api, &key),
+                &body,
+                &self.ctl.run,
+                |l| match st.line(p.api, l) {
+                    Some(api::Piece::Text(t)) => self.ev(Ev::Delta {
+                        key: tk.clone(),
+                        text: t,
+                        done: false,
+                    }),
+                    Some(api::Piece::Think(_)) => self.ev(Ev::Msg {
+                        key: hk.clone(),
+                        think: true,
+                        text: st.think.trim().to_string(),
+                    }),
+                    None => {}
+                },
+            );
+            if self.stopped() {
+                break;
+            }
+            if let Err(e) = r {
+                self.ev(Ev::Reply(format!("**native:** {}", one(&e, 200))));
+                break;
+            }
+            st.end();
+            if let Some(e) = &st.err {
+                self.ev(Ev::Reply(format!("**{}:** {}", p.name, one(e, 300))));
+                break;
+            }
+            tok += st.tok;
+            self.msgs.push(st.message());
+            if st.calls.is_empty() {
+                break;
+            }
+            for c in &st.calls {
+                let out = self.call(c);
+                self.msgs.push(
+                    json!({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out}),
+                );
+            }
+        }
+        if tok > 0 {
+            self.ev(Ev::Recap { tok, secs: None });
+        }
+        let _ = self.tx.send(Up::Hist(std::mem::take(&mut self.msgs)));
+        self.ev(Ev::Done);
+    }
+
+    /// Runs one tool call and returns the text for the model.
+    fn call(&self, c: &api::Ask) -> String {
+        let key = format!("c{}", c.id);
+        let a: Value = match serde_json::from_str(if c.args.is_empty() { "{}" } else { &c.args }) {
+            Ok(a) => a,
+            Err(e) => return format!("error: the arguments are not JSON: {e}"),
+        };
+        let (k, arg) = tools::label(&c.name, &a);
+        let show = |st: St, sum: String, body| {
+            self.ev(Ev::Call {
+                key: key.clone(),
+                call: Call {
+                    k,
+                    nm: c.name.clone(),
+                    a: arg.clone(),
+                    st,
+                    sum,
+                    body,
+                },
+            })
+        };
+        show(St::Run, String::new(), vec![]);
+        if self.stopped() {
+            show(St::Err, "interrupted".into(), vec![]);
+            return "error: the user stopped the turn".into();
+        }
+        let ak = always_key(&c.name, &a);
+        let known = self.ctl.always.lock().is_ok_and(|s| s.contains(&ak));
+        match allowed(self.mode, tools::need(&c.name)) {
+            Err(why) => {
+                show(St::Err, why.into(), vec![]);
+                return format!("error: not allowed: {why}");
+            }
+            Ok(false) if !known => {
+                let what = match tools::need(&c.name) {
+                    Need::Shell => super::sv(&a, "command"),
+                    _ => format!("{} {}", c.name, super::sv(&a, "path")),
+                };
+                match self.ask(what) {
+                    Some('a') => {
+                        if let Ok(mut s) = self.ctl.always.lock() {
+                            s.insert(ak);
+                        }
+                    }
+                    Some('y') => {}
+                    _ => {
+                        show(St::Err, "denied".into(), vec![]);
+                        return "error: the user denied this action".into();
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+        let o = tools::run(&c.name, &a);
+        show(if o.ok { St::Ok } else { St::Err }, o.sum, o.body);
+        o.text
+    }
+}
+
+impl Native {
+    /// Builds the engine from the command line: `-m provider/model`, `-c`, `-r ID`.
+    pub(crate) fn new(args: Vec<String>) -> Native {
+        let mut spec = None;
+        let mut sid = None;
+        let mut last = false;
+        let mut it = args.into_iter();
+        while let Some(x) = it.next() {
+            match x.as_str() {
+                "-m" | "--model" => spec = it.next(),
+                "-r" | "--resume" => sid = it.next(),
+                "-c" | "--continue" => last = true,
+                _ => {}
+            }
+        }
+        let fixed = spec.is_some();
+        let mut n = Native {
+            fixed,
+            spec: spec.or_else(saved_model).unwrap_or_else(|| "ollama".into()),
+            hist: vec![],
+            sid: String::new(),
+            rx: None,
+            ctl: Arc::new(Ctl {
+                stop: AtomicBool::new(false),
+                run: Arc::new(Mutex::new(None)),
+                ans: Mutex::new(None),
+                always: Mutex::new(HashSet::new()),
+            }),
+            pend: Arc::new(Mutex::new(vec![])),
+            skills: vec![],
+        };
+        if let Some(id) = sid.or_else(|| last.then(latest).flatten()) {
+            n.resume(&id);
+        }
+        n
+    }
+
+    fn note(&self, e: Ev) {
+        if let Ok(mut p) = self.pend.lock() {
+            p.push(e);
+        }
+    }
+
+    fn save(&self) {
+        if self.sid.is_empty() {
+            return;
+        }
+        let d = sdir();
+        if let Err(e) = std::fs::create_dir_all(&d) {
+            self.note(Ev::Sys(format!("session not saved: {e}")));
+            return;
+        }
+        let mut s = json!({"cwd": cwd(), "model": self.spec, "t": now()}).to_string();
+        for m in &self.hist {
+            s.push('\n');
+            s.push_str(&m.to_string());
+        }
+        s.push('\n');
+        if let Err(e) = std::fs::write(d.join(format!("{}.jsonl", self.sid)), s) {
+            self.note(Ev::Sys(format!("session not saved: {e}")));
+        }
+    }
+
+    /// Lists the models of `p` in the background.
+    fn models(&self, name: &str) {
+        let p = if name.is_empty() {
+            prov::split(&self.spec).0
+        } else {
+            prov::split(name).0
+        };
+        let pend = self.pend.clone();
+        std::thread::spawn(move || {
+            let r = prov::key(&p)
+                .and_then(|k| http::get(&format!("{}/models", p.url), &api::headers(p.api, &k)));
+            let t = match r.map(|b| serde_json::from_str::<Value>(&b)) {
+                Ok(Ok(v)) => {
+                    let mut ids: Vec<String> = v["data"]
+                        .as_array()
+                        .or(v["models"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| m["id"].as_str().or(m["name"].as_str()))
+                        .map(|id| format!("{}/{id}", p.name))
+                        .collect();
+                    ids.sort();
+                    if ids.is_empty() {
+                        format!("{}: no models listed", p.name)
+                    } else {
+                        format!("```\n{}\n```", ids.join("\n"))
+                    }
+                }
+                Ok(Err(e)) => format!("**{}:** unreadable model list: {e}", p.name),
+                Err(e) => format!("**{}:** {}", p.name, one(&e, 200)),
+            };
+            if let Ok(mut q) = pend.lock() {
+                q.push(Ev::Reply(t));
+            }
+        });
+    }
+}
+
+impl Engine for Native {
+    fn name(&self) -> &'static str {
+        "native"
+    }
+
+    fn model(&self) -> String {
+        self.spec.clone()
+    }
+
+    fn send(&mut self, p: &Prompt) -> Result<(), String> {
+        if self.sid.is_empty() {
+            self.sid = format!("{:x}{:04x}", now(), std::process::id() & 0xffff);
+        }
+        let content = if p.imgs.is_empty() {
+            json!(p.text)
+        } else {
+            let mut parts = vec![json!({"type": "text", "text": p.text})];
+            for (m, b) in p.imgs {
+                parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{m};base64,{}", crate::img::b64(b))}}));
+            }
+            Value::Array(parts)
+        };
+        self.hist.push(json!({"role": "user", "content": content}));
+        self.ctl.stop.store(false, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        let (atx, arx) = channel();
+        if let Ok(mut a) = self.ctl.ans.lock() {
+            *a = Some(atx);
+        }
+        let t = Turn {
+            spec: self.spec.clone(),
+            msgs: self.hist.clone(),
+            sys: system(&skills(&self.skills)),
+            mode: p.mode,
+            ctl: self.ctl.clone(),
+            tx,
+            ans: arx,
+        };
+        std::thread::spawn(move || t.run());
+        self.rx = Some(rx);
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Ev> {
+        let mut out = self
+            .pend
+            .lock()
+            .map(|mut p| std::mem::take(&mut *p))
+            .unwrap_or_default();
+        let ups: Vec<Up> = match &self.rx {
+            Some(r) => r.try_iter().collect(),
+            None => return out,
+        };
+        for u in ups {
+            match u {
+                Up::Ev(Ev::Done) => {
+                    self.rx = None;
+                    self.save();
+                    out.push(Ev::Done);
+                }
+                Up::Ev(e) => out.push(e),
+                Up::Hist(h) => self.hist = h,
+            }
+        }
+        out
+    }
+
+    fn ingest(&mut self, _e: Value) -> Vec<Ev> {
+        vec![]
+    }
+
+    fn stop(&mut self) {
+        self.ctl.stop.store(true, Ordering::Relaxed);
+        if let Some(mut ch) = self.ctl.run.lock().ok().and_then(|mut r| r.take()) {
+            crate::live::untrack_pid(ch.id() as i32);
+            crate::live::reap_pub(&mut ch);
+        }
+        // the thread still sends the history it has; a stop before that keeps the prompt only
+        self.rx = None;
+        self.save();
+    }
+
+    fn reset(&mut self) {
+        self.stop();
+        self.hist.clear();
+        self.sid.clear();
+    }
+
+    fn resume(&mut self, id: &str) {
+        match load(&sdir().join(format!("{id}.jsonl"))) {
+            Some((_, model, msgs)) => {
+                if !self.fixed && !model.is_empty() {
+                    self.spec = model;
+                }
+                for m in &msgs {
+                    let t = m["content"].as_str().unwrap_or("").trim();
+                    match m["role"].as_str() {
+                        Some("user") if !t.is_empty() => self.note(Ev::User(t.to_string())),
+                        Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
+                        _ => {}
+                    }
+                }
+                self.hist = msgs;
+                self.sid = id.to_string();
+            }
+            None => self.note(Ev::Sys(format!("no native session {id}"))),
+        }
+    }
+
+    fn session(&self) -> Option<String> {
+        (!self.sid.is_empty()).then(|| self.sid.clone())
+    }
+
+    fn answer(&mut self, c: char) {
+        if let Some(tx) = self.ctl.ans.lock().ok().and_then(|a| a.clone()) {
+            let _ = tx.send(c);
+        }
+    }
+
+    fn command(&mut self, c: &str, arg: &str) -> Reply {
+        match c {
+            "model" if arg.is_empty() => Reply::Toast(format!(
+                "model {}  ·  /model PROVIDER/MODEL switches, /models lists",
+                self.spec
+            )),
+            "model" => {
+                self.spec = arg.to_string();
+                self.fixed = true;
+                if let Err(e) = std::fs::create_dir_all(crate::sys::cfgdir())
+                    .and_then(|()| std::fs::write(crate::sys::cfgfile("native-model"), arg))
+                {
+                    self.note(Ev::Sys(format!("model not saved: {e}")));
+                }
+                Reply::Model(arg.to_string())
+            }
+            "models" => {
+                self.models(arg);
+                Reply::Toast("asking for the model list...".into())
+            }
+            "providers" => {
+                let v: Vec<String> = prov::names()
+                    .iter()
+                    .filter_map(|n| prov::get(n))
+                    .map(|p| {
+                        let k = if p.key.is_empty() {
+                            "no key needed"
+                        } else if prov::key(&p).is_ok() {
+                            "key set"
+                        } else {
+                            "no key"
+                        };
+                        format!("{:<11} {:<52} {k}", p.name, p.url)
+                    })
+                    .collect();
+                self.note(Ev::Reply(format!(
+                    "```\n{}\n```\nadd or change one: a file in `{}` with `url =`, `key = env:VAR`, `api = openai|anthropic`, `model =`",
+                    v.join("\n"),
+                    prov::dir()
+                )));
+                Reply::Toast("providers".into())
+            }
+            "skills" => {
+                let s = skills(&self.skills);
+                let t = if s.is_empty() {
+                    "no environment skills (start with `noname --native <env>`)".to_string()
+                } else {
+                    s.iter()
+                        .map(|(n, d, _)| format!("- **{n}**: {d}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                self.note(Ev::Reply(t));
+                Reply::Toast("skills".into())
+            }
+            _ => Reply::Unknown,
+        }
+    }
+
+    fn commands(&self) -> Vec<(String, String)> {
+        [
+            ("model", "show or switch: /model PROVIDER/MODEL"),
+            ("models", "list models: /models [PROVIDER]"),
+            ("providers", "configured providers and their keys"),
+            ("skills", "skills from the environment"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+    }
+
+    fn limits(&self) -> bool {
+        false
+    }
+
+    fn set_env(&mut self, dirs: Vec<PathBuf>) {
+        self.skills = dirs;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_civil() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_797_711_657), "2026-12-19");
+        assert_eq!(date(951_782_400), "2000-02-29");
+    }
+
+    #[test]
+    fn modes_decide_what_runs() {
+        assert_eq!(allowed(0, Need::Read), Ok(true));
+        assert_eq!(allowed(0, Need::Edit), Ok(false));
+        assert_eq!(allowed(1, Need::Edit), Ok(true));
+        assert_eq!(allowed(1, Need::Shell), Ok(false));
+        assert!(allowed(2, Need::Edit).is_err());
+        assert_eq!(allowed(2, Need::Read), Ok(true));
+        assert_eq!(allowed(3, Need::Shell), Ok(true));
+        assert_eq!(allowed(4, Need::Shell), Ok(true));
+    }
+
+    #[test]
+    fn skills_come_from_skill_files() {
+        let tmp = crate::scratch::Scratch::new("skills");
+        let d = tmp.path().to_path_buf();
+        let s = d.join(".claude").join("skills").join("deep");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(
+            s.join("SKILL.md"),
+            "---\nname: deep-research\ndescription: \"Dig deep.\"\n---\nbody",
+        )
+        .unwrap();
+        let v = skills(std::slice::from_ref(&d));
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            (v[0].0.as_str(), v[0].1.as_str()),
+            ("deep-research", "Dig deep.")
+        );
+        assert!(system(&v).contains("- deep-research: Dig deep."));
+    }
+
+    #[test]
+    fn session_files_load_back() {
+        let d = crate::scratch::Scratch::new("sess");
+        let f = d.join("s.jsonl");
+        std::fs::write(
+            &f,
+            "{\"cwd\":\"/w\",\"model\":\"ollama/q\",\"t\":1}\n{\"role\":\"user\",\"content\":\"hi\"}\nnot json\n",
+        )
+        .unwrap();
+        let (c, m, msgs) = load(&f).unwrap();
+        assert_eq!((c.as_str(), m.as_str(), msgs.len()), ("/w", "ollama/q", 1));
+        assert!(load(&d.join("missing.jsonl")).is_none());
+    }
+
+    #[test]
+    fn always_remembers_edits_and_exact_commands() {
+        assert_eq!(always_key("edit", &json!({"path": "a"})), "edit");
+        assert_eq!(always_key("write", &json!({"path": "b"})), "edit");
+        assert_eq!(
+            always_key("bash", &json!({"command": "ls -l"})),
+            "bash:ls -l"
+        );
+    }
+}

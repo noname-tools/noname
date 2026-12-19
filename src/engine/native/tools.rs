@@ -1,0 +1,501 @@
+//! The tools the native engine gives a model: read, write, edit, bash, grep and glob.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::super::{base, one, sv, tail};
+use crate::{Ln, Tk};
+
+/// What a tool may do, which decides whether it needs permission.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Need {
+    /// Only reads.
+    Read,
+    /// Changes files.
+    Edit,
+    /// Runs commands.
+    Shell,
+}
+
+/// The result of one tool call: text for the model and what the chat shows.
+pub(crate) struct Out {
+    pub(crate) text: String,
+    pub(crate) ok: bool,
+    pub(crate) sum: String,
+    pub(crate) body: Vec<Ln>,
+}
+
+impl Out {
+    fn err(m: impl Into<String>) -> Out {
+        let m = m.into();
+        Out {
+            sum: one(&m, 48),
+            text: format!("error: {m}"),
+            ok: false,
+            body: vec![],
+        }
+    }
+}
+
+const MAX: usize = 30_000;
+const SKIP: [&str; 6] = [".git", "node_modules", "target", ".venv", "dist", "build"];
+
+/// A command line run by the platform shell.
+pub(crate) fn shell(c: &str) -> Command {
+    if cfg!(windows) {
+        let mut x = Command::new("cmd");
+        x.args(["/C", c]);
+        x
+    } else {
+        let mut x = Command::new("sh");
+        x.args(["-c", c]);
+        x
+    }
+}
+
+/// The tool definitions in OpenAI's `tools` format.
+pub(crate) fn defs() -> Value {
+    let f = |n: &str, d: &str, p: Value, req: &[&str]| {
+        json!({"type": "function", "function": {"name": n, "description": d,
+            "parameters": {"type": "object", "properties": p, "required": req}}})
+    };
+    json!([
+        f(
+            "read",
+            "Read a text file. Returns numbered lines.",
+            json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "first line, from 1"}, "limit": {"type": "integer"}}),
+            &["path"]
+        ),
+        f(
+            "write",
+            "Create or overwrite a file with the given content.",
+            json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+            &["path", "content"]
+        ),
+        f(
+            "edit",
+            "Replace exact text in a file. old must occur once unless all is true.",
+            json!({"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "all": {"type": "boolean"}}),
+            &["path", "old", "new"]
+        ),
+        f(
+            "bash",
+            "Run a shell command in the working folder and return its output.",
+            json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds, default 120"}}),
+            &["command"]
+        ),
+        f(
+            "grep",
+            "Search file contents for a regular expression. Returns path:line:text.",
+            json!({"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string", "description": "only files matching this, like *.rs"}}),
+            &["pattern"]
+        ),
+        f(
+            "glob",
+            "List files matching a pattern like src/**/*.rs.",
+            json!({"pattern": {"type": "string"}}),
+            &["pattern"]
+        ),
+    ])
+}
+
+/// What tool `n` may do.
+pub(crate) fn need(n: &str) -> Need {
+    match n {
+        "write" | "edit" => Need::Edit,
+        "bash" => Need::Shell,
+        _ => Need::Read,
+    }
+}
+
+/// How the chat labels a call of tool `n`: kind and main argument.
+pub(crate) fn label(n: &str, a: &Value) -> (Tk, String) {
+    match n {
+        "read" => (Tk::Read, base(&sv(a, "path"))),
+        "write" | "edit" => (Tk::Edit, base(&sv(a, "path"))),
+        "bash" => (Tk::Bash, one(&sv(a, "command"), 140)),
+        "grep" => (Tk::Grep, sv(a, "pattern")),
+        "glob" => (Tk::Grep, sv(a, "pattern")),
+        _ => (Tk::Oth, one(&a.to_string(), 80)),
+    }
+}
+
+fn cap(mut s: String) -> String {
+    if s.len() > MAX {
+        let mut i = MAX;
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        s.truncate(i);
+        s.push_str("\n[output cut]");
+    }
+    s
+}
+
+/// Runs tool `n` with arguments `a`.
+pub(crate) fn run(n: &str, a: &Value) -> Out {
+    match n {
+        "read" => read(a),
+        "write" => write(a),
+        "edit" => edit(a),
+        "bash" => bash(a),
+        "grep" => grep(a),
+        "glob" => glob(a),
+        _ => Out::err(format!("no tool named {n}")),
+    }
+}
+
+fn read(a: &Value) -> Out {
+    let p = sv(a, "path");
+    let t = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) => return Out::err(format!("{p}: {e}")),
+    };
+    let off = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let lim = a["limit"].as_u64().unwrap_or(2000) as usize;
+    let all = t.lines().count();
+    let s: String = t
+        .lines()
+        .enumerate()
+        .skip(off - 1)
+        .take(lim)
+        .map(|(i, l)| format!("{:>6}\t{l}\n", i + 1))
+        .collect();
+    Out {
+        text: cap(s),
+        ok: true,
+        sum: format!("{all} lines"),
+        body: vec![],
+    }
+}
+
+fn write(a: &Value) -> Out {
+    let p = sv(a, "path");
+    let c = sv(a, "content");
+    if let Some(d) = Path::new(&p).parent()
+        && !d.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(d)
+    {
+        return Out::err(format!("{}: {e}", d.display()));
+    }
+    if let Err(e) = std::fs::write(&p, &c) {
+        return Out::err(format!("{p}: {e}"));
+    }
+    let n = c.lines().count();
+    Out {
+        text: format!("wrote {n} lines to {p}"),
+        ok: true,
+        sum: format!("+{n}"),
+        body: c.lines().take(40).map(|l| Ln::A(0, l.into())).collect(),
+    }
+}
+
+fn edit(a: &Value) -> Out {
+    let p = sv(a, "path");
+    let (old, new) = (sv(a, "old"), sv(a, "new"));
+    let t = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) => return Out::err(format!("{p}: {e}")),
+    };
+    if old.is_empty() {
+        return Out::err("old is empty");
+    }
+    let n = t.matches(&old).count();
+    let all = a["all"].as_bool().unwrap_or(false);
+    if n == 0 {
+        return Out::err(format!("old text not found in {p}"));
+    }
+    if n > 1 && !all {
+        return Out::err(format!(
+            "old text occurs {n} times in {p}; add context or set all"
+        ));
+    }
+    let r = if all {
+        t.replace(&old, &new)
+    } else {
+        t.replacen(&old, &new, 1)
+    };
+    if let Err(e) = std::fs::write(&p, r) {
+        return Out::err(format!("{p}: {e}"));
+    }
+    let mut body: Vec<Ln> = old.lines().map(|l| Ln::D(0, l.into())).collect();
+    body.extend(new.lines().map(|l| Ln::A(0, l.into())));
+    let (d, ad) = (old.lines().count(), new.lines().count());
+    Out {
+        text: format!("edited {p} ({n} replaced)"),
+        ok: true,
+        sum: format!("+{ad} -{d}"),
+        body,
+    }
+}
+
+fn bash(a: &Value) -> Out {
+    let c = sv(a, "command");
+    let secs = a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800);
+    let mut cmd = shell(&c);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::live::guard_pub(&mut cmd);
+    let mut ch = match cmd.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return Out::err(format!("shell failed to start: {e}")),
+    };
+    crate::live::track_child(&ch);
+    let pipe = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_string(&mut s);
+            }
+            s
+        })
+    };
+    let o = pipe(
+        ch.stdout
+            .take()
+            .map(|x| Box::new(x) as Box<dyn Read + Send>),
+    );
+    let e = pipe(
+        ch.stderr
+            .take()
+            .map(|x| Box::new(x) as Box<dyn Read + Send>),
+    );
+    let t0 = Instant::now();
+    let st = loop {
+        match ch.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if t0.elapsed() > Duration::from_secs(secs) => {
+                crate::live::reap_pub(&mut ch);
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break None,
+        }
+    };
+    crate::live::untrack_pid(ch.id() as i32);
+    let mut out = o.join().unwrap_or_default();
+    let er = e.join().unwrap_or_default();
+    if !er.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&er);
+    }
+    let out = crate::live::strip_pub(&out);
+    let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    let (ok, sum, note) = match st.and_then(|s| s.code()) {
+        Some(0) => (
+            true,
+            ls.last().map(|l| one(l, 48)).unwrap_or_else(|| "ok".into()),
+            String::new(),
+        ),
+        Some(c) => (false, format!("exit {c}"), format!("\n[exit code {c}]")),
+        None => (
+            false,
+            format!("timed out after {secs}s"),
+            format!("\n[killed after {secs}s]"),
+        ),
+    };
+    Out {
+        body: tail(&ls),
+        text: cap(format!("{out}{note}")),
+        ok,
+        sum,
+    }
+}
+
+/// Files under `root`, skipping version control and build folders.
+fn walk(root: &Path, out: &mut Vec<PathBuf>) {
+    // lint-allow(swallowed-error): an unreadable folder is skipped like in any file search
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        if out.len() >= 20_000 {
+            return;
+        }
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                if !SKIP.contains(&n.as_ref()) {
+                    walk(&p, out);
+                }
+            }
+            Ok(t) if t.is_file() => out.push(p),
+            _ => {}
+        }
+    }
+}
+
+/// Whether `s` matches glob `p`: `*` within a path part, `**` across parts, `?` one character.
+pub(crate) fn gmatch(p: &str, s: &str) -> bool {
+    fn go(p: &[char], s: &[char]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some('*'), _) if p.get(1) == Some(&'*') => {
+                let r = if p.get(2) == Some(&'/') {
+                    &p[3..]
+                } else {
+                    &p[2..]
+                };
+                (0..=s.len()).any(|i| go(r, &s[i..]))
+            }
+            (Some('*'), _) => (0..=s.len())
+                .take_while(|&i| i == 0 || s[i - 1] != '/')
+                .any(|i| go(&p[1..], &s[i..])),
+            (Some('?'), Some(c)) if *c != '/' => go(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<char> = p.chars().collect();
+    let s: Vec<char> = s.chars().collect();
+    go(&p, &s)
+}
+
+fn rel(p: &Path) -> String {
+    p.strip_prefix(".")
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn glob(a: &Value) -> Out {
+    let pat = sv(a, "pattern");
+    let pat = pat.trim_start_matches("./");
+    let mut fs = vec![];
+    walk(Path::new("."), &mut fs);
+    let hits: Vec<String> = fs
+        .iter()
+        .map(|p| rel(p))
+        .filter(|r| gmatch(pat, r) || (!pat.contains('/') && gmatch(pat, &base(r))))
+        .take(500)
+        .collect();
+    Out {
+        sum: format!("{} files", hits.len()),
+        text: if hits.is_empty() {
+            "no files match".into()
+        } else {
+            hits.join("\n")
+        },
+        ok: true,
+        body: vec![],
+    }
+}
+
+fn grep(a: &Value) -> Out {
+    let pat = sv(a, "pattern");
+    let path = {
+        let p = sv(a, "path");
+        if p.is_empty() { ".".to_string() } else { p }
+    };
+    let g = sv(a, "glob");
+    let text = if let Some(rg) = crate::sys::which("rg") {
+        let mut c = Command::new(rg);
+        c.args([
+            "-n",
+            "--no-heading",
+            "-S",
+            "--max-columns",
+            "300",
+            "-e",
+            &pat,
+        ]);
+        if !g.is_empty() {
+            c.args(["-g", &g]);
+        }
+        c.arg(&path).stdin(Stdio::null());
+        match c.output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(e) => return Out::err(format!("rg: {e}")),
+        }
+    } else {
+        // without ripgrep: plain substring search
+        let mut fs = vec![];
+        walk(Path::new(&path), &mut fs);
+        let mut s = String::new();
+        for f in fs {
+            let r = rel(&f);
+            if !g.is_empty() && !gmatch(&g, &base(&r)) && !gmatch(&g, &r) {
+                continue;
+            }
+            if let Ok(t) = std::fs::read_to_string(&f) {
+                for (i, l) in t.lines().enumerate().filter(|(_, l)| l.contains(&pat)) {
+                    s.push_str(&format!("{r}:{}:{}\n", i + 1, one(l, 300)));
+                }
+            }
+        }
+        s
+    };
+    let n = text.lines().count();
+    let text: String = text.lines().take(300).collect::<Vec<_>>().join("\n");
+    Out {
+        sum: format!("{n} matches"),
+        text: if n == 0 {
+            "no matches".into()
+        } else {
+            cap(text)
+        },
+        ok: true,
+        body: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_match_like_a_shell() {
+        assert!(gmatch("src/**/*.rs", "src/engine/native/tools.rs"));
+        assert!(gmatch("src/**/*.rs", "src/lib.rs"));
+        assert!(gmatch("*.rs", "lib.rs"));
+        assert!(!gmatch("*.rs", "src/lib.rs"));
+        assert!(gmatch("Cargo.???l", "Cargo.toml"));
+        assert!(!gmatch("src/*.rs", "src/a/b.rs"));
+    }
+
+    #[test]
+    fn edit_replaces_once_and_refuses_ambiguity() {
+        let d = crate::scratch::Scratch::new("edit");
+        let f = d.join("a.txt");
+        let fp = f.to_string_lossy().to_string();
+        std::fs::write(&f, "one\ntwo\ntwo\n").unwrap();
+        let o = edit(&json!({"path": fp, "old": "two", "new": "2"}));
+        assert!(!o.ok && o.text.contains("2 times"));
+        let o = edit(&json!({"path": fp, "old": "one", "new": "1"}));
+        assert!(o.ok && o.sum == "+1 -1");
+        let o = edit(&json!({"path": fp, "old": "two", "new": "2", "all": true}));
+        assert!(o.ok);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1\n2\n2\n");
+        let o = read(&json!({"path": fp, "offset": 2, "limit": 1}));
+        assert_eq!(o.text, "     2\t2\n");
+        assert_eq!(o.sum, "3 lines");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_reports_exit_codes_and_timeouts() {
+        let o = bash(&json!({"command": "echo hi; echo err >&2"}));
+        assert!(o.ok && o.text.contains("hi") && o.text.contains("err"));
+        let o = bash(&json!({"command": "exit 3"}));
+        assert!(!o.ok && o.sum == "exit 3");
+        let o = bash(&json!({"command": "sleep 5", "timeout": 1}));
+        assert!(!o.ok && o.sum.contains("timed out"));
+    }
+
+    #[test]
+    fn only_writes_and_commands_need_permission() {
+        assert_eq!(need("read"), Need::Read);
+        assert_eq!(need("glob"), Need::Read);
+        assert_eq!(need("edit"), Need::Edit);
+        assert_eq!(need("bash"), Need::Shell);
+    }
+}

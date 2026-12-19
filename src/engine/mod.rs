@@ -5,6 +5,7 @@
 pub(crate) mod agy;
 mod cli;
 pub(crate) mod codex;
+pub(crate) mod native;
 pub(crate) mod opencode;
 
 use std::collections::HashMap;
@@ -40,6 +41,10 @@ pub(crate) struct Call {
 pub(crate) enum Ev {
     /// The model that actually runs, once the engine names it.
     Model(String),
+    /// A user message from a resumed session.
+    User(String),
+    /// A permission question about this action; the answer goes to [`Engine::answer`].
+    Ask(String),
     /// Reply (`think` false) or thinking text under `key`; replaces what `key` showed before.
     Msg {
         key: String,
@@ -109,11 +114,58 @@ pub(crate) trait Engine {
     fn commands(&self) -> Vec<(String, String)>;
     /// Whether the engine reports context and limit numbers for the usage bars.
     fn limits(&self) -> bool;
+    /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always.
+    fn answer(&mut self, _c: char) {}
+    /// Environment folders whose `.claude/skills` this session may use.
+    fn set_env(&mut self, dirs: Vec<std::path::PathBuf>);
 }
 
-/// Picks an engine by name: `codex`, `opencode` or `agy` (`antigravity`).
+/// Skills under the environment folders `dirs` as (name, description, path of SKILL.md).
+pub(crate) fn skills(dirs: &[std::path::PathBuf]) -> Vec<(String, String, std::path::PathBuf)> {
+    let mut v = vec![];
+    for d in dirs {
+        // lint-allow(swallowed-error): an environment without a skills folder simply has no skills
+        let Ok(rd) = std::fs::read_dir(d.join(".claude").join("skills")) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let f = e.path().join("SKILL.md");
+            // lint-allow(swallowed-error): a folder without a SKILL.md is not a skill
+            let Ok(t) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            let field = |k: &str| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .map(|x| x.trim().trim_matches('"').to_string())
+            };
+            let name = field("name:").unwrap_or_else(|| e.file_name().to_string_lossy().into());
+            v.push((
+                name,
+                one(&field("description:").unwrap_or_default(), 200),
+                f,
+            ));
+        }
+    }
+    v.sort();
+    v
+}
+
+/// The skills as text for a model: when to use them and where each `SKILL.md` is.
+pub(crate) fn skill_text(s: &[(String, String, std::path::PathBuf)]) -> String {
+    let mut t = String::from(
+        "# Skills\n\nWhen a task fits a skill, read its SKILL.md first and follow it.\n",
+    );
+    for (n, d, p) in s {
+        t.push_str(&format!("- {n}: {d} ({})\n", p.display()));
+    }
+    t
+}
+
+/// Picks an engine by name: `native`, `codex`, `opencode` or `agy` (`antigravity`).
 pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     Some(match n {
+        "native" => Box::new(native::Native::new(args)),
         "codex" => Box::new(cli::Cli::new(codex::Codex, args)),
         "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), args)),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), args)),
@@ -289,6 +341,11 @@ impl App {
         if let Some(e) = &mut self.en {
             e.stop();
         }
+        if let Some(i) = self.ask.take()
+            && let Some(B::Ask(a)) = self.bs.get_mut(i)
+        {
+            a.ans = Some('n');
+        }
         for b in self.bs.iter_mut() {
             if let B::Tl(t) = b
                 && t.st == St::Run
@@ -321,6 +378,7 @@ impl App {
             "resume" if !arg.trim().is_empty() => {
                 if let Some(e) = &mut self.en {
                     e.resume(arg.trim());
+                    self.mname = e.model();
                 }
                 self.toast("next message resumes that session");
             }
@@ -345,6 +403,17 @@ impl App {
         }
     }
 
+    /// Answers the engine's open permission question.
+    pub(crate) fn eanswer(&mut self, c: char) {
+        let Some(i) = self.ask.take() else { return };
+        if let Some(B::Ask(a)) = self.bs.get_mut(i) {
+            a.ans = Some(c);
+        }
+        if let Some(e) = &mut self.en {
+            e.answer(c);
+        }
+    }
+
     /// The engine's commands for the `/` menu, after `clear`.
     pub(crate) fn ecmds(&self) -> Vec<(String, String)> {
         let mut v = vec![(
@@ -362,6 +431,11 @@ impl App {
         let now = self.t.max(1);
         match ev {
             Ev::Model(m) => self.mname = m,
+            Ev::User(t) => self.bs.push(B::U(t, String::new())),
+            Ev::Ask(cmd) => {
+                self.bs.push(B::Ask(crate::Ask { cmd, ans: None }));
+                self.ask = Some(self.bs.len() - 1);
+            }
             Ev::Msg { key, think, text } => {
                 let b = if think { B::Th(text) } else { B::T(text) };
                 match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
