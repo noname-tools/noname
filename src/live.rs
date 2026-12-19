@@ -902,6 +902,66 @@ impl App {
     }
 }
 
+fn nof(n: usize, w: &str) -> String {
+    if n == 1 {
+        format!("1 {w}")
+    } else {
+        format!("{n} {w}s")
+    }
+}
+
+fn hasimg(c: &Value) -> bool {
+    c["content"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x["type"] == "image"))
+}
+
+fn rsum(c: &Value, m: &Value, txt: &str) -> String {
+    let f = &m["file"];
+    match m["type"].as_str() {
+        Some("image") => {
+            let d = &f["dimensions"];
+            match (d["originalWidth"].as_u64(), d["originalHeight"].as_u64()) {
+                (Some(w), Some(h)) => format!("image {w}×{h}"),
+                _ => "image".into(),
+            }
+        }
+        Some("pdf") => "pdf".into(),
+        Some("file_unchanged") => "unchanged".into(),
+        Some("notebook") if f["cells"].is_array() => {
+            nof(f["cells"].as_array().map_or(0, Vec::len), "cell")
+        }
+        _ => match f["numLines"].as_u64() {
+            Some(n) => nof(n as usize, "line"),
+            None if hasimg(c) => "image".into(),
+            None => nof(txt.lines().count(), "line"),
+        },
+    }
+}
+
+fn gsum(m: &Value, ls: &[&str]) -> String {
+    let k = |key: &str| m[key].as_u64().map(|n| n as usize);
+    let r = match m["mode"].as_str() {
+        Some("content") => k("numLines").map(|n| nof(n, "line")),
+        Some("count") => k("numMatches").map(|n| {
+            if n == 1 {
+                "1 match".into()
+            } else {
+                format!("{n} matches")
+            }
+        }),
+        _ => k("numFiles").map(|n| nof(n, "file")),
+    };
+    r.unwrap_or_else(|| {
+        let n = match ls {
+            [x] if x.starts_with("No files found") || x.starts_with("No matches found") => 0,
+            [x, r @ ..] if x.starts_with("Found ") => r.len(),
+            _ => ls.len(),
+        };
+        nof(n, "result")
+    })
+}
+
 fn sv(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
@@ -3813,8 +3873,8 @@ impl App {
                         s.join(" · ")
                     };
                 }
-                Tk::Read => t.sum = format!("{} lines", txt.lines().count()),
-                Tk::Grep => t.sum = format!("{} results", ls.len()),
+                Tk::Read => t.sum = rsum(c, m, &txt),
+                Tk::Grep => t.sum = gsum(m, &ls),
                 Tk::Bash => {
                     t.sum = match ls.last() {
                         Some(l) if !l.starts_with('(') => one(l, 48),
@@ -3829,10 +3889,12 @@ impl App {
                         .collect();
                 }
                 _ => {
-                    t.sum = if ls.is_empty() {
+                    t.sum = if hasimg(c) {
+                        "image".into()
+                    } else if ls.is_empty() {
                         "done".into()
                     } else {
-                        format!("{} lines", ls.len())
+                        nof(ls.len(), "line")
                     };
                     t.body = ls.iter().take(12).map(|l| Ln::P(one(l, 200))).collect();
                 }
@@ -3992,6 +4054,44 @@ mod arg_tests {
             "verylongdirectoryname-".repeat(8)
         );
         assert_eq!(esc(&p), want);
+    }
+
+    #[test]
+    fn read_summaries_match_the_content() {
+        let none = json!({});
+        let img = json!({"type": "image", "file": {"type": "image/png", "dimensions": {"originalWidth": 720, "originalHeight": 1280}}});
+        assert_eq!(rsum(&none, &img, ""), "image 720×1280");
+        assert_eq!(rsum(&none, &json!({"type": "image"}), ""), "image");
+        let blk = json!({"content": [{"type": "image", "source": {}}]});
+        assert_eq!(rsum(&blk, &none, ""), "image");
+        assert_eq!(rsum(&none, &json!({"type": "pdf", "file": {}}), ""), "pdf");
+        let txt = json!({"type": "text", "file": {"numLines": 1}});
+        assert_eq!(rsum(&none, &txt, "a\nb\n<system-reminder>"), "1 line");
+        assert_eq!(rsum(&none, &none, "a\nb"), "2 lines");
+    }
+
+    #[test]
+    fn grep_summaries_skip_the_header() {
+        let none = json!({});
+        assert_eq!(gsum(&none, &["Found 2 files", "a.rs", "b.rs"]), "2 results");
+        assert_eq!(gsum(&none, &["No files found"]), "0 results");
+        assert_eq!(gsum(&none, &["a.rs:1:x"]), "1 result");
+        assert_eq!(
+            gsum(&json!({"mode": "files_with_matches", "numFiles": 3}), &[]),
+            "3 files"
+        );
+        assert_eq!(
+            gsum(&json!({"mode": "content", "numLines": 1}), &[]),
+            "1 line"
+        );
+        assert_eq!(
+            gsum(&json!({"mode": "count", "numMatches": 4}), &[]),
+            "4 matches"
+        );
+        assert_eq!(
+            gsum(&json!({"filenames": [], "numFiles": 0}), &[]),
+            "0 files"
+        );
     }
 
     #[test]
