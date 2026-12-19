@@ -53,7 +53,7 @@ It is a single self-contained binary with no runtime to install. It is made for 
 **More**
 - a [code view](#code-view) with file tree, tabs, git gutter, language servers and vim keys
 - [environments](#environments): skill sets that only load when you ask for them
-- other [engines](#engines): Codex, opencode and the Antigravity CLI
+- other [engines](#engines): any model through the native engine (Ollama, OpenRouter, OpenAI, Gemini, Anthropic API and more), plus Codex, opencode and the Antigravity CLI
 - local voice dictation, remote control from claude.ai, self updates on a stable or nightly track
 
 <table>
@@ -111,6 +111,7 @@ noname -c           # continue the latest session
 noname -r <id>      # resume a session
 noname code [path]  # only the code view, no chat
 noname design       # start in the environment "design" (see Environments)
+noname --native -m ollama/qwen3   # any model, through noname's own agent loop
 noname --codex      # use Codex as the engine (also --opencode, --agy)
 ```
 
@@ -177,7 +178,9 @@ An environment is a set of skills that only loads when you ask for it, so a desi
 
 Start it with `noname design`, `noname --env design` or `NONAME_ENV=design`. A first word only counts as an environment when that folder exists, so anything else still goes to `claude`. `code` stays the code view, so an environment named code needs `--env code`.
 
-noname passes the folder to `claude` with `--add-dir`, which loads its skills next to your global ones, and the window title shows the environment (`noname design · project`). Unlike `--profile`, it keeps your one Claude config: same login, sessions and settings. Environments only work with the claude engine.
+noname passes the folder to `claude` with `--add-dir`, which loads its skills next to your global ones, and the window title shows the environment (`noname design · project`). Unlike `--profile`, it keeps your one Claude config: same login, sessions and settings.
+
+Environments work with every engine: `noname --native design` puts the skills in the system prompt, and Codex, opencode and agy get the list of skills with the first message of a new session, since their CLIs have no flag for extra skill folders.
 
 ## Engines
 
@@ -185,11 +188,28 @@ Claude Code is the default engine. noname can also drive:
 
 | flag | engine | note |
 |---|---|---|
+| `--native` | noname's own agent loop | any model through its API, see [Native engine](#native-engine) |
 | `--codex` | [Codex](https://github.com/openai/codex) | |
 | `--opencode` | [opencode](https://opencode.ai) | the `/` menu adds `/models` (`/models provider/model` switches), `/sessions`, `/agents`, `/mcps`, `/stats` and opencode's custom commands and skills |
 | `--agy` | Antigravity CLI | |
 
-`NONAME_ENGINE=codex|opencode|agy` does the same. These engines run one process per message and cannot ask for permission, so allow trusted commands in their own config or use auto or bypass mode. Debug any engine with `NONAME_ENGINE_LOG=/tmp/events.log`.
+`NONAME_ENGINE=native|codex|opencode|agy` does the same. Codex, opencode and agy run one process per message and cannot ask for permission, so allow trusted commands in their own config or use auto or bypass mode. Debug them with `NONAME_ENGINE_LOG=/tmp/events.log`.
+
+### Native engine
+
+`noname --native -m provider/model` talks to a model API directly, with noname's own tools (read, write, edit, bash, grep, glob). It asks before edits and commands like Claude Code: default asks, accept edits allows edits, plan only reads, auto and bypass allow everything.
+
+Built-in providers: `ollama`, `lmstudio`, `openrouter`, `openai`, `anthropic`, `gemini`, `groq`, `deepseek`, `mistral`. Their keys come from the usual variables (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, ...); local servers need none. Add or change a provider with a plain file in `~/.config/noname/providers/` (`%APPDATA%\noname\providers\` on Windows):
+
+```ini
+# ~/.config/noname/providers/work
+url   = https://llm.example.com/v1
+key   = env:WORK_LLM_KEY        # or cmd:pass show llm, or file:/path
+api   = openai                  # or anthropic
+model = big-model
+```
+
+In a session, `/model provider/model` switches (and is remembered), `/models` lists what a provider offers, `/providers` shows which keys are set. Sessions are saved as JSON lines in `~/.local/share/noname/sessions/`; `noname --native -c` continues the latest one in this folder, `-r ID` a given one. Requests go through the system `curl`, so keys never appear in the process list. `AGENTS.md` or `CLAUDE.md` of the working folder becomes part of the system prompt.
 
 ## Customize
 
@@ -225,7 +245,8 @@ base    = #0a0a0a
 | `NONAME_COLOR` | `truecolor`, `256` or `16`; overrides colour detection |
 | `NONAME_ASCII` | `1` uses plain stand-ins for symbols that basic fonts lack, `0` never does |
 | `NONAME_ENV` | environment to start in |
-| `NONAME_ENGINE` | `codex`, `opencode` or `agy` |
+| `NONAME_ENGINE` | `native`, `codex`, `opencode` or `agy` |
+| `NONAME_MODEL` | model of the native engine, as `provider/model` |
 | `NONAME_ENGINE_LOG` | file to write the raw engine events to |
 | `NONAME_OPEN` | command that opens files, `{}` is the path and `{line}` the line |
 | `NONAME_NO_UPDATE` | turns automatic updates off |

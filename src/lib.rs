@@ -3944,29 +3944,15 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
         live::setcodemode(/* on = */ true);
     }
-    let args = profarg(args)?;
+    // engine flags go first, so `noname --codex design` still finds the environment
+    let args = profarg(strip_engine_flags(args))?;
     // `noname code` stays the code view; an env named code needs `--env code`
-    let (asked, args) = take_env(args, |w| {
+    let (asked, mut args) = take_env(args, |w| {
         w != "code"
             && std::path::Path::new(&sys::cfgfile(&format!("envs/{w}")))
                 .join(".claude")
                 .is_dir()
     })?;
-    let mut args: Vec<String> = args
-        .into_iter()
-        .filter(|x| {
-            !matches!(
-                x.as_str(),
-                "--native"
-                    | "--codex"
-                    | "--opencode"
-                    | "--agy"
-                    | "--antigravity"
-                    | "--codemode"
-                    | "--code-mode"
-            )
-        })
-        .collect();
     let solo = args.first().is_some_and(|x| x == "code");
     let env = pick_env(asked, std::env::var("NONAME_ENV").ok(), solo);
     let mut envdir = None;
@@ -4948,6 +4934,24 @@ fn take_env(
         }
     }
     Ok((env, out))
+}
+
+/// `args` without noname's own engine flags, which the engine CLIs would not understand.
+fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|x| {
+            !matches!(
+                x.as_str(),
+                "--native"
+                    | "--codex"
+                    | "--opencode"
+                    | "--agy"
+                    | "--antigravity"
+                    | "--codemode"
+                    | "--code-mode"
+            )
+        })
+        .collect()
 }
 
 /// The engine asked for with `--native`, `--codex`, `--opencode` or `--agy` (`--antigravity`),
@@ -5992,6 +5996,14 @@ mod fix_tests {
         assert_eq!((e, r), (None, v(&["hello"])));
         let (e, r) = t(&["-r", "design"], &known);
         assert_eq!((e, r), (None, v(&["-r", "design"])));
+    }
+
+    #[test]
+    fn an_environment_follows_an_engine_flag() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = strip_engine_flags(v(&["--codex", "design", "-m", "x"]));
+        let (e, r) = take_env(a, |w| w == "design").expect("valid");
+        assert_eq!((e.as_deref(), r), (Some("design"), v(&["-m", "x"])));
     }
 
     #[test]
