@@ -612,10 +612,6 @@ pub struct App {
     pub t0: u64,
     /// Index in `bs` of the latest started tool block; the engines set it and nothing reads it.
     pub sel: Option<usize>,
-    /// Session names of the mock engine; set in `App::new` and not read anywhere in `src`.
-    pub ses: Vec<&'static str>,
-    /// Index into `ses`; set in `App::new` and not read anywhere in `src`.
-    pub si: usize,
     /// Where the text cursor was placed in the last drawn frame, if anywhere.
     pub cp: Cell<Option<(u16, u16)>>,
     /// Largest valid value of `scr`, set by the drawing code from the chat height.
@@ -1024,8 +1020,6 @@ impl App {
             toast: None,
             t0: 0,
             sel: None,
-            ses: vec!["rusttok", "wargame", "hivemind"],
-            si: 0,
             cp: Cell::new(None),
             smax: Cell::new(usize::MAX),
             tc: 0,

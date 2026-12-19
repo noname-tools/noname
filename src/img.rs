@@ -519,7 +519,6 @@ pub fn clip() -> Clip {
     Clip::Empty
 }
 
-#[allow(dead_code)]
 fn text(b: Vec<u8>) -> Clip {
     let s = String::from_utf8_lossy(&b).into_owned();
     if s.is_empty() {
