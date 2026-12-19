@@ -3923,6 +3923,7 @@ pub fn wsegs2(segs: &[(String, Style)], w0: usize, w: usize) -> Vec<Vec<Span<'st
 }
 
 /// Styles for rendering markdown and code in the chat.
+#[derive(Hash)]
 pub struct Md {
     /// Normal text.
     pub t: Style,
@@ -3991,6 +3992,11 @@ fn lkey(s: &str) -> String {
 }
 
 fn note_link(lb: &str, u: &str) {
+    MD_NOTED.with(|n| {
+        if let Some(v) = n.borrow_mut().as_mut() {
+            v.push((lb.to_string(), u.to_string()));
+        }
+    });
     if let Ok(mut m) = LINKS.lock() {
         if m.len() > 4096 {
             m.clear();
@@ -4326,8 +4332,61 @@ fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     }
 }
 
-/// Renders markdown text `s` into lines for width `w`.
+/// Rendered markdown kept between frames: the lines and the links noted while rendering them.
+type MdOut = (Vec<Line<'static>>, Vec<(String, String)>);
+
+/// Entries in each generation of the markdown cache; the cache holds at most two.
+const MD_CAP: usize = 4096;
+
+thread_local! {
+    /// The markdown cache, keyed by a hash of the text, the width and the styles. Two
+    /// generations: a hit in the old one moves to the current one, and when the current one is
+    /// full it becomes the old one, so whatever the last frames drew stays cached.
+    static MD_CACHE: std::cell::RefCell<[std::collections::HashMap<u64, MdOut>; 2]> =
+        std::cell::RefCell::new(Default::default());
+    /// Links noted by `note_link` while `md` renders uncached text, so a later hit can note them again.
+    static MD_NOTED: std::cell::RefCell<Option<Vec<(String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Renders markdown text `s` into lines for width `w`. The chat redraws every message on each
+/// frame, so results are cached; a hit notes the message's links again for `link_target`.
 pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (s, w, m).hash(&mut h);
+    let k = h.finish();
+    let hit = MD_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(e) = c[0].get(&k) {
+            return Some(e.clone());
+        }
+        let e = c[1].remove(&k)?;
+        c[0].insert(k, e.clone());
+        Some(e)
+    });
+    if let Some((ls, lk)) = hit {
+        if let Ok(mut map) = LINKS.lock() {
+            for (lb, u) in lk {
+                map.insert(lkey(&lb), u);
+            }
+        }
+        return ls;
+    }
+    MD_NOTED.with(|n| *n.borrow_mut() = Some(vec![]));
+    let ls = md_uncached(s, w, m);
+    let lk = MD_NOTED.with(|n| n.borrow_mut().take()).unwrap_or_default();
+    MD_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c[0].len() >= MD_CAP {
+            c[1] = std::mem::take(&mut c[0]);
+        }
+        c[0].insert(k, (ls.clone(), lk));
+    });
+    ls
+}
+
+fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
     let mut o = vec![];
     let mut inf = false;
     let mut tb: Vec<&str> = vec![];
@@ -6753,6 +6812,30 @@ mod md_tests {
     fn short_code_lines_stay_whole() {
         let ls = md("```\n  let x = 1;\n\n```", 80, &mdt());
         assert_eq!(text(&ls[0]), "  |   let x = 1;");
+    }
+
+    #[test]
+    fn cached_markdown_matches_a_fresh_render() {
+        let s = "a **b** `c`\n\n```rust\nfn x() {}\n```\n\n| k | v |\n|---|---|\n| 1 | 2 |";
+        let fresh = md_uncached(s, 30, &mdt());
+        assert_eq!(md(s, 30, &mdt()), fresh);
+        assert_eq!(md(s, 30, &mdt()), fresh);
+        assert_ne!(md(s, 12, &mdt()), fresh);
+    }
+
+    #[test]
+    fn a_cache_hit_notes_the_links_again() {
+        let s = "see [the cache doc](https://example.com/md-cache-test)";
+        md(s, 60, &mdt());
+        LINKS
+            .lock()
+            .expect("the links map is not poisoned")
+            .remove(&lkey("the cache doc"));
+        md(s, 60, &mdt());
+        assert_eq!(
+            link_target("the cache doc").as_deref(),
+            Some("https://example.com/md-cache-test")
+        );
     }
 }
 

@@ -1038,10 +1038,7 @@ impl V for V1 {
             };
             let wl = links(&bl, v0.saturating_sub(16), (v0 + vn + 16).min(nb), w);
             a.bv.set((nb, bh as usize));
-            *a.btx.borrow_mut() = bl
-                .iter()
-                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-                .collect();
+            sync_text(&mut a.btx.borrow_mut(), &bl);
             let ls = tail(bl, bh as usize, &mut scr);
             let pad_top = bh as usize - ls.len();
             let s0 = nb.saturating_sub(ls.len() + scr);

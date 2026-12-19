@@ -617,3 +617,31 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
     }
     v
 }
+
+/// Whether `l` reads `t` when its spans are joined.
+fn reads(l: &Line, t: &str) -> bool {
+    let mut rest = t;
+    for sp in &l.spans {
+        match rest.strip_prefix(sp.content.as_ref()) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
+/// Makes `bt` the plain text of the body lines `bl`, one string per line. Lines that did not
+/// change since the last frame keep their string, so a long chat does not reallocate every frame.
+pub(crate) fn sync_text(bt: &mut Vec<String>, bl: &[Line]) {
+    bt.truncate(bl.len());
+    for (i, l) in bl.iter().enumerate() {
+        if let Some(t) = bt.get_mut(i) {
+            if !reads(l, t) {
+                t.clear();
+                l.spans.iter().for_each(|sp| t.push_str(&sp.content));
+            }
+        } else {
+            bt.push(l.spans.iter().map(|sp| sp.content.as_ref()).collect());
+        }
+    }
+}
