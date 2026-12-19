@@ -1,6 +1,6 @@
 {
     "version": "@VERSION@",
-    "description": "A calm, beautiful terminal front end for Claude Code",
+    "description": "A quiet terminal UI for Claude Code, written in Rust",
     "homepage": "https://github.com/noname-tools/noname",
     "license": "AGPL-3.0-only",
     "architecture": {
