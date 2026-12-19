@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -46,11 +47,16 @@ const SKIP: [&str; 6] = [".git", "node_modules", "target", ".venv", "dist", "bui
 
 /// A command line run by the platform shell.
 pub(crate) fn shell(c: &str) -> Command {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // cmd does not understand Rust's \" quoting, so the line goes in unchanged
         let mut x = Command::new("cmd");
-        x.args(["/C", c]);
+        x.arg("/C").raw_arg(c);
         x
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         let mut x = Command::new("sh");
         x.args(["-c", c]);
         x
@@ -136,13 +142,13 @@ fn cap(mut s: String) -> String {
     s
 }
 
-/// Runs tool `n` with arguments `a`.
-pub(crate) fn run(n: &str, a: &Value) -> Out {
+/// Runs tool `n` with arguments `a`; a long command ends early when `stop` is set.
+pub(crate) fn run(n: &str, a: &Value, stop: &AtomicBool) -> Out {
     match n {
         "read" => read(a),
         "write" => write(a),
         "edit" => edit(a),
-        "bash" => bash(a),
+        "bash" => bash(a, stop),
         "grep" => grep(a),
         "glob" => glob(a),
         _ => Out::err(format!("no tool named {n}")),
@@ -233,7 +239,7 @@ fn edit(a: &Value) -> Out {
     }
 }
 
-fn bash(a: &Value) -> Out {
+fn bash(a: &Value, stop: &AtomicBool) -> Out {
     let c = sv(a, "command");
     let secs = a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800);
     let mut cmd = shell(&c);
@@ -266,9 +272,15 @@ fn bash(a: &Value) -> Out {
             .map(|x| Box::new(x) as Box<dyn Read + Send>),
     );
     let t0 = Instant::now();
+    let mut stopped = false;
     let st = loop {
         match ch.try_wait() {
             Ok(Some(st)) => break Some(st),
+            Ok(None) if stop.load(Ordering::Relaxed) => {
+                stopped = true;
+                crate::live::reap_pub(&mut ch);
+                break None;
+            }
             Ok(None) if t0.elapsed() > Duration::from_secs(secs) => {
                 crate::live::reap_pub(&mut ch);
                 break None;
@@ -277,6 +289,10 @@ fn bash(a: &Value) -> Out {
             Err(_) => break None,
         }
     };
+    // the shell ran in its own process group: whatever it left running in the background
+    // would hold the output pipes open and the reads below would never end
+    #[cfg(unix)]
+    crate::sys::kill(ch.id() as i32);
     crate::live::untrack_pid(ch.id() as i32);
     let mut out = o.join().unwrap_or_default();
     let er = e.join().unwrap_or_default();
@@ -295,6 +311,11 @@ fn bash(a: &Value) -> Out {
             String::new(),
         ),
         Some(c) => (false, format!("exit {c}"), format!("\n[exit code {c}]")),
+        None if stopped => (
+            false,
+            "interrupted".into(),
+            "\n[stopped by the user]".into(),
+        ),
         None => (
             false,
             format!("timed out after {secs}s"),
@@ -411,7 +432,8 @@ fn grep(a: &Value) -> Out {
         if !g.is_empty() {
             c.args(["-g", &g]);
         }
-        c.arg(&path).stdin(Stdio::null());
+        // `--` keeps a path like `--pre=sh` from turning into an option that runs commands
+        c.arg("--").arg(&path).stdin(Stdio::null());
         match c.output() {
             Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
             Err(e) => return Out::err(format!("rg: {e}")),
@@ -483,12 +505,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bash_reports_exit_codes_and_timeouts() {
-        let o = bash(&json!({"command": "echo hi; echo err >&2"}));
+        let go = AtomicBool::new(false);
+        let o = bash(&json!({"command": "echo hi; echo err >&2"}), &go);
         assert!(o.ok && o.text.contains("hi") && o.text.contains("err"));
-        let o = bash(&json!({"command": "exit 3"}));
+        let o = bash(&json!({"command": "exit 3"}), &go);
         assert!(!o.ok && o.sum == "exit 3");
-        let o = bash(&json!({"command": "sleep 5", "timeout": 1}));
+        let o = bash(&json!({"command": "sleep 5", "timeout": 1}), &go);
         assert!(!o.ok && o.sum.contains("timed out"));
+        // a background job that keeps the output pipe open does not hang the call
+        let t = std::time::Instant::now();
+        let o = bash(&json!({"command": "sleep 30 & echo started"}), &go);
+        assert!(o.ok && o.text.contains("started"));
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let o = bash(&json!({"command": "sleep 30"}), &AtomicBool::new(true));
+        assert_eq!(o.sum, "interrupted");
+    }
+
+    #[test]
+    fn a_path_that_looks_like_an_option_stays_a_path() {
+        let o = grep(&json!({"pattern": "x", "path": "--version"}));
+        assert!(!o.text.contains("ripgrep"), "{}", o.text);
     }
 
     #[test]

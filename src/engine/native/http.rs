@@ -1,9 +1,12 @@
 //! HTTP through the system `curl`, like the self-updater, so noname needs no TLS stack.
-//! URL, headers and body go to curl as a config on stdin: API keys never show up in the
-//! process list or on disk.
+//! URL and headers go to curl as a config on stdin, so API keys never show up in the process
+//! list or on disk. The body goes through a file only the user can read, because curl caps a
+//! config line at a few megabytes and a long session with images is bigger.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -16,17 +19,52 @@ fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// The curl config for one request.
-pub(crate) fn config(url: &str, headers: &[(String, String)], body: Option<&Value>) -> String {
+/// The curl config for one request; `body` is the file holding the request body.
+pub(crate) fn config(
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&std::path::Path>,
+) -> String {
     let mut c = format!("url = {}\nsilent\nshow-error\nno-buffer\n", q(url));
     for (k, v) in headers {
         c.push_str(&format!("header = {}\n", q(&format!("{k}: {v}"))));
     }
     if let Some(b) = body {
         c.push_str("header = \"Content-Type: application/json\"\n");
-        c.push_str(&format!("data-binary = {}\n", q(&b.to_string())));
+        c.push_str(&format!(
+            "data-binary = {}\n",
+            q(&format!("@{}", b.display()))
+        ));
     }
     c
+}
+
+/// A request body on disk, readable only by the user and removed when dropped.
+struct Body(PathBuf);
+
+impl Body {
+    fn new(v: &Value) -> Result<Body, String> {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("noname-req-{}-{n}.json", std::process::id()));
+        let mut o = std::fs::OpenOptions::new();
+        // a leftover from a crashed run with the same pid and number is replaced
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&p)
+            .and_then(|mut f| f.write_all(v.to_string().as_bytes()))
+            // lint-allow(flattened-error): the message is shown in the chat, which takes text
+            .map_err(|e| format!("request body {}: {e}", p.display()))?;
+        Ok(Body(p))
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        // lint-allow(drop-call-result): cleanup in drop has nowhere to report a failure
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn spawn(cfg: String) -> Result<Child, String> {
@@ -67,7 +105,7 @@ fn finish(ch: &mut Child) -> Result<(), String> {
 }
 
 /// POSTs `body` and calls `line` for every line of the answer as it streams in.
-/// `run` holds curl while it runs; killing it ends the stream early.
+/// `run` holds curl while it runs; killing it ends the stream early, and so does `stop`.
 ///
 /// # Errors
 ///
@@ -77,12 +115,21 @@ pub(crate) fn stream(
     headers: &[(String, String)],
     body: &Value,
     run: &Running,
+    stop: &AtomicBool,
     mut line: impl FnMut(&str),
 ) -> Result<(), String> {
-    let mut ch = spawn(config(url, headers, Some(body)))?;
+    let b = Body::new(body)?;
+    let mut ch = spawn(config(url, headers, Some(&b.0)))?;
     let out = ch.stdout.take().ok_or("curl has no stdout")?;
     if let Ok(mut r) = run.lock() {
         *r = Some(ch);
+    }
+    // a stop that came while curl started found nothing to kill
+    if stop.load(Ordering::Relaxed)
+        && let Some(mut c) = run.lock().ok().and_then(|mut r| r.take())
+    {
+        crate::live::untrack_pid(c.id() as i32);
+        crate::live::reap_pub(&mut c);
     }
     for l in BufReader::new(out).lines() {
         // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
@@ -122,10 +169,27 @@ mod tests {
         let c = config(
             "https://x/v1",
             &[("Authorization".into(), "Bearer a\"b".into())],
-            Some(&serde_json::json!({"t": "line\nwith \\ and \""})),
+            Some(std::path::Path::new("/tmp/b.json")),
         );
         assert!(c.contains("url = \"https://x/v1\"\n"));
         assert!(c.contains("header = \"Authorization: Bearer a\\\"b\"\n"));
-        assert!(c.contains(r#"data-binary = "{\"t\":\"line\\nwith \\\\ and \\\"\"}""#));
+        assert!(c.contains("data-binary = \"@/tmp/b.json\"\n"));
+    }
+
+    #[test]
+    fn the_body_file_is_private_and_goes_away() {
+        let b = Body::new(&serde_json::json!({"k": "secret"})).unwrap();
+        let p = b.0.clone();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"k":"secret"}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(b);
+        assert!(!p.exists());
     }
 }

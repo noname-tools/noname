@@ -20,21 +20,26 @@ use super::{Call, Engine, Ev, Prompt, Reply, one, skills};
 use crate::St;
 use tools::Need;
 
-/// What the agent thread sends back.
-enum Up {
-    Ev(Ev),
-    /// The history after the turn, to keep for the next one.
-    Hist(Vec<Value>),
-}
-
-/// Shared between the engine and its agent thread.
+/// Shared between the engine and the thread of one turn; every turn gets its own, so a
+/// stopped turn that is still finishing a tool can never pick up a later turn's state.
 struct Ctl {
     stop: AtomicBool,
     run: http::Running,
     /// Answers to permission questions.
     ans: Mutex<Option<Sender<char>>>,
-    /// Commands and tool kinds the user allowed for the whole session.
-    always: Mutex<HashSet<String>>,
+    /// The history as the turn goes, so a stop keeps what already happened.
+    hist: Mutex<Vec<Value>>,
+}
+
+impl Ctl {
+    fn new(hist: Vec<Value>, ans: Sender<char>) -> Arc<Ctl> {
+        Arc::new(Ctl {
+            stop: AtomicBool::new(false),
+            run: Arc::new(Mutex::new(None)),
+            ans: Mutex::new(Some(ans)),
+            hist: Mutex::new(hist),
+        })
+    }
 }
 
 /// The native engine.
@@ -43,8 +48,11 @@ pub(crate) struct Native {
     spec: String,
     hist: Vec<Value>,
     sid: String,
-    rx: Option<Receiver<Up>>,
-    ctl: Arc<Ctl>,
+    rx: Option<Receiver<Ev>>,
+    /// The running turn, if any.
+    ctl: Option<Arc<Ctl>>,
+    /// Commands and tool kinds the user allowed for the whole session.
+    always: Arc<Mutex<HashSet<String>>>,
     /// Events produced outside a turn (resumed history, command output).
     pend: Arc<Mutex<Vec<Ev>>>,
     /// Folders with extra skills (`<dir>/.claude/skills/<name>/SKILL.md`), from an environment.
@@ -280,17 +288,17 @@ fn always_key(name: &str, a: &Value) -> String {
 struct Turn {
     spec: String,
     tools: Value,
-    msgs: Vec<Value>,
     sys: String,
     mode: usize,
     ctl: Arc<Ctl>,
-    tx: Sender<Up>,
+    always: Arc<Mutex<HashSet<String>>>,
+    tx: Sender<Ev>,
     ans: Receiver<char>,
 }
 
 impl Turn {
     fn ev(&self, e: Ev) {
-        let _ = self.tx.send(Up::Ev(e));
+        let _ = self.tx.send(e);
     }
 
     fn stopped(&self) -> bool {
@@ -309,7 +317,13 @@ impl Turn {
         }
     }
 
-    fn run(mut self) {
+    fn push(&self, m: Value) {
+        if let Ok(mut h) = self.ctl.hist.lock() {
+            h.push(m);
+        }
+    }
+
+    fn run(self) {
         let mut tok = 0;
         for n in 0..200 {
             if self.stopped() {
@@ -340,7 +354,9 @@ impl Turn {
                 }
             };
             let mut msgs = vec![json!({"role": "system", "content": self.sys})];
-            msgs.extend(self.msgs.iter().cloned());
+            if let Ok(h) = self.ctl.hist.lock() {
+                msgs.extend(h.iter().cloned());
+            }
             let body = api::body(p.api, &model, &msgs, &self.tools);
             let mut st = api::Step::default();
             let (tk, hk) = (format!("t{n}"), format!("h{n}"));
@@ -349,6 +365,7 @@ impl Turn {
                 &api::headers(p.api, &key),
                 &body,
                 &self.ctl.run,
+                &self.ctl.stop,
                 |l| match st.line(p.api, l) {
                     Some(api::Piece::Text(t)) => self.ev(Ev::Delta {
                         key: tk.clone(),
@@ -376,13 +393,13 @@ impl Turn {
                 break;
             }
             tok += st.tok;
-            self.msgs.push(st.message());
+            self.push(st.message());
             if st.calls.is_empty() {
                 break;
             }
             for c in &st.calls {
                 let out = self.call(c);
-                self.msgs.push(
+                self.push(
                     json!({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out}),
                 );
             }
@@ -390,7 +407,6 @@ impl Turn {
         if tok > 0 {
             self.ev(Ev::Recap { tok, secs: None });
         }
-        let _ = self.tx.send(Up::Hist(std::mem::take(&mut self.msgs)));
         self.ev(Ev::Done);
     }
 
@@ -431,7 +447,7 @@ impl Turn {
             return "error: the user stopped the turn".into();
         }
         let ak = always_key(&c.name, &a);
-        let known = self.ctl.always.lock().is_ok_and(|s| s.contains(&ak));
+        let known = self.always.lock().is_ok_and(|s| s.contains(&ak));
         match allowed(self.mode, tools::need(&c.name)) {
             Err(why) => {
                 show(St::Err, why.into(), vec![]);
@@ -444,7 +460,7 @@ impl Turn {
                 };
                 match self.ask(what) {
                     Some('a') => {
-                        if let Ok(mut s) = self.ctl.always.lock() {
+                        if let Ok(mut s) = self.always.lock() {
                             s.insert(ak);
                         }
                     }
@@ -457,7 +473,7 @@ impl Turn {
             }
             Ok(_) => {}
         }
-        let o = tools::run(&c.name, &a);
+        let o = tools::run(&c.name, &a, &self.ctl.stop);
         show(if o.ok { St::Ok } else { St::Err }, o.sum, o.body);
         o.text
     }
@@ -488,12 +504,8 @@ impl Native {
             hist: vec![],
             sid: String::new(),
             rx: None,
-            ctl: Arc::new(Ctl {
-                stop: AtomicBool::new(false),
-                run: Arc::new(Mutex::new(None)),
-                ans: Mutex::new(None),
-                always: Mutex::new(HashSet::new()),
-            }),
+            ctl: None,
+            always: Arc::new(Mutex::new(HashSet::new())),
             pend: Arc::new(Mutex::new(vec![])),
             skills: vec![],
         };
@@ -523,6 +535,17 @@ impl Native {
         }
     }
 
+    /// Copies the running turn's history into the session.
+    fn take_hist(&mut self) {
+        if let Some(h) = self
+            .ctl
+            .as_ref()
+            .and_then(|c| c.hist.lock().ok().map(|h| h.clone()))
+        {
+            self.hist = h;
+        }
+    }
+
     fn note(&self, e: Ev) {
         if let Ok(mut p) = self.pend.lock() {
             p.push(e);
@@ -544,7 +567,15 @@ impl Native {
             s.push_str(&m.to_string());
         }
         s.push('\n');
-        if let Err(e) = std::fs::write(d.join(format!("{}.jsonl", self.sid)), s) {
+        // transcripts hold whatever the tools read, so only the user may read them
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let r = o
+            .open(d.join(format!("{}.jsonl", self.sid)))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes()));
+        if let Err(e) = r {
             self.note(Ev::Sys(format!("session not saved: {e}")));
         }
     }
@@ -610,19 +641,17 @@ impl Engine for Native {
             Value::Array(parts)
         };
         self.hist.push(json!({"role": "user", "content": content}));
-        self.ctl.stop.store(false, Ordering::Relaxed);
         let (tx, rx) = channel();
         let (atx, arx) = channel();
-        if let Ok(mut a) = self.ctl.ans.lock() {
-            *a = Some(atx);
-        }
+        let ctl = Ctl::new(self.hist.clone(), atx);
+        self.ctl = Some(ctl.clone());
         let t = Turn {
             spec: self.spec.clone(),
             tools: defs_for(self.agent.as_ref()),
-            msgs: self.hist.clone(),
             sys: system(&skills(&self.skills), self.agent.as_ref()),
             mode: p.mode,
-            ctl: self.ctl.clone(),
+            ctl,
+            always: self.always.clone(),
             tx,
             ans: arx,
         };
@@ -637,20 +666,18 @@ impl Engine for Native {
             .lock()
             .map(|mut p| std::mem::take(&mut *p))
             .unwrap_or_default();
-        let ups: Vec<Up> = match &self.rx {
+        let evs: Vec<Ev> = match &self.rx {
             Some(r) => r.try_iter().collect(),
             None => return out,
         };
-        for u in ups {
-            match u {
-                Up::Ev(Ev::Done) => {
-                    self.rx = None;
-                    self.save();
-                    out.push(Ev::Done);
-                }
-                Up::Ev(e) => out.push(e),
-                Up::Hist(h) => self.hist = h,
+        for e in evs {
+            if matches!(e, Ev::Done) {
+                self.take_hist();
+                self.rx = None;
+                self.ctl = None;
+                self.save();
             }
+            out.push(e);
         }
         out
     }
@@ -660,13 +687,17 @@ impl Engine for Native {
     }
 
     fn stop(&mut self) {
-        self.ctl.stop.store(true, Ordering::Relaxed);
-        if let Some(mut ch) = self.ctl.run.lock().ok().and_then(|mut r| r.take()) {
-            crate::live::untrack_pid(ch.id() as i32);
-            crate::live::reap_pub(&mut ch);
+        if let Some(c) = &self.ctl {
+            c.stop.store(true, Ordering::Relaxed);
+            if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
+                crate::live::untrack_pid(ch.id() as i32);
+                crate::live::reap_pub(&mut ch);
+            }
         }
-        // the thread still sends the history it has; a stop before that keeps the prompt only
+        // what the turn did so far stays, so the model knows about files it already changed
+        self.take_hist();
         self.rx = None;
+        self.ctl = None;
         self.save();
     }
 
@@ -702,7 +733,11 @@ impl Engine for Native {
     }
 
     fn answer(&mut self, c: char) {
-        if let Some(tx) = self.ctl.ans.lock().ok().and_then(|a| a.clone()) {
+        let tx = self
+            .ctl
+            .as_ref()
+            .and_then(|c| c.ans.lock().ok().and_then(|a| a.clone()));
+        if let Some(tx) = tx {
             let _ = tx.send(c);
         }
     }

@@ -368,6 +368,7 @@ impl App {
                     e.stop();
                     e.reset();
                 }
+                self.ask = None;
                 self.keys.clear();
                 self.busy = false;
                 self.sb = None;
@@ -565,6 +566,17 @@ mod tests {
         assert_eq!(f(&["--antigravity"], None), Some("agy"));
         assert_eq!(f(&[], Some("agy")), Some("agy"));
         assert_eq!(f(&[], Some("claude")), None);
+    }
+
+    #[test]
+    fn clear_drops_an_open_permission_question() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.apply(Ev::Ask("rm -rf x".into()));
+        assert!(a.ask.is_some());
+        a.ecmd("clear");
+        assert!(a.ask.is_none() && a.bs.is_empty());
+        a.answer('y');
+        assert!(a.bs.is_empty());
     }
 
     #[test]
