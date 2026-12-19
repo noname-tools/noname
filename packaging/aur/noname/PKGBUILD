@@ -2,7 +2,7 @@
 pkgname=noname
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="A calm, beautiful terminal front end for Claude Code"
+pkgdesc="A quiet terminal UI for Claude Code, written in Rust"
 arch=('x86_64' 'aarch64')
 url="https://github.com/noname-tools/noname"
 license=('AGPL-3.0-only')
