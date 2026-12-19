@@ -366,3 +366,71 @@ mod fit_tests {
         assert_eq!(up + 3 + down, 17);
     }
 }
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn body_text_follows_the_lines_and_keeps_unchanged_strings() {
+        let l = |s: &str| {
+            Line::from(vec![
+                Span::raw(s[..1].to_string()),
+                Span::raw(s[1..].to_string()),
+            ])
+        };
+        let mut bt = vec![];
+        sync_text(&mut bt, &[l("ab"), l("cd"), l("ef")]);
+        assert_eq!(bt, ["ab", "cd", "ef"]);
+        let kept = bt[0].as_ptr();
+        sync_text(&mut bt, &[l("ab"), l("xy")]);
+        assert_eq!(bt, ["ab", "xy"]);
+        assert_eq!(bt[0].as_ptr(), kept);
+        sync_text(&mut bt, &[l("ab"), l("xy"), l("zz"), l("ww")]);
+        assert_eq!(bt, ["ab", "xy", "zz", "ww"]);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    /// Average time to draw one frame of a session with `turns` question and answer pairs.
+    fn frame_cost(turns: usize) -> std::time::Duration {
+        let mut a = App::new();
+        let reply = "Here is the plan:\n\n1. read the **config** and `parse` it\n2. keep the [docs](https://example.com) open\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n| step | time |\n|---|---:|\n| build | 12s |\n| test | 3s |\n\nA longer paragraph that wraps over several lines so the wrapper has some work to do, with a path like src/main.rs:12 in it.";
+        for i in 0..turns {
+            a.bs.push(B::U(format!("question {i}"), "12:00".into()));
+            a.bs.push(B::Th("thinking about it".into()));
+            a.bs.push(B::T(reply.into()));
+        }
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        };
+        let mut term = ratatui::Terminal::new(TestBackend::new(200, 50))
+            .expect("the test backend cannot fail");
+        let frames = 60;
+        let t0 = std::time::Instant::now();
+        for _ in 0..frames {
+            a.t += 1;
+            term.draw(|f| v.draw(f, &a))
+                .expect("the test backend cannot fail");
+        }
+        t0.elapsed() / frames
+    }
+
+    /// Prints the frame cost for short and long sessions; run with
+    /// `cargo test --release --bin noname bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, not a check"]
+    // lint-allow(test-without-assertion): a manual benchmark that prints timings; frame times depend on the machine, so there is nothing stable to assert
+    fn frame_cost_by_session_length() {
+        for n in [10, 100, 500, 1000] {
+            eprintln!("{n:>5} turns: {:?} per frame", frame_cost(n));
+        }
+    }
+}
