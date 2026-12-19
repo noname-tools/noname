@@ -211,6 +211,16 @@ model = big-model
 
 In a session, `/model provider/model` switches (and is remembered), `/models` lists what a provider offers, `/providers` shows which keys are set. Sessions are saved as JSON lines in `~/.local/share/noname/sessions/`; `noname --native -c` continues the latest one in this folder, `-r ID` a given one. Requests go through the system `curl`, so keys never appear in the process list. `AGENTS.md` or `CLAUDE.md` of the working folder becomes part of the system prompt.
 
+Agent profiles are Markdown files in `~/.config/noname/agents/`: an optional front matter with `model:` and `tools:` (a subset of the six), and the instructions as body. Start one with `noname --native --agent reviewer`, switch with `/agent reviewer`, list them with `/agents`.
+
+```markdown
+---
+model: openrouter/anthropic/claude-sonnet-5-5
+tools: read, grep, glob
+---
+Review the code you are pointed at. Do not change files.
+```
+
 ## Customize
 
 ### Backgrounds

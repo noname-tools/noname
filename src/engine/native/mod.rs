@@ -51,6 +51,8 @@ pub(crate) struct Native {
     skills: Vec<PathBuf>,
     /// Whether the model was given with `-m`, so a resumed session does not replace it.
     fixed: bool,
+    /// The agent profile in use.
+    agent: Option<Agent>,
 }
 
 /// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
@@ -128,8 +130,107 @@ fn latest() -> Option<String> {
         .and_then(|(_, p)| Some(p.file_stem()?.to_str()?.to_string()))
 }
 
+/// An agent profile: `<config>/agents/<name>.md` with optional `model:` and `tools:` lines
+/// in a `---` front matter, and instructions in the body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Agent {
+    pub(crate) name: String,
+    pub(crate) model: String,
+    /// Tools the agent may use; empty means all.
+    pub(crate) tools: Vec<String>,
+    pub(crate) prompt: String,
+}
+
+/// Folder with the agent profiles.
+pub(crate) fn agent_dir() -> String {
+    crate::sys::cfgfile("agents")
+}
+
+/// Agent `name` from its file text `src`.
+pub(crate) fn parse_agent(name: &str, src: &str) -> Agent {
+    let mut a = Agent {
+        name: name.to_string(),
+        ..Agent::default()
+    };
+    let body = match src.strip_prefix("---") {
+        Some(r) => match r.split_once("\n---") {
+            Some((head, body)) => {
+                let m: std::collections::BTreeMap<String, String> = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+                    .collect();
+                a.model = m.get("model").cloned().unwrap_or_default();
+                a.tools = m
+                    .get("tools")
+                    .map(|t| {
+                        t.split([',', ' '])
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                body
+            }
+            None => src,
+        },
+        None => src,
+    };
+    a.prompt = body.trim().to_string();
+    a
+}
+
+/// Agent profile `name`.
+///
+/// # Errors
+///
+/// Returns a message for the chat when there is no such profile.
+pub(crate) fn agent(name: &str) -> Result<Agent, String> {
+    let f = std::path::Path::new(&agent_dir()).join(format!("{name}.md"));
+    std::fs::read_to_string(&f)
+        .map(|t| parse_agent(name, &t))
+        // lint-allow(flattened-error): the message is shown in the chat, which takes text
+        .map_err(|e| format!("agent {name}: {} ({e})", f.display()))
+}
+
+/// The names of all agent profiles, sorted.
+fn agent_names() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(agent_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension()? == "md").then(|| Some(p.file_stem()?.to_str()?.to_string()))?
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The tool definitions an agent may use.
+fn defs_for(a: Option<&Agent>) -> Value {
+    let all = tools::defs();
+    match a {
+        Some(a) if !a.tools.is_empty() => Value::Array(
+            all.as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| {
+                    t["function"]["name"]
+                        .as_str()
+                        .is_some_and(|n| a.tools.iter().any(|x| x == n))
+                })
+                .cloned()
+                .collect(),
+        ),
+        _ => all,
+    }
+}
+
 /// The system prompt: the setting, the project's agent rules and the available skills.
-fn system(skills: &[(String, String, PathBuf)]) -> String {
+fn system(skills: &[(String, String, PathBuf)], agent: Option<&Agent>) -> String {
     let mut s = format!(
         "You are a coding agent running in noname, a terminal UI. Working folder: {}. OS: {}. Date: {}.\n\
          Use the tools to read files, change them and run commands. Read before you edit. \
@@ -148,6 +249,12 @@ fn system(skills: &[(String, String, PathBuf)]) -> String {
     if !skills.is_empty() {
         s.push_str("\n\n");
         s.push_str(&super::skill_text(skills));
+    }
+    if let Some(a) = agent.filter(|a| !a.prompt.is_empty()) {
+        s.push_str(&format!(
+            "\n\n# You are the agent \"{}\"\n\n{}",
+            a.name, a.prompt
+        ));
     }
     s
 }
@@ -172,6 +279,7 @@ fn always_key(name: &str, a: &Value) -> String {
 
 struct Turn {
     spec: String,
+    tools: Value,
     msgs: Vec<Value>,
     sys: String,
     mode: usize,
@@ -233,7 +341,7 @@ impl Turn {
             };
             let mut msgs = vec![json!({"role": "system", "content": self.sys})];
             msgs.extend(self.msgs.iter().cloned());
-            let body = api::body(p.api, &model, &msgs, &tools::defs());
+            let body = api::body(p.api, &model, &msgs, &self.tools);
             let mut st = api::Step::default();
             let (tk, hk) = (format!("t{n}"), format!("h{n}"));
             let r = http::stream(
@@ -294,6 +402,12 @@ impl Turn {
             Err(e) => return format!("error: the arguments are not JSON: {e}"),
         };
         let (k, arg) = tools::label(&c.name, &a);
+        let known_tool = self
+            .tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["function"]["name"] == c.name.as_str());
         let show = |st: St, sum: String, body| {
             self.ev(Ev::Call {
                 key: key.clone(),
@@ -308,6 +422,10 @@ impl Turn {
             })
         };
         show(St::Run, String::new(), vec![]);
+        if !known_tool {
+            show(St::Err, "not available".into(), vec![]);
+            return format!("error: no tool named {} here", c.name);
+        }
         if self.stopped() {
             show(St::Err, "interrupted".into(), vec![]);
             return "error: the user stopped the turn".into();
@@ -351,18 +469,21 @@ impl Native {
         let mut spec = None;
         let mut sid = None;
         let mut last = false;
+        let mut agent_name = None;
         let mut it = args.into_iter();
         while let Some(x) = it.next() {
             match x.as_str() {
                 "-m" | "--model" => spec = it.next(),
                 "-r" | "--resume" => sid = it.next(),
                 "-c" | "--continue" => last = true,
+                "--agent" => agent_name = it.next(),
                 _ => {}
             }
         }
         let fixed = spec.is_some();
         let mut n = Native {
             fixed,
+            agent: None,
             spec: spec.or_else(saved_model).unwrap_or_else(|| "ollama".into()),
             hist: vec![],
             sid: String::new(),
@@ -376,10 +497,30 @@ impl Native {
             pend: Arc::new(Mutex::new(vec![])),
             skills: vec![],
         };
+        if let Some(a) = agent_name {
+            n.use_agent(&a);
+        }
         if let Some(id) = sid.or_else(|| last.then(latest).flatten()) {
             n.resume(&id);
         }
         n
+    }
+
+    /// Switches to agent profile `name`; its model applies unless one was given with `-m`.
+    fn use_agent(&mut self, name: &str) -> Option<String> {
+        match agent(name) {
+            Ok(a) => {
+                if !self.fixed && !a.model.is_empty() {
+                    self.spec = a.model.clone();
+                }
+                self.agent = Some(a);
+                Some(self.spec.clone())
+            }
+            Err(m) => {
+                self.note(Ev::Sys(m));
+                None
+            }
+        }
     }
 
     fn note(&self, e: Ev) {
@@ -477,8 +618,9 @@ impl Engine for Native {
         }
         let t = Turn {
             spec: self.spec.clone(),
+            tools: defs_for(self.agent.as_ref()),
             msgs: self.hist.clone(),
-            sys: system(&skills(&self.skills)),
+            sys: system(&skills(&self.skills), self.agent.as_ref()),
             mode: p.mode,
             ctl: self.ctl.clone(),
             tx,
@@ -607,6 +749,29 @@ impl Engine for Native {
                 )));
                 Reply::Toast("providers".into())
             }
+            "agent" if arg.is_empty() => Reply::Toast(match &self.agent {
+                Some(a) => format!("agent {}  ·  /agent NAME switches, /agents lists", a.name),
+                None => "no agent  ·  /agent NAME switches, /agents lists".into(),
+            }),
+            "agent" => match self.use_agent(arg) {
+                Some(m) => Reply::Model(m),
+                None => Reply::Toast(format!("no agent {arg}")),
+            },
+            "agents" => {
+                let v = agent_names();
+                self.note(Ev::Reply(if v.is_empty() {
+                    format!(
+                        "no agent profiles yet: add `NAME.md` to `{}` (front matter `model:` and `tools:`, body = instructions)",
+                        agent_dir()
+                    )
+                } else {
+                    v.iter()
+                        .map(|n| format!("- {n}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }));
+                Reply::Toast("agents".into())
+            }
             "skills" => {
                 let s = skills(&self.skills);
                 let t = if s.is_empty() {
@@ -630,6 +795,8 @@ impl Engine for Native {
             ("models", "list models: /models [PROVIDER]"),
             ("providers", "configured providers and their keys"),
             ("skills", "skills from the environment"),
+            ("agent", "show or switch the agent profile: /agent NAME"),
+            ("agents", "list agent profiles"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -685,7 +852,26 @@ mod tests {
             (v[0].0.as_str(), v[0].1.as_str()),
             ("deep-research", "Dig deep.")
         );
-        assert!(system(&v).contains("- deep-research: Dig deep."));
+        assert!(system(&v, None).contains("- deep-research: Dig deep."));
+    }
+
+    #[test]
+    fn agent_profiles_read_front_matter_and_body() {
+        let a = parse_agent(
+            "reviewer",
+            "---\nmodel: ollama/qwen3:8b\ntools: read, grep glob\n---\nReview only.\n",
+        );
+        assert_eq!(a.model, "ollama/qwen3:8b");
+        assert_eq!(a.tools, ["read", "grep", "glob"]);
+        assert_eq!(a.prompt, "Review only.");
+        let t = defs_for(Some(&a));
+        assert_eq!(t.as_array().unwrap().len(), 3);
+        assert!(
+            system(&[], Some(&a)).ends_with("# You are the agent \"reviewer\"\n\nReview only.")
+        );
+        let b = parse_agent("plain", "Just do it.");
+        assert_eq!((b.prompt.as_str(), b.tools.len()), ("Just do it.", 0));
+        assert_eq!(defs_for(Some(&b)), tools::defs());
     }
 
     #[test]
