@@ -615,8 +615,6 @@ pub struct App {
     pub toast: Option<(String, u64)>,
     /// Tick at which the current turn started.
     pub t0: u64,
-    /// Index in `bs` of the latest started tool block; the engines set it and nothing reads it.
-    pub sel: Option<usize>,
     /// Where the text cursor was placed in the last drawn frame, if anywhere.
     pub cp: Cell<Option<(u16, u16)>>,
     /// Largest valid value of `scr`, set by the drawing code from the chat height.
@@ -1024,7 +1022,6 @@ impl App {
             quit: false,
             toast: None,
             t0: 0,
-            sel: None,
             cp: Cell::new(None),
             smax: Cell::new(usize::MAX),
             tc: 0,
@@ -1321,7 +1318,6 @@ impl App {
                 t.st = St::Run;
                 self.bs.push(B::Tl(t));
                 self.ti = Some(self.bs.len() - 1);
-                self.sel = self.ti;
                 self.wait = d;
                 self.q.push_front(Sp::Fin);
             }
@@ -2151,7 +2147,6 @@ impl App {
                 self.bs.clear();
                 self.ctx = 3.0;
                 self.todo.clear();
-                self.sel = None;
                 self.sb = None;
                 self.ti = None;
                 self.ask = None;

@@ -486,7 +486,6 @@ impl App {
                             t1: if st == St::Run { 0 } else { now },
                         }),
                     );
-                    self.sel = Some(self.bs.len() - 1);
                 }
             },
             Ev::Todo(t) => self.todo = t,

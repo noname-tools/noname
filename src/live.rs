@@ -3719,7 +3719,6 @@ impl App {
                             l.tm.insert(id, i);
                             l.bm.insert(idx, i);
                         }
-                        self.sel = Some(i);
                         return;
                     }
                     _ => return,
