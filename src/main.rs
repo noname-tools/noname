@@ -2479,8 +2479,8 @@ impl V for V1 {
         }
         self.lt = a.t;
         let db = self.db;
-        // opencode and agy send no usage numbers, so its empty bars are left out instead of showing dashes
-        let oc = a.is_opencode() || a.is_agy();
+        // engines that send no usage numbers leave the empty bars out instead of showing dashes
+        let oc = !a.limits();
         let vis = bars();
         let nolabel = free::enabled() && free::claude_enabled();
         // the bars are `bw` cells wide; a narrow window shrinks them instead of dropping the usage

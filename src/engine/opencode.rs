@@ -4,8 +4,121 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::codex::{Cx, one, sv};
-use super::*;
+use super::cli::{Proto, Req};
+use super::{Call, Ev, Reply, base, one, sv, tail};
+use crate::{Ln, St, Tk};
+
+/// opencode as a [`Proto`]. Starting one reads opencode's commands in the background.
+pub(crate) struct Opencode {
+    tok: u64,
+}
+
+impl Opencode {
+    pub(crate) fn new() -> Self {
+        load_cmds();
+        Opencode { tok: 0 }
+    }
+}
+
+impl Proto for Opencode {
+    const NAME: &'static str = "opencode";
+
+    fn cfg_model(&self) -> String {
+        cfg_model()
+    }
+
+    fn build(&self, r: &Req) -> (Command, Option<String>) {
+        build(r)
+    }
+
+    fn begin(&mut self) {
+        self.tok = 0;
+    }
+
+    fn parse(&mut self, e: &Value, sid: &mut Option<String>) -> Vec<Ev> {
+        if let Some(id) = e["sessionID"].as_str() {
+            *sid = Some(id.to_string());
+        }
+        let ty = sv(e, "type");
+        let p = &e["part"];
+        match ty.as_str() {
+            "text" | "reasoning" => {
+                let txt = sv(p, "text");
+                if txt.trim().is_empty() {
+                    return vec![];
+                }
+                vec![Ev::Msg {
+                    key: sv(p, "id"),
+                    think: ty == "reasoning",
+                    text: txt.trim().to_string(),
+                }]
+            }
+            "tool_use" => tool(p).into_iter().collect(),
+            "step_finish" => {
+                self.tok += p["tokens"]["total"].as_u64().unwrap_or(0);
+                vec![]
+            }
+            "error" => {
+                let m = ["/error/data/message", "/error/message", "/error/name"]
+                    .iter()
+                    .find_map(|k| e.pointer(k).and_then(|x| x.as_str()))
+                    .unwrap_or("error");
+                vec![Ev::Reply(format!("**opencode:** {}", one(m, 200)))]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Ev> {
+        if self.tok > 0 {
+            vec![Ev::Recap {
+                tok: self.tok,
+                secs: None,
+            }]
+        } else {
+            vec![]
+        }
+    }
+
+    fn pending(&mut self) -> Vec<Ev> {
+        take_out()
+            .into_iter()
+            .map(|t| Ev::Reply(format!("```\n{t}\n```")))
+            .collect()
+    }
+
+    fn command(&mut self, c: &str, arg: &str, args: &mut Vec<String>) -> Reply {
+        // a model id has a slash, a provider filter has none
+        if c == "models" && arg.contains('/') {
+            let m = arg.to_string();
+            match args.iter().position(|a| a == "-m") {
+                Some(i) if i + 1 < args.len() => args[i + 1] = m.clone(),
+                _ => args.extend(["-m".to_string(), m.clone()]),
+            }
+            return Reply::Model(m);
+        }
+        if let Some(v) = cli_args(c, arg) {
+            run_cli(v);
+            return Reply::Toast(format!("/{c}: asking opencode..."));
+        }
+        // opencode knows its own commands and skills (/researcher, ...): let it run them
+        let r = if arg.is_empty() {
+            format!("/{c}")
+        } else {
+            format!("/{c} {arg}")
+        };
+        if split_cmd(&r).is_some() {
+            return Reply::Send(r);
+        }
+        Reply::Unknown
+    }
+
+    fn commands(&self) -> Vec<(String, String)> {
+        let mut v = builtins();
+        v.extend(cmds());
+        v
+    }
+}
 
 /// The model from the opencode config (`"model": "provider/model"`), or "opencode".
 pub(crate) fn cfg_model() -> String {
@@ -173,16 +286,11 @@ pub(crate) fn split_cmd(x: &str) -> Option<(&str, &str)> {
 }
 
 /// One `opencode run` per message, like the Codex engine runs one `codex exec`.
-pub(crate) fn build(
-    c: &Cx,
-    mode: usize,
-    imgs: &[(&'static str, Vec<u8>)],
-    t: u64,
-    x: &str,
-) -> (Command, Option<String>) {
+fn build(r: &Req) -> (Command, Option<String>) {
+    let (imgs, t, x) = (r.p.imgs, r.p.t, r.p.text);
     let mut cmd = Command::new(crate::sys::bin("opencode"));
     cmd.args(["run", "--format", "json", "--thinking"]);
-    match mode {
+    match r.p.mode {
         2 => {
             cmd.args(["--agent", "plan"]);
         }
@@ -192,12 +300,12 @@ pub(crate) fn build(
         }
         _ => {}
     }
-    if let Some(id) = &c.tid {
+    if let Some(id) = r.tid {
         cmd.args(["-s", id]);
-    } else if c.last {
+    } else if r.last {
         cmd.arg("-c");
     }
-    cmd.args(&c.args);
+    cmd.args(r.args);
     // a slash command or skill runs with --command, and the rest of the line is its $ARGUMENTS
     let (x, name) = match split_cmd(x) {
         Some((n, a)) => (a, Some(n)),
@@ -219,92 +327,14 @@ pub(crate) fn build(
     (cmd, Some(x.to_string()))
 }
 
-fn base(p: &str) -> String {
-    p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()
-}
-
-impl App {
-    pub(crate) fn ocev(&mut self, e: Value) {
-        let ty = sv(&e, "type");
-        if let Some(id) = e["sessionID"].as_str()
-            && let Some(c) = &mut self.cx
-            && c.tid.is_none()
-        {
-            c.tid = Some(id.to_string());
-        }
-        let p = &e["part"];
-        match ty.as_str() {
-            "text" | "reasoning" => {
-                let txt = sv(p, "text");
-                if txt.trim().is_empty() {
-                    return;
-                }
-                let id = sv(p, "id");
-                let b = if ty == "reasoning" {
-                    B::Th(txt.trim().to_string())
-                } else {
-                    B::T(txt.trim().to_string())
-                };
-                match self
-                    .cx
-                    .as_ref()
-                    .and_then(|c| c.im.get(&id).copied())
-                    .and_then(|i| self.bs.get_mut(i))
-                {
-                    Some(s) => *s = b,
-                    None => {
-                        self.bs.push(b);
-                        let i = self.bs.len() - 1;
-                        if let Some(c) = &mut self.cx {
-                            c.im.insert(id, i);
-                        }
-                    }
-                }
-            }
-            "tool_use" => self.octool(p),
-            "step_finish" => {
-                let n = p["tokens"]["total"].as_u64().unwrap_or(0);
-                if let Some(c) = &mut self.cx {
-                    c.tok += n;
-                }
-            }
-            "error" => {
-                let m = ["/error/data/message", "/error/message", "/error/name"]
-                    .iter()
-                    .find_map(|k| e.pointer(k).and_then(|x| x.as_str()))
-                    .unwrap_or("error");
-                self.bs.push(B::T(format!("**opencode:** {}", one(m, 200))));
-            }
-            "_eof" => {
-                let (tok, t0) = self
-                    .cx
-                    .as_ref()
-                    .map(|c| (c.tok, c.t0))
-                    .unwrap_or((0, self.t));
-                if tok > 0 {
-                    let secs = (self.t - t0) as f32 * 0.033;
-                    let tk = if tok >= 1000 {
-                        format!("{:.1}k", tok as f64 / 1000.0)
-                    } else {
-                        tok.to_string()
-                    };
-                    self.bs
-                        .push(B::Rc(format!("{secs:.1}s  ·  {tk} tok"), self.t.max(1)));
-                }
-                self.cev(e);
-            }
-            _ => {}
-        }
-    }
-
-    fn octool(&mut self, p: &Value) {
-        let nm = sv(p, "tool");
-        let s = &p["state"];
-        let inp = &s["input"];
-        if nm == "todowrite" {
-            if let Some(a) = inp["todos"].as_array() {
-                self.todo = a
-                    .iter()
+fn tool(p: &Value) -> Option<Ev> {
+    let nm = sv(p, "tool");
+    let s = &p["state"];
+    let inp = &s["input"];
+    if nm == "todowrite" {
+        return inp["todos"].as_array().map(|a| {
+            Ev::Todo(
+                a.iter()
                     .map(|x| {
                         (
                             match sv(x, "status").as_str() {
@@ -315,107 +345,79 @@ impl App {
                             sv(x, "content"),
                         )
                     })
-                    .collect();
-            }
-            return;
-        }
-        let path = {
-            let f = sv(inp, "filePath");
-            if f.is_empty() { sv(inp, "path") } else { f }
-        };
-        let (k, a) = match nm.as_str() {
-            "bash" => (Tk::Bash, one(&sv(inp, "command"), 140)),
-            "edit" | "write" | "patch" | "multiedit" | "apply_patch" => (Tk::Edit, base(&path)),
-            "read" | "list" => (Tk::Read, base(&path)),
-            "grep" | "glob" => (Tk::Grep, sv(inp, "pattern")),
-            "webfetch" | "websearch" | "codesearch" => (Tk::Web, {
-                let u = sv(inp, "url");
-                if u.is_empty() { sv(inp, "query") } else { u }
-            }),
-            "task" => (Tk::Task, one(&sv(inp, "description"), 120)),
-            _ => (Tk::Oth, one(&inp.to_string(), 80)),
-        };
-        let st = match sv(s, "status").as_str() {
-            "error" => St::Err,
-            "completed" => St::Ok,
-            _ => St::Run,
-        };
-        let out = crate::live::strip_pub(&if st == St::Err {
-            sv(s, "error")
-        } else {
-            sv(s, "output")
+                    .collect(),
+            )
         });
-        let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-        let exit = s["metadata"]["exit"].as_i64().unwrap_or(0);
-        let sum = match (k, st) {
-            (_, St::Run) => String::new(),
-            (Tk::Bash, _) if exit != 0 => format!("exit {exit}"),
-            (_, St::Err) if out.contains("rejected permission") => {
-                "not allowed here, use auto or bypass mode".into()
-            }
-            (_, St::Err) => ls
-                .first()
-                .map(|l| one(l, 48))
-                .unwrap_or_else(|| "failed".into()),
-            (Tk::Bash, _) => ls.last().map(|l| one(l, 48)).unwrap_or_else(|| "ok".into()),
-            _ => "done".into(),
-        };
-        let st = if k == Tk::Bash && exit != 0 {
-            St::Err
-        } else {
-            st
-        };
-        let body: Vec<Ln> = if k == Tk::Bash {
-            ls.iter()
-                .rev()
-                .take(12)
-                .rev()
-                .map(|l| Ln::P(one(l, 200)))
-                .collect()
-        } else {
-            vec![]
-        };
-        let id = {
-            let c = sv(p, "callID");
-            if c.is_empty() { sv(p, "id") } else { c }
-        };
-        let now = self.t.max(1);
-        match self.cx.as_ref().and_then(|c| c.im.get(&id).copied()) {
-            Some(i) => {
-                if let Some(B::Tl(t)) = self.bs.get_mut(i) {
-                    t.st = st;
-                    t.sum = sum;
-                    t.body = body;
-                    if st != St::Run {
-                        t.t1 = now;
-                    }
-                }
-            }
-            None => {
-                self.bs.push(B::Tl(Tool {
-                    k,
-                    nm,
-                    a,
-                    sum,
-                    body,
-                    st,
-                    t0: now,
-                    t1: if st == St::Run { 0 } else { now },
-                }));
-                let i = self.bs.len() - 1;
-                self.sel = Some(i);
-                if let Some(c) = &mut self.cx {
-                    c.im.insert(id, i);
-                }
-            }
-        }
     }
+    let path = {
+        let f = sv(inp, "filePath");
+        if f.is_empty() { sv(inp, "path") } else { f }
+    };
+    let (k, a) = match nm.as_str() {
+        "bash" => (Tk::Bash, one(&sv(inp, "command"), 140)),
+        "edit" | "write" | "patch" | "multiedit" | "apply_patch" => (Tk::Edit, base(&path)),
+        "read" | "list" => (Tk::Read, base(&path)),
+        "grep" | "glob" => (Tk::Grep, sv(inp, "pattern")),
+        "webfetch" | "websearch" | "codesearch" => (Tk::Web, {
+            let u = sv(inp, "url");
+            if u.is_empty() { sv(inp, "query") } else { u }
+        }),
+        "task" => (Tk::Task, one(&sv(inp, "description"), 120)),
+        _ => (Tk::Oth, one(&inp.to_string(), 80)),
+    };
+    let st = match sv(s, "status").as_str() {
+        "error" => St::Err,
+        "completed" => St::Ok,
+        _ => St::Run,
+    };
+    let out = crate::live::strip_pub(&if st == St::Err {
+        sv(s, "error")
+    } else {
+        sv(s, "output")
+    });
+    let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    let exit = s["metadata"]["exit"].as_i64().unwrap_or(0);
+    let sum = match (k, st) {
+        (_, St::Run) => String::new(),
+        (Tk::Bash, _) if exit != 0 => format!("exit {exit}"),
+        (_, St::Err) if out.contains("rejected permission") => {
+            "not allowed here, use auto or bypass mode".into()
+        }
+        (_, St::Err) => ls
+            .first()
+            .map(|l| one(l, 48))
+            .unwrap_or_else(|| "failed".into()),
+        (Tk::Bash, _) => ls.last().map(|l| one(l, 48)).unwrap_or_else(|| "ok".into()),
+        _ => "done".into(),
+    };
+    let st = if k == Tk::Bash && exit != 0 {
+        St::Err
+    } else {
+        st
+    };
+    let body: Vec<Ln> = if k == Tk::Bash { tail(&ls) } else { vec![] };
+    let id = {
+        let c = sv(p, "callID");
+        if c.is_empty() { sv(p, "id") } else { c }
+    };
+    Some(Ev::Call {
+        key: id,
+        call: Call {
+            k,
+            nm,
+            a,
+            st,
+            sum,
+            body,
+        },
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Prompt;
+    use super::super::cli::Cli;
     use super::*;
-    use crate::codex::Eng;
 
     #[test]
     fn reads_commands_and_skills() {
@@ -469,21 +471,15 @@ mod tests {
 
     #[test]
     fn command_runs_with_dash_dash_command() {
-        let c = Cx {
-            tid: None,
-            ch: None,
-            rx: None,
-            args: vec![],
-            im: Default::default(),
-            last: false,
-            t0: 0,
-            eng: Eng::Opencode,
-            tok: 0,
-            err: String::new(),
-            fin: false,
-        };
+        let c = Cli::new(Opencode { tok: 0 }, vec![]);
         let a = |x: &str| {
-            let (c, i) = build(&c, 0, &[], 0, x);
+            let p = Prompt {
+                text: x,
+                imgs: &[],
+                mode: 0,
+                t: 0,
+            };
+            let (c, i) = c.build(&p);
             let v = c
                 .get_args()
                 .map(|s| s.to_string_lossy().to_string())
@@ -503,5 +499,32 @@ mod tests {
         let (v, i) = a("-x\nline two");
         assert!(v.iter().all(|s| !s.contains("line two")));
         assert_eq!(i, "-x\nline two");
+    }
+
+    #[test]
+    fn tokens_add_up_to_one_recap() {
+        let mut o = Opencode { tok: 0 };
+        let mut sid = None;
+        for n in [100, 1100] {
+            o.parse(
+                &serde_json::json!({"type": "step_finish", "sessionID": "s1", "part": {"tokens": {"total": n}}}),
+                &mut sid,
+            );
+        }
+        assert_eq!(sid.as_deref(), Some("s1"));
+        assert!(matches!(o.finish()[..], [Ev::Recap { tok: 1200, .. }]));
+        o.begin();
+        assert!(o.finish().is_empty());
+    }
+
+    #[test]
+    fn models_with_a_slash_switches_the_model() {
+        let mut o = Opencode { tok: 0 };
+        let mut args = vec!["-m".to_string(), "a/b".into()];
+        assert!(matches!(o.command("models", "x/y", &mut args), Reply::Model(m) if m == "x/y"));
+        assert_eq!(args, ["-m", "x/y"]);
+        assert!(
+            matches!(o.command("researcher", "rust", &mut args), Reply::Send(s) if s == "/researcher rust")
+        );
     }
 }

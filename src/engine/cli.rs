@@ -1,0 +1,283 @@
+//! Runs an engine CLI once per message (`codex exec`, `opencode run`, `agy -p`) and turns its
+//! JSON lines into [`Ev`]s through a [`Proto`].
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
+
+use serde_json::{Value, json};
+
+use super::{Engine, Ev, Prompt, Reply, spawn_err};
+use crate::live;
+
+/// The session state a CLI run needs to build its command line.
+pub(crate) struct Req<'a> {
+    /// Session to continue, if one is known.
+    pub(crate) tid: Option<&'a str>,
+    /// Whether to continue the latest session (`-c` on the command line, no id yet).
+    pub(crate) last: bool,
+    /// Arguments passed through to the CLI; `--model` is already `-m`.
+    pub(crate) args: &'a [String],
+    /// Text, images and permission mode of the message.
+    pub(crate) p: &'a Prompt<'a>,
+}
+
+/// How one engine CLI is called and how its output reads.
+pub(crate) trait Proto {
+    /// Short name of the engine.
+    const NAME: &'static str;
+    /// Model from the engine's own config, used when no `-m` is given.
+    fn cfg_model(&self) -> String;
+    /// The command for one message and the text to write to its stdin, if any.
+    fn build(&self, r: &Req) -> (Command, Option<String>);
+    /// Whether stderr carries messages worth reading (sent to `stderr`).
+    fn wants_stderr(&self) -> bool {
+        false
+    }
+    /// Called before each message.
+    fn begin(&mut self) {}
+    /// Turns one JSON line into events. `Ev::Model` and session ids are picked up by `Cli`.
+    fn parse(&mut self, e: &Value, sid: &mut Option<String>) -> Vec<Ev>;
+    /// Takes one stderr line.
+    fn stderr(&mut self, _l: &str) {}
+    /// Events for the end of the run, before `Ev::Done`.
+    fn finish(&mut self) -> Vec<Ev> {
+        vec![]
+    }
+    /// Events that arrived outside a run, such as output of a background command.
+    fn pending(&mut self) -> Vec<Ev> {
+        vec![]
+    }
+    /// Runs an engine specific slash command.
+    fn command(&mut self, _c: &str, _arg: &str, _args: &mut Vec<String>) -> Reply {
+        Reply::Unknown
+    }
+    /// The engine's own commands for the `/` menu.
+    fn commands(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// Whether the engine reports usage numbers.
+    fn limits(&self) -> bool {
+        false
+    }
+}
+
+/// An engine that runs CLI `P` once per message.
+pub(crate) struct Cli<P: Proto> {
+    pub(crate) p: P,
+    pub(crate) tid: Option<String>,
+    pub(crate) last: bool,
+    pub(crate) args: Vec<String>,
+    ch: Option<Child>,
+    rx: Option<Receiver<Value>>,
+}
+
+impl<P: Proto> Cli<P> {
+    /// Reads `-c`, `-r ID` and `-m`/`--model` from `args`; the rest goes to the CLI.
+    pub(crate) fn new(p: P, args: Vec<String>) -> Self {
+        let mut rest = vec![];
+        let mut last = false;
+        let mut tid = None;
+        let mut it = args.into_iter();
+        while let Some(x) = it.next() {
+            match x.as_str() {
+                "-c" | "--continue" => last = true,
+                "-r" | "--resume" => tid = it.next(),
+                "--model" | "-m" => {
+                    if let Some(m) = it.next() {
+                        rest.extend(["-m".to_string(), m]);
+                    }
+                }
+                _ => rest.push(x),
+            }
+        }
+        Cli {
+            p,
+            tid,
+            last,
+            args: rest,
+            ch: None,
+            rx: None,
+        }
+    }
+
+    /// The command line and stdin text for prompt `p`.
+    pub(crate) fn build(&self, p: &Prompt) -> (Command, Option<String>) {
+        self.p.build(&Req {
+            tid: self.tid.as_deref(),
+            last: self.last,
+            args: &self.args,
+            p,
+        })
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut ch) = self.ch.take() {
+            live::untrack_pid(ch.id() as i32);
+            live::reap_pub(&mut ch);
+        }
+        self.rx = None;
+    }
+}
+
+impl<P: Proto> Drop for Cli<P> {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.ch {
+            live::reap_pub(c);
+        }
+    }
+}
+
+impl<P: Proto> Engine for Cli<P> {
+    fn name(&self) -> &'static str {
+        P::NAME
+    }
+
+    fn model(&self) -> String {
+        self.args
+            .iter()
+            .position(|x| x == "-m")
+            .and_then(|i| self.args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| self.p.cfg_model())
+    }
+
+    fn send(&mut self, p: &Prompt) -> Result<(), String> {
+        self.p.begin();
+        let (mut cmd, inp) = self.build(p);
+        cmd.stdin(if inp.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(if self.p.wants_stderr() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        live::guard_pub(&mut cmd);
+        let mut ch = cmd.spawn().map_err(|e| spawn_err(P::NAME, &e))?;
+        live::track_child(&ch);
+        if let (Some(mut si), Some(p)) = (ch.stdin.take(), inp) {
+            thread::spawn(move || {
+                // lint-allow(drop-call-result): a child that closed stdin early explains itself on its output
+                let _ = si.write_all(p.as_bytes());
+            });
+        }
+        let out = ch.stdout.take().expect("stdout is piped above");
+        let (tx, rx) = channel();
+        let eh = ch.stderr.take().map(|er| {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for l in BufReader::new(er).lines() {
+                    // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
+                    let Ok(l) = l else { break };
+                    if tx.send(json!({"event": "_stderr", "text": l})).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        // NONAME_ENGINE_LOG=FILE keeps every raw event line, for bug reports about an engine
+        let log = std::env::var("NONAME_ENGINE_LOG")
+            .ok()
+            .filter(|x| !x.is_empty());
+        thread::spawn(move || {
+            let mut lf = log.and_then(|p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()
+            });
+            for l in BufReader::new(out).lines() {
+                // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
+                let Ok(l) = l else { break };
+                if let Some(f) = &mut lf {
+                    let _ = writeln!(f, "{l}");
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&l)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+            // the last stderr lines must arrive before the end marker
+            if let Some(h) = eh {
+                let _ = h.join();
+            }
+            let _ = tx.send(json!({"type": "_eof"}));
+        });
+        self.ch = Some(ch);
+        self.rx = Some(rx);
+        self.last = false;
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Ev> {
+        let mut out = self.p.pending();
+        let raw: Vec<Value> = match &self.rx {
+            Some(r) => r.try_iter().collect(),
+            None => return out,
+        };
+        for e in raw {
+            out.extend(self.ingest(e));
+        }
+        out
+    }
+
+    fn ingest(&mut self, e: Value) -> Vec<Ev> {
+        if e["type"] == "_eof" {
+            if let Some(mut ch) = self.ch.take() {
+                live::untrack_pid(ch.id() as i32);
+                let _ = ch.wait();
+            }
+            self.rx = None;
+            let mut v = self.p.finish();
+            v.push(Ev::Done);
+            return v;
+        }
+        if e["event"] == "_stderr" {
+            self.p.stderr(e["text"].as_str().unwrap_or(""));
+            return vec![];
+        }
+        let mut sid = None;
+        let v = self.p.parse(&e, &mut sid);
+        if self.tid.is_none() {
+            self.tid = sid.filter(|s| !s.is_empty());
+        }
+        v
+    }
+
+    fn stop(&mut self) {
+        self.kill();
+    }
+
+    fn reset(&mut self) {
+        self.kill();
+        self.tid = None;
+        self.last = false;
+    }
+
+    fn resume(&mut self, id: &str) {
+        self.tid = Some(id.to_string());
+    }
+
+    fn session(&self) -> Option<String> {
+        self.tid.clone()
+    }
+
+    fn command(&mut self, c: &str, arg: &str) -> Reply {
+        self.p.command(c, arg, &mut self.args)
+    }
+
+    fn commands(&self) -> Vec<(String, String)> {
+        self.p.commands()
+    }
+
+    fn limits(&self) -> bool {
+        self.p.limits()
+    }
+}

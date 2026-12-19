@@ -1,0 +1,528 @@
+//! Engines other than Claude: each one implements [`Engine`] and reports what happens as
+//! [`Ev`]s, which [`App::apply`] turns into chat blocks in one place. The Claude engine
+//! (`live`) speaks Claude Code's control protocol and stays separate.
+
+pub(crate) mod agy;
+mod cli;
+pub(crate) mod codex;
+pub(crate) mod opencode;
+
+use std::collections::HashMap;
+use std::io;
+
+use serde_json::Value;
+
+use crate::{App, B, Ln, St, Tk, Tool};
+
+/// One prompt handed to an engine.
+pub(crate) struct Prompt<'a> {
+    /// The prompt text with `@` mentions expanded.
+    pub(crate) text: &'a str,
+    /// Pasted images as (mime type, bytes).
+    pub(crate) imgs: &'a [(&'static str, Vec<u8>)],
+    /// Permission mode, an index into `MODES`.
+    pub(crate) mode: usize,
+    /// Current tick, which makes temporary file names unique.
+    pub(crate) t: u64,
+}
+
+/// A tool call as an engine reports it; the same `key` updates the same block.
+pub(crate) struct Call {
+    pub(crate) k: Tk,
+    pub(crate) nm: String,
+    pub(crate) a: String,
+    pub(crate) st: St,
+    pub(crate) sum: String,
+    pub(crate) body: Vec<Ln>,
+}
+
+/// What an engine reports while it works.
+pub(crate) enum Ev {
+    /// The model that actually runs, once the engine names it.
+    Model(String),
+    /// Reply (`think` false) or thinking text under `key`; replaces what `key` showed before.
+    Msg {
+        key: String,
+        think: bool,
+        text: String,
+    },
+    /// A piece of reply text under `key`. A closing piece (`done`) that repeats the whole text
+    /// replaces it instead of doubling it.
+    Delta {
+        key: String,
+        text: String,
+        done: bool,
+    },
+    /// A tool call under `key`, started or updated.
+    Call { key: String, call: Call },
+    /// The task list, as (0 open, 1 running, 2 done, text).
+    Todo(Vec<(u8, String)>),
+    /// A reply line that is not part of a streamed message, such as an error from the engine.
+    Reply(String),
+    /// A system line.
+    Sys(String),
+    /// End of turn summary: tokens used and seconds taken (`None` counts from the prompt).
+    Recap { tok: u64, secs: Option<f32> },
+    /// The turn is over.
+    Done,
+}
+
+/// What an engine did with a slash command.
+pub(crate) enum Reply {
+    /// Not one of its commands.
+    Unknown,
+    /// Handled; show this note.
+    Toast(String),
+    /// Send this text as a prompt.
+    Send(String),
+    /// The next message runs on this model.
+    Model(String),
+}
+
+/// An engine noname drives besides Claude.
+pub(crate) trait Engine {
+    /// Short name shown in messages, such as `codex`.
+    fn name(&self) -> &'static str;
+    /// Model shown before the engine reports one.
+    fn model(&self) -> String;
+    /// Starts a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when the turn cannot start.
+    fn send(&mut self, p: &Prompt) -> Result<(), String>;
+    /// Everything reported since the last call.
+    fn poll(&mut self) -> Vec<Ev>;
+    /// Turns one raw event of the engine into `Ev`s; `poll` uses it, tests feed it directly.
+    fn ingest(&mut self, e: Value) -> Vec<Ev>;
+    /// Ends the running turn.
+    fn stop(&mut self);
+    /// Forgets the session, so the next message starts a new one.
+    fn reset(&mut self);
+    /// Makes the next message continue session `id`.
+    fn resume(&mut self, id: &str);
+    /// The session the next message continues, if known.
+    fn session(&self) -> Option<String>;
+    /// Runs an engine specific slash command `c` with argument `arg`.
+    fn command(&mut self, c: &str, arg: &str) -> Reply;
+    /// The engine's own slash commands as (name, description), for the command menu.
+    fn commands(&self) -> Vec<(String, String)>;
+    /// Whether the engine reports context and limit numbers for the usage bars.
+    fn limits(&self) -> bool;
+}
+
+/// Picks an engine by name: `codex`, `opencode` or `agy` (`antigravity`).
+pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
+    Some(match n {
+        "codex" => Box::new(cli::Cli::new(codex::Codex, args)),
+        "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), args)),
+        "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), args)),
+        _ => return None,
+    })
+}
+
+/// The value of string key `k` in `v`, or "".
+pub(crate) fn sv(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+/// The first line of `s`, cut to `n` characters with an ellipsis.
+pub(crate) fn one(s: &str, n: usize) -> String {
+    let l = s.lines().next().unwrap_or("").trim();
+    if l.chars().count() > n {
+        l.chars().take(n).collect::<String>() + "…"
+    } else {
+        l.to_string()
+    }
+}
+
+/// The file name of path `p`.
+pub(crate) fn base(p: &str) -> String {
+    p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()
+}
+
+/// The last 12 non-empty lines of `ls` as tool output.
+pub(crate) fn tail(ls: &[&str]) -> Vec<Ln> {
+    ls.iter()
+        .rev()
+        .take(12)
+        .rev()
+        .map(|l| Ln::P(one(l, 200)))
+        .collect()
+}
+
+/// Says why engine `nm` did not start.
+pub(crate) fn spawn_err(nm: &str, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::NotFound {
+        format!("{nm} not found")
+    } else {
+        format!("{nm} failed to start: {e}")
+    }
+}
+
+/// `1234` -> `1.2k`.
+fn tokens(tok: u64) -> String {
+    if tok >= 1000 {
+        format!("{:.1}k", tok as f64 / 1000.0)
+    } else {
+        tok.to_string()
+    }
+}
+
+/// The block an engine `key` points to, by index into `App::bs`.
+pub(crate) type Keys = HashMap<String, usize>;
+
+impl App {
+    /// Builds an `App` driven by engine `e` instead of Claude.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the current folder cannot be read.
+    pub(crate) fn with_engine(e: Box<dyn Engine>) -> io::Result<App> {
+        let mut a = App::new();
+        a.bs.clear();
+        a.todo.clear();
+        a.ctx = -1.0;
+        a.h5 = -1.0;
+        a.d7 = -1.0;
+        a.cwd = {
+            let c = std::env::current_dir()?.to_string_lossy().to_string();
+            let h = crate::sys::home();
+            crate::sys::tilde(&c, &h).unwrap_or(c)
+        };
+        a.br = std::process::Command::new("git")
+            .args(["branch", "--show-current"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        a.mname = e.model();
+        a.effs = String::new();
+        a.bgw = std::fs::read_to_string(crate::bgfile())
+            // lint-allow(swallowed-error): no readable background file just means no background is set
+            .ok()
+            .and_then(|x| crate::bg::canon(&x))
+            .filter(|k| crate::bg::exists(k));
+        a.mode = crate::defmode().unwrap_or(0);
+        a.en = Some(e);
+        Ok(a)
+    }
+
+    /// Whether an engine other than Claude drives this session.
+    pub fn is_engine(&self) -> bool {
+        self.en.is_some()
+    }
+
+    /// Name of the engine driving this session ("claude" when it is Claude).
+    pub(crate) fn eng(&self) -> &'static str {
+        self.en.as_ref().map_or("claude", |e| e.name())
+    }
+
+    /// The `noname` arguments that resume this session, such as `-r ID` or `--codex -r ID`;
+    /// empty while there is no session yet.
+    pub(crate) fn resume_args(&self) -> String {
+        let (flag, sid) = match &self.en {
+            Some(e) => (format!("--{} ", e.name()), e.session().unwrap_or_default()),
+            None => (String::new(), self.session_id()),
+        };
+        if sid.is_empty() {
+            String::new()
+        } else {
+            format!("{flag}-r {sid}")
+        }
+    }
+
+    /// Whether the usage bars have numbers to show.
+    pub fn limits(&self) -> bool {
+        self.en.as_ref().is_none_or(|e| e.limits())
+    }
+
+    pub(crate) fn esubmit(&mut self, s: String) {
+        if self.busy {
+            self.toast(format!("{} is busy", self.eng()));
+            return;
+        }
+        self.t0 = self.t;
+        self.bs.push(B::U(s.clone(), self.clock()));
+        self.busy = true;
+        let imgs: Vec<(&'static str, Vec<u8>)> = self
+            .content(&s)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(m, b)| (m, b.to_vec()))
+            .collect();
+        let text = self.expand(&s);
+        let p = Prompt {
+            text: &text,
+            imgs: &imgs,
+            mode: self.mode,
+            t: self.t,
+        };
+        let Some(e) = &mut self.en else { return };
+        self.keys.clear();
+        if let Err(m) = e.send(&p) {
+            self.busy = false;
+            self.bs.push(B::Sys(m));
+        }
+    }
+
+    pub(crate) fn epump(&mut self) {
+        let evs = match &mut self.en {
+            Some(e) => e.poll(),
+            None => return,
+        };
+        for ev in evs {
+            self.apply(ev);
+        }
+    }
+
+    /// Feeds one raw engine event through the engine and into the chat.
+    #[cfg(test)]
+    pub(crate) fn feed(&mut self, e: Value) {
+        let evs = self.en.as_mut().map(|x| x.ingest(e)).unwrap_or_default();
+        for ev in evs {
+            self.apply(ev);
+        }
+    }
+
+    pub(crate) fn estop(&mut self) {
+        if let Some(e) = &mut self.en {
+            e.stop();
+        }
+        for b in self.bs.iter_mut() {
+            if let B::Tl(t) = b
+                && t.st == St::Run
+            {
+                t.st = St::Err;
+                t.t1 = self.t;
+                t.sum = "interrupted".into();
+            }
+        }
+        self.busy = false;
+        self.sb = None;
+        self.bs.push(B::Sys("interrupted".into()));
+    }
+
+    pub(crate) fn ecmd(&mut self, r: &str) {
+        let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
+        match c {
+            "clear" | "new" => {
+                if let Some(e) = &mut self.en {
+                    e.stop();
+                    e.reset();
+                }
+                self.keys.clear();
+                self.busy = false;
+                self.sb = None;
+                self.bs.clear();
+                self.todo.clear();
+                self.tc = self.t;
+            }
+            "resume" if !arg.trim().is_empty() => {
+                if let Some(e) = &mut self.en {
+                    e.resume(arg.trim());
+                }
+                self.toast("next message resumes that session");
+            }
+            "quit" | "exit" => self.quit = true,
+            _ => {
+                let rep = match &mut self.en {
+                    Some(e) => e.command(c, arg.trim()),
+                    None => Reply::Unknown,
+                };
+                match rep {
+                    Reply::Toast(t) => self.toast(t),
+                    Reply::Send(s) => self.esubmit(s),
+                    Reply::Model(m) => {
+                        self.toast(format!("next message runs on {m}"));
+                        self.mname = m;
+                    }
+                    Reply::Unknown => {
+                        self.toast(format!("/{c} is not available with {}", self.eng()))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The engine's commands for the `/` menu, after `clear`.
+    pub(crate) fn ecmds(&self) -> Vec<(String, String)> {
+        let mut v = vec![(
+            "clear".to_string(),
+            format!("start a new {} thread", self.eng()),
+        )];
+        if let Some(e) = &self.en {
+            v.extend(e.commands());
+        }
+        v
+    }
+
+    /// Puts one engine event into the chat.
+    pub(crate) fn apply(&mut self, ev: Ev) {
+        let now = self.t.max(1);
+        match ev {
+            Ev::Model(m) => self.mname = m,
+            Ev::Msg { key, think, text } => {
+                let b = if think { B::Th(text) } else { B::T(text) };
+                match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
+                    Some(s) => *s = b,
+                    None => self.keyed(key, b),
+                }
+            }
+            Ev::Delta { key, text, done } => {
+                match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
+                    Some(B::T(t)) => {
+                        // the block was stored with leading whitespace trimmed, so compare the same way
+                        let full = text.trim_start();
+                        if done && full.len() >= t.len() && full.starts_with(t.as_str()) {
+                            *t = full.to_string();
+                        } else {
+                            t.push_str(&text);
+                        }
+                    }
+                    Some(_) => {}
+                    None if !text.trim().is_empty() => {
+                        self.keyed(key, B::T(text.trim_start().to_string()))
+                    }
+                    None => {}
+                }
+            }
+            Ev::Call { key, call } => match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
+                Some(B::Tl(t)) => {
+                    t.st = call.st;
+                    t.sum = call.sum;
+                    t.body = call.body;
+                    if call.st != St::Run {
+                        t.t1 = now;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    let st = call.st;
+                    self.keyed(
+                        key,
+                        B::Tl(Tool {
+                            k: call.k,
+                            nm: call.nm,
+                            a: call.a,
+                            sum: call.sum,
+                            body: call.body,
+                            st,
+                            t0: now,
+                            t1: if st == St::Run { 0 } else { now },
+                        }),
+                    );
+                    self.sel = Some(self.bs.len() - 1);
+                }
+            },
+            Ev::Todo(t) => self.todo = t,
+            Ev::Reply(t) => self.bs.push(B::T(t)),
+            Ev::Sys(t) => self.bs.push(B::Sys(t)),
+            Ev::Recap { tok, secs } => {
+                let secs = secs.unwrap_or((self.t - self.t0) as f32 * 0.033);
+                self.bs
+                    .push(B::Rc(format!("{secs:.1}s  ·  {} tok", tokens(tok)), now));
+            }
+            Ev::Done => {
+                self.busy = false;
+                self.sb = None;
+                for b in self.bs.iter_mut() {
+                    if let B::Tl(t) = b
+                        && t.st == St::Run
+                    {
+                        t.st = St::Ok;
+                        t.t1 = self.t;
+                    }
+                }
+            }
+        }
+    }
+
+    fn keyed(&mut self, key: String, b: B) {
+        self.bs.push(b);
+        self.keys.insert(key, self.bs.len() - 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn spawn_errors_say_what_happened() {
+        let e = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(spawn_err("codex", &e), "codex not found");
+        let e = io::Error::other("batch file arguments are invalid");
+        assert!(spawn_err("codex", &e).contains("batch file arguments are invalid"));
+    }
+
+    #[test]
+    fn clear_forgets_block_keys() {
+        let msg = |id: &str, t: &str| json!({"id": id, "type": "agent_message", "text": t});
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.feed(json!({"type": "item.started", "item": msg("i1", "a")}));
+        a.feed(json!({"type": "item.started", "item": msg("i2", "b")}));
+        a.ecmd("clear");
+        assert!(a.bs.is_empty() && a.keys.is_empty());
+        a.feed(json!({"type": "item.updated", "item": msg("i2", "c")}));
+        assert_eq!(a.bs.len(), 1);
+        a.keys.insert("i9".into(), 99);
+        a.feed(json!({"type": "item.updated", "item": msg("i9", "d")}));
+    }
+
+    #[test]
+    fn resume_args_name_the_engine() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        assert_eq!(a.resume_args(), "");
+        a.ecmd("resume abc");
+        assert_eq!(a.resume_args(), "--codex -r abc");
+    }
+
+    #[test]
+    fn engine_flags_pick_the_engine() {
+        let f = |a: &[&str], e: Option<&str>| {
+            let a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+            crate::engine_name(&a, e.map(String::from))
+        };
+        assert_eq!(f(&[], None), None);
+        assert_eq!(f(&["--codex"], None), Some("codex"));
+        assert_eq!(f(&["--codex", "--opencode"], None), Some("opencode"));
+        assert_eq!(f(&["--antigravity"], None), Some("agy"));
+        assert_eq!(f(&[], Some("agy")), Some("agy"));
+        assert_eq!(f(&[], Some("claude")), None);
+    }
+
+    #[test]
+    fn recap_counts_from_the_prompt() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.t0 = 10;
+        a.t = 40;
+        a.apply(Ev::Recap {
+            tok: 1234,
+            secs: None,
+        });
+        assert!(matches!(a.bs.last(), Some(B::Rc(s, _)) if s == "1.0s  ·  1.2k tok"));
+    }
+
+    #[test]
+    fn done_finishes_running_tools() {
+        let mut a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
+        a.busy = true;
+        a.apply(Ev::Call {
+            key: "k".into(),
+            call: Call {
+                k: Tk::Bash,
+                nm: "bash".into(),
+                a: "ls".into(),
+                st: St::Run,
+                sum: String::new(),
+                body: vec![],
+            },
+        });
+        a.apply(Ev::Done);
+        assert!(!a.busy);
+        assert!(matches!(&a.bs[0], B::Tl(t) if t.st == St::Ok));
+    }
+}

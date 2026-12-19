@@ -3,15 +3,13 @@
 //! The binary in `main.rs` draws the interface; this library holds the application state ([`App`]),
 //! the engines that talk to the CLIs, and the platform helpers.
 
-mod agy;
 pub mod bg;
 mod cm;
 pub mod code;
-mod codex;
+mod engine;
 pub mod free;
 pub mod img;
 mod live;
-mod opencode;
 mod phone;
 mod proj;
 #[cfg(test)]
@@ -636,7 +634,10 @@ pub struct App {
     /// Current effort level as text.
     pub effs: String,
     lv: Option<live::Lv>,
-    cx: Option<codex::Cx>,
+    /// The engine when it is not Claude.
+    en: Option<Box<dyn engine::Engine>>,
+    /// Chat block of each key the engine reported, for updating it in place.
+    keys: engine::Keys,
     /// Name of the active animated background, if any.
     pub bgw: Option<&'static str>,
     /// Whether the work account (token from the keyring) is in use.
@@ -1034,7 +1035,8 @@ impl App {
             mname: MODELS[0].into(),
             effs: EFF[2].into(),
             lv: None,
-            cx: None,
+            en: None,
+            keys: engine::Keys::new(),
             bgw: None,
             work: false,
             wk: None,
@@ -1278,8 +1280,8 @@ impl App {
             self.pump();
             return;
         }
-        if self.cx.is_some() {
-            self.cpump();
+        if self.en.is_some() {
+            self.epump();
             return;
         }
         if self.ask.is_some() {
@@ -1403,8 +1405,8 @@ impl App {
 
     /// Interrupts the running turn and clears what was queued.
     pub fn stop(&mut self) {
-        if self.cx.is_some() {
-            self.cstop();
+        if self.en.is_some() {
+            self.estop();
             return;
         }
         if self.lv.is_some() {
@@ -1480,8 +1482,8 @@ impl App {
             self.lsubmit(s);
             return;
         }
-        if self.cx.is_some() {
-            self.csubmit(s);
+        if self.en.is_some() {
+            self.esubmit(s);
             return;
         }
         if !self.busy {
@@ -1508,7 +1510,7 @@ impl App {
             None => self.toast("background  off"),
         }
         self.bgw = k;
-        if self.lv.is_some() || self.cx.is_some() {
+        if self.lv.is_some() || self.en.is_some() {
             let f = bgfile();
             wcfg(&f, k.unwrap_or("off"));
         }
@@ -1973,7 +1975,7 @@ impl App {
 
     /// Sets the default permission mode to index `i` of `MODES`, saves it and applies it to the session.
     pub fn setdefmode(&mut self, i: usize) {
-        if self.lv.is_some() || self.cx.is_some() {
+        if self.lv.is_some() || self.en.is_some() {
             let f = modefile();
             wcfg(&f, MODES[i]);
         }
@@ -2037,7 +2039,7 @@ impl App {
     pub fn settheme(&mut self, i: usize) {
         pal::set(i);
         self.toast(format!("theme  {}", pal::all()[pal::cur()].name));
-        if self.lv.is_some() || self.cx.is_some() {
+        if self.lv.is_some() || self.en.is_some() {
             pal::save();
         }
     }
@@ -2059,7 +2061,7 @@ impl App {
         }
         if (c0 == "model" || c0 == "effort")
             && a0.trim().is_empty()
-            && !self.is_codex()
+            && !self.is_engine()
             && self.lv.is_none()
         {
             if c0 == "model" {
@@ -2131,8 +2133,8 @@ impl App {
             self.lcmd(r);
             return;
         }
-        if self.cx.is_some() {
-            self.ccmd(r);
+        if self.en.is_some() {
+            self.ecmd(r);
             return;
         }
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
@@ -4618,14 +4620,14 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         }
         Ok(sid) => {
             if !sid.is_empty() {
-                println!("resume this session:  noname -r {sid}");
+                println!("resume this session:  noname {sid}");
             }
             Ok(())
         }
     }
 }
 
-/// Runs the UI; returns the Claude session id (empty when there is none) so it can be shown after exit.
+/// Runs the UI; returns the arguments that resume the session (empty when there is none) so they can be shown after exit.
 struct Fx(u64);
 
 impl std::hash::Hasher for Fx {
@@ -4689,15 +4691,8 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
 
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let oc = args.iter().any(|x| x == "--opencode")
-        || std::env::var("NONAME_ENGINE").is_ok_and(|x| x == "opencode");
-    let ag = !oc
-        && (args.iter().any(|x| x == "--agy" || x == "--antigravity")
-            || std::env::var("NONAME_ENGINE").is_ok_and(|x| x == "agy" || x == "antigravity"));
-    let cx = oc
-        || ag
-        || args.iter().any(|x| x == "--codex")
-        || std::env::var("NONAME_ENGINE").is_ok_and(|x| x == "codex");
+    let eng = engine_name(&args, std::env::var("NONAME_ENGINE").ok());
+    let cx = eng.is_some();
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
         live::setcodemode(/* on = */ true);
     }
@@ -4745,12 +4740,10 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         App::solo(args.get(1).map(String::as_str))
     } else if std::env::var("NONAME_MOCK").is_ok() {
         App::new()
-    } else if oc {
-        App::opencode(args)?
-    } else if ag {
-        App::agy(args)?
-    } else if cx {
-        App::codex(args)?
+    } else if let Some(n) = eng {
+        let e = engine::by_name(n, args)
+            .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
+        App::with_engine(e)?
     } else {
         App::live(args)?
     };
@@ -5114,7 +5107,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         }
         done = due;
         if std::env::var("NONAME_MOCK").is_err() {
-            let sid = a.session_id();
+            let sid = a.resume_args();
             if let Ok(mut s) = SID.lock()
                 && *s != sid
             {
@@ -5129,7 +5122,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     Ok(if std::env::var("NONAME_MOCK").is_ok() {
         String::new()
     } else {
-        a.session_id()
+        a.resume_args()
     })
 }
 
@@ -5204,7 +5197,7 @@ fn bye() {
     if let Ok(s) = SID.lock()
         && !s.is_empty()
     {
-        let _ = writeln!(io::stdout(), "resume this session:  noname -r {s}");
+        let _ = writeln!(io::stdout(), "resume this session:  noname {s}");
     }
     if k.join().is_err() {
         warn(format_args!("noname: stopping the engines panicked"));
@@ -5695,6 +5688,22 @@ fn take_env(
         }
     }
     Ok((env, out))
+}
+
+/// The engine asked for with `--codex`, `--opencode` or `--agy` (`--antigravity`), else by
+/// `NONAME_ENGINE`; `None` means Claude. opencode wins over agy, and both over codex.
+fn engine_name(args: &[String], env: Option<String>) -> Option<&'static str> {
+    let has = |f: &[&str]| args.iter().any(|x| f.contains(&x.as_str()));
+    let env = env.unwrap_or_default();
+    if has(&["--opencode"]) || env == "opencode" {
+        Some("opencode")
+    } else if has(&["--agy", "--antigravity"]) || env == "agy" || env == "antigravity" {
+        Some("agy")
+    } else if has(&["--codex"]) || env == "codex" {
+        Some("codex")
+    } else {
+        None
+    }
 }
 
 /// The environment to start in: the asked one, else `fallback` (NONAME_ENV).

@@ -9,7 +9,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::codex::one;
+use crate::engine::one;
 
 pub(crate) struct Lv {
     inp: ChildStdin,
@@ -1293,17 +1293,7 @@ impl App {
     pub fn cmds(&self) -> Vec<(String, String)> {
         let mut v = match &self.lv {
             Some(l) if !l.cmds.is_empty() => l.cmds.clone(),
-            _ if self.is_codex() => {
-                let mut v = vec![(
-                    "clear".to_string(),
-                    format!("start a new {} thread", self.eng()),
-                )];
-                if self.is_opencode() {
-                    v.extend(crate::opencode::builtins());
-                    v.extend(crate::opencode::cmds());
-                }
-                v
-            }
+            _ if self.is_engine() => self.ecmds(),
             _ => CMDS
                 .iter()
                 .map(|(a, b)| (a.to_string(), b.to_string()))
