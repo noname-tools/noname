@@ -2915,16 +2915,7 @@ fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
             ]));
         }
     }
-    // agents started together count as one batch: from the oldest running agent on
-    let t0 = run.iter().filter(|t| t.kind == 2).map(|t| t.t0).min();
-    let batch: Vec<&Task> = t0
-        .map(|t0| {
-            a.tasks
-                .iter()
-                .filter(|t| t.kind == 2 && t.t0 >= t0)
-                .collect()
-        })
-        .unwrap_or_default();
+    let batch = agent_batch(&a.tasks);
     if batch.len() >= 2 {
         let done = batch.iter().filter(|t| t.st != 0).count();
         let mut l = vec![pad(2), Span::styled("agents      ", st(tcol(2)))];
@@ -2944,6 +2935,19 @@ fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
         pad(2),
         Span::styled(format!("{more}↓ to manage"), st(FA())),
     ]));
+}
+
+/// Agents and code agents started together, counted from the oldest one still running.
+fn agent_batch(ts: &[Task]) -> Vec<&Task> {
+    let ag = |t: &&Task| matches!(t.kind, 2 | 4);
+    let t0 = ts
+        .iter()
+        .filter(ag)
+        .filter(|t| t.st == 0)
+        .map(|t| t.t0)
+        .min();
+    t0.map(|t0| ts.iter().filter(ag).filter(|t| t.t0 >= t0).collect())
+        .unwrap_or_default()
 }
 
 fn dur(s: f32) -> String {
@@ -2979,6 +2983,27 @@ mod tests {
             .into_iter()
             .map(|x| x.2)
             .collect()
+    }
+
+    #[test]
+    fn code_agents_join_the_agent_batch() {
+        let t = |kind: u8, st: u8, t0: u64| Task {
+            kind,
+            st,
+            t0,
+            ..Task::default()
+        };
+        let ts = [
+            t(4, 1, 10),
+            t(4, 0, 10),
+            t(4, 0, 11),
+            t(0, 0, 10),
+            t(4, 1, 5),
+        ];
+        let b = agent_batch(&ts);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.iter().filter(|x| x.st != 0).count(), 1);
+        assert!(agent_batch(&[t(4, 1, 10)]).is_empty());
     }
 
     #[test]
