@@ -64,6 +64,7 @@ noname --codex      # use Codex as the engine
 noname --opencode   # use opencode as the engine (one `opencode run` per message)
 noname --agy        # use the Antigravity CLI as the engine (one `agy -p` per message)
 noname code [path]  # only the code view, no chat
+noname design       # start in the environment "design" (see Environments)
 ```
 
 With `--opencode` the `/` menu also lists opencode's own commands `/models` (`/models provider/model` switches), `/sessions`, `/agents`, `/mcps` and `/stats`, plus its custom commands and skills.
@@ -105,6 +106,16 @@ The gutter shows git changes against `HEAD`, and the status line shows the branc
 Language servers can run a project's code (rust-analyzer runs build scripts and follows the project's toolchain and cargo config, pyright and pylsp run its Python, typescript-language-server loads its tsserver), so they only start once you trust the folder with `ctrl+k` (press it again to stop trusting it). Trusted folders are kept in `trusted` in the config folder. clangd only reads files and starts everywhere.
 
 `f2` switches to vim keys: normal, insert and visual modes (`v`, `V`), motions with counts (`hjkl w b e 0 ^ $ gg G f t`), operators (`d c y > <` with a motion or doubled), `x r J p P u ctrl+r`, `/` with `n N`, and `:w :q :wq :q! :qa :e!` or `:<line>`. Open tabs, cursors, open folders and the vim setting are saved per folder and come back the next time.
+
+### Environments
+
+An environment is a set of skills that only loads when you ask for it, so a design session does not carry your video skills and the other way round. Make a folder per environment with its skills in it:
+
+```
+~/.config/noname/envs/design/.claude/skills/<skill>/SKILL.md     (Windows: %APPDATA%\noname\envs\...)
+```
+
+Start it with `noname design`, `noname --env design` or `NONAME_ENV=design`. A first word only counts as an environment when that folder exists, so anything else still goes to `claude`; `code` stays the code view, so an environment named code needs `--env code`. noname passes the folder to `claude` with `--add-dir`, which loads its skills next to your global ones, and the window title shows the environment (`noname design · project`). Unlike `--profile`, it keeps your one Claude config: same login, sessions and settings. Environments only work with the claude engine; `NONAME_ENV` is ignored in the code view and with `--codex`, `--opencode` or `--agy`.
 
 ### Extras
 
