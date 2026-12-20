@@ -92,7 +92,10 @@ Language servers (rust-analyzer, gopls, pyright, ...) start once you trust the f
 noname --native -m ollama/qwen3              # local model
 noname --native -m openrouter/some/model     # any hosted model
 noname --codex                               # also --opencode, --agy
+noname --acp gemini                          # any agent that speaks ACP
 ```
+
+`--acp` drives agents through the Agent Client Protocol. Known names: copilot, gemini, qwen, goose, cline, junie, auggie, devin, vibe and opencode. Anything else is taken as the command that starts the agent, like `--acp "my-agent --acp"`. Sign in to the agent itself first.
 
 `--native` is noname's own agent. It reads, edits and runs commands, and asks first like Claude Code does. Built-in providers are ollama, lmstudio, openrouter, openai, anthropic, gemini, groq, deepseek and mistral. Keys come from the usual variables like `OPENAI_API_KEY`. In a session, `/model provider/model` switches the model.
 

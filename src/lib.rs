@@ -3959,7 +3959,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     } else if std::env::var("NONAME_MOCK").is_ok() {
         App::new()
     } else if let Some(n) = eng {
-        let mut e = engine::by_name(n, args)
+        let mut e = engine::by_name(&n, args)
             .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
         e.set_env(envdir.into_iter().collect());
         App::with_engine(e)?
@@ -4911,8 +4911,19 @@ fn take_env(
 
 /// `args` without noname's own engine flags, which the engine CLIs would not understand.
 fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
+    let mut skip = false;
     args.into_iter()
         .filter(|x| {
+            if std::mem::take(&mut skip) {
+                return false;
+            }
+            if x == "--acp" {
+                skip = true;
+                return false;
+            }
+            if x.starts_with("--acp=") {
+                return false;
+            }
             !matches!(
                 x.as_str(),
                 "--native"
@@ -4927,19 +4938,31 @@ fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// The engine asked for with `--native`, `--codex`, `--opencode` or `--agy` (`--antigravity`),
-/// else by `NONAME_ENGINE`; `None` means Claude. In that order, the first one wins.
-fn engine_name(args: &[String], env: Option<String>) -> Option<&'static str> {
+/// The engine asked for with `--native`, `--codex`, `--opencode`, `--agy` (`--antigravity`) or
+/// `--acp AGENT` (`acp:AGENT`), else by `NONAME_ENGINE`; `None` means Claude. In that order, the
+/// first one wins.
+fn engine_name(args: &[String], env: Option<String>) -> Option<String> {
     let has = |f: &[&str]| args.iter().any(|x| f.contains(&x.as_str()));
     let env = env.unwrap_or_default();
-    if has(&["--native"]) || env == "native" {
-        Some("native")
+    let acp = args
+        .iter()
+        .position(|x| x == "--acp")
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| {
+            args.iter()
+                .find_map(|x| x.strip_prefix("--acp=").map(String::from))
+        })
+        .or_else(|| env.strip_prefix("acp:").map(String::from));
+    if let Some(a) = acp {
+        Some(format!("acp:{a}"))
+    } else if has(&["--native"]) || env == "native" {
+        Some("native".into())
     } else if has(&["--opencode"]) || env == "opencode" {
-        Some("opencode")
+        Some("opencode".into())
     } else if has(&["--agy", "--antigravity"]) || env == "agy" || env == "antigravity" {
-        Some("agy")
+        Some("agy".into())
     } else if has(&["--codex"]) || env == "codex" {
-        Some("codex")
+        Some("codex".into())
     } else {
         None
     }

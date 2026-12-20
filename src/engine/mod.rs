@@ -2,6 +2,7 @@
 //! [`App::apply`] turns into chat blocks in one place. Claude ([`claude`]) speaks Claude Code's
 //! control protocol; the parts of it that need the whole `App` arrive as [`Ev::Claude`].
 
+pub(crate) mod acp;
 pub(crate) mod agy;
 pub(crate) mod claude;
 mod cli;
@@ -226,6 +227,14 @@ pub(crate) trait Engine {
     }
 }
 
+/// The chat a rewind kept, as the start of a new session's first message, or `None` when
+/// nothing was kept.
+pub(crate) fn carry_text(kept: &str) -> Option<String> {
+    (!kept.trim().is_empty()).then(|| {
+        format!("This conversation continues an earlier one. What was said so far:\n\n{kept}")
+    })
+}
+
 /// Skills under the environment folders `dirs` as (name, description, path of SKILL.md).
 pub(crate) fn skills(dirs: &[std::path::PathBuf]) -> Vec<(String, String, std::path::PathBuf)> {
     let mut v = vec![];
@@ -275,6 +284,7 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
         "codex" => Box::new(cli::Cli::new(codex::Codex, args)),
         "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), args)),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), args)),
+        _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
         _ => return None,
     })
 }
@@ -835,12 +845,21 @@ mod tests {
             let a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
             crate::engine_name(&a, e.map(String::from))
         };
+        let some = |x: &str| Some(x.to_string());
         assert_eq!(f(&[], None), None);
-        assert_eq!(f(&["--codex"], None), Some("codex"));
-        assert_eq!(f(&["--codex", "--opencode"], None), Some("opencode"));
-        assert_eq!(f(&["--antigravity"], None), Some("agy"));
-        assert_eq!(f(&[], Some("agy")), Some("agy"));
+        assert_eq!(f(&["--codex"], None), some("codex"));
+        assert_eq!(f(&["--codex", "--opencode"], None), some("opencode"));
+        assert_eq!(f(&["--antigravity"], None), some("agy"));
+        assert_eq!(f(&[], Some("agy")), some("agy"));
         assert_eq!(f(&[], Some("claude")), None);
+        assert_eq!(f(&["--codex", "--acp", "gemini"], None), some("acp:gemini"));
+        assert_eq!(f(&["--acp=goose acp"], None), some("acp:goose acp"));
+        assert_eq!(f(&[], Some("acp:qwen")), some("acp:qwen"));
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            crate::strip_engine_flags(v(&["--acp", "gemini", "-m", "x", "--acp=y"])),
+            v(&["-m", "x"])
+        );
     }
 
     #[test]

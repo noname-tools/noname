@@ -1,0 +1,964 @@
+//! Agents that speak the Agent Client Protocol (ACP): JSON-RPC 2.0, one JSON object per line on
+//! the agent's stdin and stdout. noname is the client: it starts the agent once, opens a session
+//! and sends each message as `session/prompt`; the agent reports its work as `session/update`
+//! notifications and asks before actions with `session/request_permission`.
+//!
+//! Protocol: <https://agentclientprotocol.com>. noname offers no file system or terminal to the
+//! agent, so agents use their own tools.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use serde_json::{Value, json};
+
+use super::claude;
+use super::{Call, Engine, Ev, Prompt, Reply, one, spawn_err, sv, tail};
+use crate::{Ln, St, Tk};
+
+/// Agents known to speak ACP, as (name for `--acp`, command line that starts the ACP server).
+pub(crate) const AGENTS: [(&str, &str); 10] = [
+    ("copilot", "copilot --acp"),
+    ("gemini", "gemini --acp"),
+    ("qwen", "qwen --acp"),
+    ("goose", "goose acp"),
+    ("cline", "cline --acp"),
+    ("junie", "junie --acp true"),
+    ("auggie", "auggie --acp"),
+    ("devin", "devin acp"),
+    ("vibe", "vibe-acp"),
+    ("opencode", "opencode acp"),
+];
+
+/// What a request noname sent is waiting for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Want {
+    Init,
+    New,
+    Load,
+    Prompt,
+    Other,
+}
+
+/// An ACP agent as an [`Engine`].
+pub(crate) struct Acp {
+    name: &'static str,
+    /// Command line of the agent, with noname's extra arguments at the end.
+    cmd: Vec<String>,
+    ch: Option<Child>,
+    out: Option<Box<dyn Write + Send>>,
+    rx: Option<Receiver<Value>>,
+    /// The last lines the agent wrote to stderr, for error messages.
+    err: Arc<Mutex<String>>,
+    id: u64,
+    wait: HashMap<u64, Want>,
+    sid: Option<String>,
+    /// Whether the agent replays a loaded session right now; that history is not shown again.
+    loading: bool,
+    can_load: bool,
+    can_img: bool,
+    /// The prompt waiting for the session to be ready.
+    queued: Option<Vec<Value>>,
+    /// Id of the running `session/prompt`.
+    prompt: Option<u64>,
+    mode: usize,
+    turn: u32,
+    seg: u32,
+    msg: String,
+    think: String,
+    tools: HashMap<String, Value>,
+    /// The open permission question: request id and its options.
+    ask: Option<(Value, Vec<Value>)>,
+    cmds: Vec<(String, String)>,
+    model: String,
+    env: Vec<std::path::PathBuf>,
+    primed: bool,
+    carry: Option<String>,
+}
+
+impl Acp {
+    /// The agent named `n` (one of [`AGENTS`], else a whole command line), started with the
+    /// extra arguments `args`.
+    pub(crate) fn new(n: &str, args: Vec<String>) -> Self {
+        let (name, line) = AGENTS
+            .iter()
+            .find(|(k, _)| *k == n)
+            .map(|(k, c)| (*k, c.to_string()))
+            .unwrap_or(("acp", n.to_string()));
+        let mut cmd: Vec<String> = line.split_whitespace().map(String::from).collect();
+        cmd.extend(args);
+        Acp {
+            name,
+            cmd,
+            ch: None,
+            out: None,
+            rx: None,
+            err: Arc::new(Mutex::new(String::new())),
+            id: 0,
+            wait: HashMap::new(),
+            sid: None,
+            loading: false,
+            can_load: false,
+            can_img: false,
+            queued: None,
+            prompt: None,
+            mode: 0,
+            turn: 0,
+            seg: 0,
+            msg: String::new(),
+            think: String::new(),
+            tools: HashMap::new(),
+            ask: None,
+            cmds: vec![],
+            model: String::new(),
+            env: vec![],
+            primed: false,
+            carry: None,
+        }
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        let Some(bin) = self.cmd.first() else {
+            return Err("--acp needs an agent name or a command".into());
+        };
+        let mut cmd = Command::new(crate::sys::bin(bin));
+        cmd.args(&self.cmd[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        claude::guard_pub(&mut cmd);
+        let mut ch = cmd.spawn().map_err(|e| spawn_err(self.name, &e))?;
+        claude::track_child(&ch);
+        let (Some(inp), Some(out), Some(er)) =
+            (ch.stdin.take(), ch.stdout.take(), ch.stderr.take())
+        else {
+            claude::reap_pub(&mut ch);
+            return Err(format!("{} has no pipes", self.name));
+        };
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&l)
+                    && tx.send(v).is_err()
+                {
+                    return;
+                }
+            }
+            // the receiver is gone only when the engine was dropped
+            let _ = tx.send(json!({"_eof": true}));
+        });
+        let err = Arc::clone(&self.err);
+        thread::spawn(move || {
+            let mut r = BufReader::new(er);
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut e) = err.lock() {
+                    e.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if e.len() > 4000 {
+                        let cut = e.len() - 2000;
+                        let cut = (cut..e.len()).find(|&i| e.is_char_boundary(i)).unwrap_or(0);
+                        e.drain(..cut);
+                    }
+                }
+            }
+        });
+        self.ch = Some(ch);
+        self.out = Some(Box::new(inp));
+        self.rx = Some(rx);
+        self.call(
+            Want::Init,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        );
+        Ok(())
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut ch) = self.ch.take() {
+            claude::untrack_pid(ch.id() as i32);
+            claude::reap_pub(&mut ch);
+        }
+        self.out = None;
+        self.rx = None;
+        self.wait.clear();
+        self.prompt = None;
+        self.queued = None;
+        self.ask = None;
+        self.loading = false;
+    }
+
+    fn write(&mut self, v: &Value) {
+        if let Some(o) = &mut self.out {
+            // a dead agent is noticed through its closed output, not here
+            if writeln!(o, "{v}").and_then(|()| o.flush()).is_err() {
+                self.out = None;
+            }
+        }
+    }
+
+    fn call(&mut self, w: Want, method: &str, params: Value) -> u64 {
+        self.id += 1;
+        let id = self.id;
+        self.wait.insert(id, w);
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn cwd() -> String {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Opens or loads the session once the agent is initialized.
+    fn open(&mut self) {
+        match self.sid.clone() {
+            Some(s) if self.can_load => {
+                self.loading = true;
+                self.call(
+                    Want::Load,
+                    "session/load",
+                    json!({"sessionId": s, "cwd": Self::cwd(), "mcpServers": []}),
+                );
+            }
+            _ => {
+                self.sid = None;
+                self.call(
+                    Want::New,
+                    "session/new",
+                    json!({"cwd": Self::cwd(), "mcpServers": []}),
+                );
+            }
+        }
+    }
+
+    /// Sends the queued prompt once the session is ready.
+    fn flush(&mut self) {
+        let (Some(sid), Some(mut blocks)) = (self.sid.clone(), self.queued.take()) else {
+            return;
+        };
+        if !self.can_img {
+            blocks.retain(|b| b["type"] != "image");
+        }
+        self.turn += 1;
+        self.seg = 0;
+        self.msg.clear();
+        self.think.clear();
+        self.tools.clear();
+        let id = self.call(
+            Want::Prompt,
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": blocks}),
+        );
+        self.prompt = Some(id);
+    }
+
+    /// A failed start, session or prompt: the message and the end of the turn.
+    fn fail(&mut self, m: &str) -> Vec<Ev> {
+        self.prompt = None;
+        self.queued = None;
+        self.loading = false;
+        let mut m = one(m, 200);
+        let e = self.err.lock().map(|e| e.clone()).unwrap_or_default();
+        if let Some(l) = e.lines().rev().find(|l| !l.trim().is_empty()) {
+            m = format!("{m} ({})", one(l, 160));
+        }
+        vec![Ev::Reply(format!("**{}:** {m}", self.name)), Ev::Done]
+    }
+
+    fn response(&mut self, id: u64, v: &Value) -> Vec<Ev> {
+        let Some(w) = self.wait.remove(&id) else {
+            return vec![];
+        };
+        if let Some(e) = v.get("error") {
+            if w == Want::Prompt && self.prompt != Some(id) {
+                return vec![];
+            }
+            if w == Want::Other {
+                return vec![];
+            }
+            let mut m = sv(e, "message");
+            if w == Want::Init || w == Want::New {
+                m = format!("{m}; sign in to {} first if it needs that", self.name);
+            }
+            return self.fail(&m);
+        }
+        let r = &v["result"];
+        match w {
+            Want::Init => {
+                self.can_load = r["agentCapabilities"]["loadSession"] == true;
+                self.can_img = r["agentCapabilities"]["promptCapabilities"]["image"] == true;
+                self.open();
+                vec![]
+            }
+            Want::New => {
+                self.sid = r["sessionId"].as_str().map(String::from);
+                let m = r["models"]["currentModelId"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        r["configOptions"].as_array().and_then(|a| {
+                            a.iter()
+                                .find(|o| o["category"] == "model" || o["id"] == "model")
+                                .and_then(|o| o["currentValue"].as_str().map(String::from))
+                        })
+                    });
+                self.flush();
+                match m.filter(|m| !m.is_empty()) {
+                    Some(m) => {
+                        self.model = m.clone();
+                        vec![Ev::Model(m)]
+                    }
+                    None => vec![],
+                }
+            }
+            Want::Load => {
+                self.loading = false;
+                self.flush();
+                vec![]
+            }
+            Want::Prompt => {
+                if self.prompt != Some(id) {
+                    // the answer to a prompt the user stopped
+                    return vec![];
+                }
+                self.prompt = None;
+                let mut v = vec![];
+                match sv(r, "stopReason").as_str() {
+                    "refusal" => v.push(Ev::Reply(format!("**{}:** refused", self.name))),
+                    "cancelled" => {}
+                    _ => {
+                        let u = &r["usage"];
+                        let tok = u["totalTokens"].as_u64().unwrap_or_else(|| {
+                            u["inputTokens"].as_u64().unwrap_or(0)
+                                + u["outputTokens"].as_u64().unwrap_or(0)
+                        });
+                        if tok > 0 {
+                            v.push(Ev::Recap { tok, secs: None });
+                        }
+                    }
+                }
+                v.push(Ev::Done);
+                v
+            }
+            Want::Other => vec![],
+        }
+    }
+
+    fn request(&mut self, id: Value, m: &str, p: &Value) -> Vec<Ev> {
+        if m != "session/request_permission" {
+            self.write(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("noname does not offer {m}")}}));
+            return vec![];
+        }
+        let tc = &p["toolCall"];
+        let key = sv(tc, "toolCallId");
+        let t = match self.tools.get(&key) {
+            Some(old) => merge(old, tc),
+            None => tc.clone(),
+        };
+        let opts = p["options"].as_array().cloned().unwrap_or_default();
+        let kind = sv(&t, "kind");
+        let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
+        let auto = match self.mode {
+            4 => Some('y'),
+            1 if edit => Some('y'),
+            2 if edit || kind == "execute" => Some('n'),
+            _ => None,
+        };
+        if let Some(c) = auto {
+            self.ask = Some((id, opts));
+            return self.answer(c);
+        }
+        self.ask = Some((id, opts));
+        let (_, nm, a) = label(&t);
+        let what = if a.is_empty() {
+            nm
+        } else {
+            format!("{nm}  {a}")
+        };
+        vec![Ev::Ask(what)]
+    }
+
+    fn update(&mut self, u: &Value) -> Vec<Ev> {
+        if self.loading {
+            return vec![];
+        }
+        let kind = sv(u, "sessionUpdate");
+        let text = || u["content"]["text"].as_str().unwrap_or("").to_string();
+        match kind.as_str() {
+            "agent_message_chunk" | "agent_thought_chunk" => {
+                let think = kind == "agent_thought_chunk";
+                let mid = sv(u, "messageId");
+                let mid = mid.split(':').next().unwrap_or("").to_string();
+                if !mid.is_empty() && mid != self.msg {
+                    self.msg = mid;
+                    self.seg += 1;
+                    self.think.clear();
+                }
+                let key = format!(
+                    "{}.{}{}",
+                    self.turn,
+                    self.seg,
+                    if think { 'h' } else { 't' }
+                );
+                if think {
+                    self.think.push_str(&text());
+                    vec![Ev::Msg {
+                        key,
+                        think: true,
+                        text: self.think.trim().to_string(),
+                    }]
+                } else {
+                    vec![Ev::Delta {
+                        key,
+                        text: text(),
+                        done: false,
+                    }]
+                }
+            }
+            "tool_call" | "tool_call_update" => {
+                let key = sv(u, "toolCallId");
+                let t = match self.tools.get(&key) {
+                    Some(old) => merge(old, u),
+                    None => {
+                        self.seg += 1;
+                        self.think.clear();
+                        u.clone()
+                    }
+                };
+                self.tools.insert(key.clone(), t.clone());
+                vec![Ev::Call {
+                    key: format!("{}.{key}", self.turn),
+                    call: call(&t),
+                }]
+            }
+            "plan" => vec![Ev::Todo(
+                u["entries"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|e| {
+                                let st = match sv(e, "status").as_str() {
+                                    "completed" => 2,
+                                    "in_progress" => 1,
+                                    _ => 0,
+                                };
+                                (st, sv(e, "content"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )],
+            "available_commands_update" => {
+                self.cmds = u["availableCommands"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|c| (sv(c, "name"), one(&sv(c, "description"), 80)))
+                            .filter(|(n, _)| !n.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+}
+
+impl Drop for Acp {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// `old` with the fields of the update `new` laid over it.
+fn merge(old: &Value, new: &Value) -> Value {
+    let mut t = old.clone();
+    if let (Some(o), Some(n)) = (t.as_object_mut(), new.as_object()) {
+        for (k, v) in n {
+            if !v.is_null() {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    t
+}
+
+/// Kind, name and argument of the tool call `t`, for the chat.
+fn label(t: &Value) -> (Tk, String, String) {
+    let k = match sv(t, "kind").as_str() {
+        "read" => Tk::Read,
+        "edit" | "delete" | "move" => Tk::Edit,
+        "execute" => Tk::Bash,
+        "search" => Tk::Grep,
+        "fetch" => Tk::Web,
+        _ => Tk::Oth,
+    };
+    let title = sv(t, "title");
+    let nm = if title.is_empty() {
+        sv(t, "kind")
+    } else {
+        one(&title, 60)
+    };
+    let cwd = Acp::cwd();
+    let path = t["locations"][0]["path"]
+        .as_str()
+        .map(|p| p.strip_prefix(&format!("{cwd}/")).unwrap_or(p).to_string());
+    let ri = &t["rawInput"];
+    let a = path
+        .or_else(|| {
+            [
+                "command",
+                "cmd",
+                "path",
+                "filePath",
+                "file_path",
+                "pattern",
+                "query",
+                "url",
+            ]
+            .iter()
+            .find_map(|k| match &ri[*k] {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(a) => Some(
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+        })
+        .map(|a| one(&a, 140))
+        .unwrap_or_default();
+    (k, nm, a)
+}
+
+/// The chat block of the tool call `t`.
+fn call(t: &Value) -> Call {
+    let (k, nm, a) = label(t);
+    let st = match sv(t, "status").as_str() {
+        "completed" => St::Ok,
+        "failed" => St::Err,
+        _ => St::Run,
+    };
+    let mut out = String::new();
+    let mut body: Vec<Ln> = vec![];
+    for c in t["content"].as_array().into_iter().flatten() {
+        match sv(c, "type").as_str() {
+            "content" => {
+                out.push_str(c["content"]["text"].as_str().unwrap_or(""));
+                out.push('\n');
+            }
+            "diff" => {
+                let new = sv(c, "newText");
+                body.extend(
+                    new.lines()
+                        .enumerate()
+                        .take(12)
+                        .map(|(i, l)| Ln::A(i + 1, one(l, 200))),
+                );
+            }
+            _ => {}
+        }
+    }
+    let out = claude::strip_pub(&out);
+    let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    body.extend(tail(&ls));
+    let sum = match st {
+        St::Err => ls
+            .last()
+            .map(|l| one(l, 48))
+            .unwrap_or_else(|| "failed".into()),
+        St::Ok if k == Tk::Edit => "edited".into(),
+        St::Ok => ls
+            .last()
+            .map(|l| one(l, 48))
+            .unwrap_or_else(|| "done".into()),
+        _ => String::new(),
+    };
+    Call {
+        k,
+        nm,
+        a,
+        st,
+        sum,
+        body,
+    }
+}
+
+impl Engine for Acp {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn model(&self) -> String {
+        if self.model.is_empty() {
+            self.name.to_string()
+        } else {
+            self.model.clone()
+        }
+    }
+
+    fn send(&mut self, p: &Prompt) -> Result<(), String> {
+        let sk = super::skills(&self.env);
+        let mut pre = vec![];
+        if !self.primed && self.sid.is_none() && !sk.is_empty() && !p.text.starts_with('/') {
+            pre.push(super::skill_text(&sk));
+        }
+        if !p.text.starts_with('/')
+            && let Some(c) = self.carry.take()
+        {
+            pre.push(c);
+        }
+        pre.push(p.text.to_string());
+        self.primed = true;
+        self.mode = p.mode;
+        let mut blocks: Vec<Value> = p
+            .imgs
+            .iter()
+            .map(|(m, b)| json!({"type": "image", "mimeType": m, "data": crate::img::b64(b)}))
+            .collect();
+        blocks.push(json!({"type": "text", "text": pre.join("\n\n---\n\n")}));
+        if self.out.is_none() {
+            self.kill();
+            self.queued = Some(blocks);
+            if let Err(e) = self.start() {
+                self.queued = None;
+                return Err(e);
+            }
+            return Ok(());
+        }
+        self.queued = Some(blocks);
+        if self.sid.is_some() && !self.wait.values().any(|w| *w != Want::Other) {
+            self.flush();
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Ev> {
+        let raw: Vec<Value> = match &self.rx {
+            Some(r) => r.try_iter().collect(),
+            None => return vec![],
+        };
+        let mut v = vec![];
+        for e in raw {
+            v.extend(self.ingest(e));
+        }
+        v
+    }
+
+    fn ingest(&mut self, e: Value) -> Vec<Ev> {
+        if e["_eof"] == true {
+            let busy = self.prompt.is_some() || self.queued.is_some() || !self.wait.is_empty();
+            self.kill();
+            return if busy {
+                self.fail(&format!("{} exited", self.name))
+            } else {
+                vec![]
+            };
+        }
+        let m = sv(&e, "method");
+        match (e.get("id").cloned(), m.is_empty()) {
+            (Some(id), true) => match id.as_u64() {
+                Some(n) => self.response(n, &e),
+                None => vec![],
+            },
+            (Some(id), false) => self.request(id, &m, &e["params"]),
+            (None, false) if m == "session/update" => self.update(&e["params"]["update"]),
+            _ => vec![],
+        }
+    }
+
+    fn stop(&mut self) -> bool {
+        if let Some((id, _)) = self.ask.take() {
+            self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+        }
+        if self.prompt.take().is_some()
+            && let Some(s) = self.sid.clone()
+        {
+            self.write(
+                &json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": s}}),
+            );
+        }
+        // the stopped prompt's late answer is ignored, so the next prompt need not wait for it
+        self.wait.retain(|_, w| *w != Want::Prompt);
+        self.queued = None;
+        true
+    }
+
+    fn reset(&mut self) {
+        self.kill();
+        self.sid = None;
+        self.primed = false;
+        self.carry = None;
+    }
+
+    fn resume(&mut self, id: &str) {
+        self.kill();
+        self.sid = Some(id.to_string());
+        self.carry = None;
+    }
+
+    fn session(&self) -> Option<String> {
+        self.sid.clone()
+    }
+
+    fn command(&mut self, c: &str, arg: &str) -> Reply {
+        if self.cmds.iter().any(|(n, _)| n == c) {
+            Reply::Send(if arg.is_empty() {
+                format!("/{c}")
+            } else {
+                format!("/{c} {arg}")
+            })
+        } else {
+            Reply::Unknown
+        }
+    }
+
+    fn commands(&self) -> Vec<(String, String)> {
+        self.cmds.clone()
+    }
+
+    fn limits(&self) -> bool {
+        false
+    }
+
+    fn answer(&mut self, c: char) -> Vec<Ev> {
+        let Some((id, opts)) = self.ask.take() else {
+            return vec![];
+        };
+        let kinds: &[&str] = match c {
+            'a' => &["allow_always", "allow_once"],
+            'y' => &["allow_once", "allow_always"],
+            _ => &["reject_once", "reject_always"],
+        };
+        let pick = kinds
+            .iter()
+            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
+            .map(|o| sv(o, "optionId"));
+        let outcome = match pick {
+            Some(o) => json!({"outcome": "selected", "optionId": o}),
+            None => json!({"outcome": "cancelled"}),
+        };
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}));
+        vec![]
+    }
+
+    fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {
+        self.env = dirs;
+    }
+
+    fn rewind(&mut self, back: usize, kept: &str) -> Result<(), String> {
+        if back == 0 {
+            return Ok(());
+        }
+        // ACP has no way to cut a session: a new one hears the kept chat first
+        self.reset();
+        self.carry = super::carry_text(kept);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{App, B};
+
+    /// Collects what noname writes to the agent.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink lock").extend_from_slice(b);
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink {
+        fn sent(&self) -> Vec<Value> {
+            String::from_utf8_lossy(&self.0.lock().expect("sink lock"))
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("noname writes JSON lines"))
+                .collect()
+        }
+    }
+
+    /// An agent whose output is fed by the test, already asked to initialize (request 1).
+    fn agent(mode: usize) -> (App, Sink) {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        let mut a = App::with_engine(Box::new(e)).expect("app");
+        a.mode = mode;
+        a.inp = "Read notes.txt and tell me its last word, prefixed with ANSWER:".into();
+        a.submit();
+        (a, s)
+    }
+
+    #[test]
+    fn a_recorded_opencode_turn_shows_thinking_the_tool_and_the_answer() {
+        let (mut a, s) = agent(0);
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/acp/opencode.jsonl"
+        ))
+        .expect("fixture exists");
+        for l in src.lines() {
+            a.feed(serde_json::from_str(l).expect("fixture lines are JSON"));
+        }
+        let sent = s.sent();
+        let methods: Vec<String> = sent.iter().map(|v| sv(v, "method")).collect();
+        assert_eq!(methods, ["initialize", "session/new", "session/prompt"]);
+        assert_eq!(
+            sent[2]["params"]["sessionId"],
+            "ses_d6c268feeffeOIKPBbj1voSllE"
+        );
+        assert!(!a.busy);
+        assert_eq!(a.mname, "ollama/qwen3.8-abliterated-32k");
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Th(t) if t.contains("last word")))
+        );
+        assert!(a.bs.iter().any(|b| matches!(b, B::Tl(t)
+            if t.k == Tk::Read && t.st == St::Ok && t.body.iter().any(|l| matches!(l, Ln::P(x) if x == "4: delta")))));
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::T(t) if t == "ANSWER: delta"))
+        );
+        let e = a.en.as_ref().expect("engine");
+        assert_eq!(
+            e.session().as_deref(),
+            Some("ses_d6c268feeffeOIKPBbj1voSllE")
+        );
+        assert!(e.commands().iter().any(|(n, _)| n == "review"));
+    }
+
+    fn ready(a: &mut App) {
+        a.feed(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {}}}));
+        a.feed(json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}}));
+    }
+
+    fn perm(a: &mut App, kind: &str) {
+        a.feed(json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "s1",
+            "toolCall": {"toolCallId": "c1", "title": "edit", "kind": kind, "locations": [{"path": "/x/a.rs"}]},
+            "options": [
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+            ],
+        }}));
+    }
+
+    fn answered(s: &Sink) -> Value {
+        s.sent()
+            .into_iter()
+            .rfind(|v| v["id"] == 7)
+            .map(|v| v["result"]["outcome"].clone())
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn permission_questions_reach_the_user_and_carry_the_chosen_option() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        perm(&mut a, "edit");
+        assert!(a.ask.is_some());
+        a.answer('a');
+        assert_eq!(
+            answered(&s),
+            json!({"outcome": "selected", "optionId": "always"})
+        );
+        perm(&mut a, "edit");
+        a.answer('n');
+        assert_eq!(
+            answered(&s),
+            json!({"outcome": "selected", "optionId": "no"})
+        );
+    }
+
+    #[test]
+    fn modes_answer_some_questions_without_asking() {
+        let (mut a, s) = agent(4);
+        ready(&mut a);
+        perm(&mut a, "execute");
+        assert!(a.ask.is_none());
+        assert_eq!(
+            answered(&s),
+            json!({"outcome": "selected", "optionId": "once"})
+        );
+        let (mut a, s) = agent(2);
+        ready(&mut a);
+        perm(&mut a, "edit");
+        assert!(a.ask.is_none());
+        assert_eq!(
+            answered(&s),
+            json!({"outcome": "selected", "optionId": "no"})
+        );
+    }
+
+    #[test]
+    fn stopping_cancels_the_turn_and_ignores_its_late_answer() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        assert!(a.busy);
+        a.stop();
+        assert!(!a.busy);
+        assert!(
+            s.sent()
+                .iter()
+                .any(|v| v["method"] == "session/cancel" && v["params"]["sessionId"] == "s1")
+        );
+        a.inp = "next".into();
+        a.submit();
+        assert!(a.busy);
+        a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}}));
+        assert!(a.busy, "the stopped turn's answer must not end the new one");
+        a.feed(json!({"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}}));
+        assert!(!a.busy);
+    }
+
+    #[test]
+    fn a_failed_session_says_why_and_ends_the_turn() {
+        let (mut a, _s) = agent(0);
+        a.feed(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
+        a.feed(json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Authentication required"}}));
+        assert!(!a.busy);
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("Authentication required")))
+        );
+    }
+
+    #[test]
+    fn known_agents_and_custom_commands_start_the_right_program() {
+        let e = Acp::new("gemini", vec!["-m".into(), "x".into()]);
+        assert_eq!(
+            (e.name, e.cmd.join(" ").as_str()),
+            ("gemini", "gemini --acp -m x")
+        );
+        let e = Acp::new("my-agent --stdio", vec![]);
+        assert_eq!(
+            (e.name, e.cmd.join(" ").as_str()),
+            ("acp", "my-agent --stdio")
+        );
+    }
+}

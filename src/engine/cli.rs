@@ -335,11 +335,7 @@ impl<P: Proto> Engine for Cli<P> {
             self.tid = None;
             self.last = false;
             self.primed = false;
-            self.carry = (!kept.trim().is_empty()).then(|| {
-                format!(
-                    "This conversation continues an earlier one. What was said so far:\n\n{kept}"
-                )
-            });
+            self.carry = super::carry_text(kept);
             return Ok(());
         }
         let Some(sid) = self.tid.clone() else {
