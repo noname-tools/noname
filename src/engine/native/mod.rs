@@ -2,8 +2,8 @@
 //! OpenAI compatible provider, local or hosted, or Anthropic). Providers are flat files
 //! (`prov`), sessions are JSON lines files that can be resumed.
 
-mod api;
-mod http;
+pub(crate) mod api;
+pub(crate) mod http;
 pub(crate) mod prov;
 mod tools;
 

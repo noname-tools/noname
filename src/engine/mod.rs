@@ -7,6 +7,7 @@ pub(crate) mod agy;
 pub(crate) mod claude;
 mod cli;
 pub(crate) mod codex;
+pub(crate) mod models;
 pub(crate) mod native;
 pub(crate) mod opencode;
 
@@ -159,6 +160,10 @@ pub(crate) enum Reply {
 pub(crate) trait Engine {
     /// Short name shown in messages, such as `codex`.
     fn name(&self) -> &'static str;
+    /// The engine as `/model` names it: [`by_name`]'s name, `claude` for Claude.
+    fn id(&self) -> String {
+        self.name().to_string()
+    }
     /// Model shown before the engine reports one.
     fn model(&self) -> String;
     /// Starts a turn.
@@ -447,7 +452,12 @@ impl App {
             .into_iter()
             .map(|(m, b)| (m, b.to_vec()))
             .collect();
-        let text = self.expand(&s);
+        let mut text = self.expand(&s);
+        if !s.starts_with('/')
+            && let Some(c) = self.carry.take()
+        {
+            text = format!("{c}\n\n---\n\n{text}");
+        }
         let effort = self.effs.clone();
         let p = Prompt {
             text: &text,
@@ -464,6 +474,145 @@ impl App {
             self.busy = was;
             self.bs.push(B::Sys(m));
         }
+    }
+
+    /// Opens the model picker with a tab per engine or provider, on the one that runs now.
+    pub(crate) fn allmodels(&mut self) {
+        let groups = self.mgroups();
+        let cur = self.en.as_ref().map(|e| e.id()).unwrap_or_default();
+        let name = self.mname.clone();
+        let tab = groups
+            .iter()
+            .position(|g| {
+                g.1.first()
+                    .is_some_and(|r| r.2.split('\t').next() == Some(cur.as_str()))
+                    && (cur != "native" || name.starts_with(&format!("{}/", g.0)))
+            })
+            .unwrap_or(0);
+        let items = groups.get(tab).map(|g| g.1.clone()).unwrap_or_default();
+        let sel = items
+            .iter()
+            .position(|r| {
+                let m = r.2.split('\t').nth(1).unwrap_or("");
+                !m.is_empty() && (m == name || name.ends_with(m) || m.ends_with(&name))
+            })
+            .unwrap_or(0);
+        self.mver = models::version();
+        self.pk = Some(crate::Pk {
+            kind: 7,
+            title: "model".into(),
+            items,
+            sel,
+            tab,
+            groups,
+            ..Default::default()
+        });
+    }
+
+    fn mgroups(&self) -> Vec<models::Tab> {
+        let cm: Vec<(String, String)> = self
+            .models
+            .iter()
+            .map(|(id, d, _, _)| (id.clone(), d.clone()))
+            .collect();
+        models::tabs(&cm)
+    }
+
+    /// Shows model lists that came in while the picker is open.
+    pub(crate) fn mrefresh(&mut self) {
+        if self.pk.as_ref().is_none_or(|p| p.kind != 7) || self.mver == models::version() {
+            return;
+        }
+        self.mver = models::version();
+        let groups = self.mgroups();
+        if let Some(p) = &mut self.pk {
+            let title = p.groups.get(p.tab).map(|g| g.0.clone());
+            p.tab = groups
+                .iter()
+                .position(|g| Some(&g.0) == title.as_ref())
+                .unwrap_or(0);
+            p.items = groups.get(p.tab).map(|g| g.1.clone()).unwrap_or_default();
+            p.sel = p.sel.min(p.items.len().saturating_sub(1));
+            p.groups = groups;
+        }
+    }
+
+    /// Switches to the picked `ENGINE\tMODEL`: the same engine changes its model, another engine
+    /// takes over the chat, which goes along with its first message.
+    pub(crate) fn switch(&mut self, key: &str) {
+        let (eng, model) = key.split_once('\t').unwrap_or((key, ""));
+        if self.busy {
+            self.toast("wait until the turn is done, then switch");
+            return;
+        }
+        let cur = self.en.as_ref().map(|e| e.id()).unwrap_or_default();
+        if eng == cur {
+            match eng {
+                "claude" => self.setmodel(model),
+                "native" => self.ecmd(&format!("model {model}")),
+                "opencode" if !model.is_empty() => self.ecmd(&format!("models {model}")),
+                _ => self.toast(format!("already on {eng}")),
+            }
+            return;
+        }
+        let kept = crate::kept_text(&self.bs);
+        let env: Vec<std::path::PathBuf> = crate::env_dir().into_iter().collect();
+        if eng == "claude" {
+            let mut args: Vec<String> = vec![];
+            if !model.is_empty() {
+                args.extend(["--model".into(), model.to_string()]);
+            }
+            for d in &env {
+                args.push(format!("--add-dir={}", d.display()));
+            }
+            match App::live(args) {
+                Ok(mut n) => {
+                    n.t = self.t;
+                    n.tc = self.tc;
+                    n.bs = std::mem::take(&mut self.bs);
+                    n.hist = std::mem::take(&mut self.hist);
+                    n.pst = std::mem::take(&mut self.pst);
+                    n.imgs = std::mem::take(&mut self.imgs);
+                    n.todo = std::mem::take(&mut self.todo);
+                    n.proj = std::mem::take(&mut self.proj);
+                    n.carry = carry_text(&kept);
+                    *self = n;
+                    if !model.is_empty() {
+                        self.setmodel(model);
+                    }
+                    self.toast(
+                        "now on claude  ·  the chat so far goes along with the next message",
+                    );
+                }
+                Err(e) => self.toast(format!("claude did not start: {e}")),
+            }
+            return;
+        }
+        let args: Vec<String> = if model.is_empty() {
+            vec![]
+        } else {
+            vec!["-m".into(), model.to_string()]
+        };
+        let Some(mut e) = by_name(eng, args) else {
+            self.toast(format!("unknown engine {eng}"));
+            return;
+        };
+        e.set_env(env);
+        self.mname = if model.is_empty() {
+            e.model()
+        } else {
+            model.to_string()
+        };
+        self.en = Some(e);
+        self.keys.clear();
+        self.ask = None;
+        self.qa = None;
+        self.sb = None;
+        self.carry = carry_text(&kept);
+        self.toast(format!(
+            "now on {}  ·  the chat so far goes along with the next message",
+            self.eng()
+        ));
     }
 
     pub(crate) fn epump(&mut self) {
@@ -860,6 +1009,53 @@ mod tests {
             crate::strip_engine_flags(v(&["--acp", "gemini", "-m", "x", "--acp=y"])),
             v(&["-m", "x"])
         );
+    }
+
+    #[test]
+    fn switching_engines_keeps_the_chat_and_hands_it_to_the_next_message() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.apply(Ev::User("hi".into()));
+        a.apply(Ev::Msg {
+            key: "m".into(),
+            think: false,
+            text: "hello".into(),
+        });
+        a.switch("agy\t");
+        assert_eq!(a.en.as_ref().map(|e| e.id()).as_deref(), Some("agy"));
+        assert_eq!(a.users().len(), 1);
+        let c = a.carry.clone().unwrap_or_default();
+        assert!(c.contains("User: hi") && c.contains("Assistant: hello"));
+        a.inp = "next".into();
+        a.submit();
+        assert!(a.carry.is_none());
+        assert!(
+            matches!(a.bs.iter().rfind(|b| matches!(b, B::U(..))), Some(B::U(t, _)) if t == "next")
+        );
+    }
+
+    #[test]
+    fn the_model_picker_moves_between_provider_tabs() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        let row = |k: &str| (k.to_string(), String::new(), k.to_string());
+        a.pk = Some(crate::Pk {
+            kind: 7,
+            groups: vec![
+                ("one".into(), vec![row("codex\t")]),
+                ("two".into(), vec![row("native\tx/a"), row("native\tx/b")]),
+            ],
+            items: vec![row("codex\t")],
+            ..Default::default()
+        });
+        let key = |a: &mut App, c: crate::K| a.key(crate::Ke::new(c, crate::M::NONE));
+        key(&mut a, crate::K::Right);
+        key(&mut a, crate::K::Down);
+        let p = a.pk.as_ref().unwrap();
+        assert_eq!((p.tab, p.sel, p.items.len()), (1, 1, 2));
+        key(&mut a, crate::K::Left);
+        let p = a.pk.as_ref().unwrap();
+        assert_eq!((p.tab, p.sel, p.items.len()), (0, 0, 1));
+        key(&mut a, crate::K::Esc);
+        assert!(a.pk.is_none());
     }
 
     #[test]

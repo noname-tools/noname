@@ -426,7 +426,34 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 }
             }
         } else {
-            extra.push(Line::from(Span::styled(p.title.clone(), st(L2()).bold())));
+            if p.kind == 7 {
+                // the tabs that fit, starting a little left of the open one
+                let mut bar = vec![Span::styled("model  ", st(L2()).bold())];
+                let mut used = 7;
+                let lo = p.tab.saturating_sub(2);
+                if lo > 0 {
+                    bar.push(Span::styled("‹ ", st(FA())));
+                    used += 2;
+                }
+                for (i, g) in p.groups.iter().enumerate().skip(lo) {
+                    let wd = g.0.chars().count() + 3;
+                    if used + wd + 2 > w {
+                        bar.push(Span::styled("›", st(FA())));
+                        break;
+                    }
+                    used += wd;
+                    bar.push(if i == p.tab {
+                        Span::styled(format!(" {} ", g.0), st(WH()).bold().reversed())
+                    } else {
+                        Span::styled(format!(" {} ", g.0), st(MU()))
+                    });
+                    bar.push(Span::raw(" "));
+                }
+                extra.push(Line::from(bar));
+                extra.push(Line::default());
+            } else {
+                extra.push(Line::from(Span::styled(p.title.clone(), st(L2()).bold())));
+            }
             if p.items.is_empty() {
                 extra.push(Line::from(
                     vec![pad(2)]
@@ -463,6 +490,12 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                     ),
                     Span::styled(rt.clone(), st(if on { MU() } else { rc })),
                 ]));
+            }
+            if p.kind == 7 {
+                extra.push(Line::from(Span::styled(
+                    "  ←/→ provider  ·  ↑↓ model  ·  enter switch  ·  esc close",
+                    st(FA()),
+                )));
             }
         }
         extra.push(Line::default());

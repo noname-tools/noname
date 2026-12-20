@@ -97,7 +97,7 @@ noname --acp gemini                          # any agent that speaks ACP
 
 `--acp` drives agents through the Agent Client Protocol. Known names: copilot, gemini, qwen, goose, cline, junie, auggie, devin, vibe and opencode. Anything else is taken as the command that starts the agent, like `--acp "my-agent --acp"`. Sign in to the agent itself first.
 
-`--native` is noname's own agent. It reads, edits and runs commands, and asks first like Claude Code does. Built-in providers are ollama, lmstudio, openrouter, openai, anthropic, gemini, groq, deepseek and mistral. Keys come from the usual variables like `OPENAI_API_KEY`. In a session, `/model provider/model` switches the model.
+`--native` is noname's own agent. It reads, edits and runs commands, and asks first like Claude Code does. Built-in providers are ollama, lmstudio, openrouter, openai, anthropic, gemini, groq, deepseek and mistral. Keys come from the usual variables like `OPENAI_API_KEY`. In a session, `/model provider/model` switches the model. `/model` alone opens a picker with a tab per engine or provider (←/→) and its models (↑↓). Switching to another engine mid-chat hands it the chat so far with the next message.
 
 To add your own provider, put a file in `~/.config/noname/providers/`:
 

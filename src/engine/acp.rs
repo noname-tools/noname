@@ -605,6 +605,10 @@ impl Engine for Acp {
         self.name
     }
 
+    fn id(&self) -> String {
+        format!("acp:{}", self.name)
+    }
+
     fn model(&self) -> String {
         if self.model.is_empty() {
             self.name.to_string()

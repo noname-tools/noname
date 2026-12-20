@@ -641,6 +641,10 @@ pub struct App {
     /// Where the prompt sent during a running turn starts its own turn, with the weekly use
     /// then: it becomes `tb` and `w0` when the running turn ends.
     tq: Option<(usize, f32)>,
+    /// The chat so far, for the first message to an engine `/model` switched to.
+    carry: Option<String>,
+    /// [`engine::models::version`] when the model picker last read the lists.
+    mver: u64,
     /// The engine: Claude or another one.
     en: Option<Box<dyn engine::Engine>>,
     /// Chat block of each key the engine reported, for updating it in place.
@@ -782,7 +786,7 @@ pub struct App {
 /// State of a list picker.
 #[derive(Clone, Default)]
 pub struct Pk {
-    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile.
+    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider).
     pub kind: u8,
     /// Title of the picker.
     pub title: String,
@@ -804,7 +808,12 @@ pub struct Pk {
     pub range: usize,
     /// Settings panel, Stats tab: Overview (0) or Models (1).
     pub view: usize,
+    /// Model picker across engines (kind 7): each tab's title and rows; `tab` is the open one.
+    pub groups: Vec<ModelTab>,
 }
+
+/// One tab of the model picker: its title and its rows as (label, note, `ENGINE\tMODEL`).
+pub type ModelTab = (String, Vec<(String, String, String)>);
 
 /// A background task: shell, monitor, agent or workflow.
 #[derive(Clone, Default, Debug)]
@@ -1010,6 +1019,8 @@ impl App {
             tb: 0,
             w0: -1.0,
             tq: None,
+            carry: None,
+            mver: 0,
             en: None,
             keys: engine::Keys::new(),
             bgw: None,
@@ -1251,6 +1262,7 @@ impl App {
         {
             self.toast = None;
         }
+        self.mrefresh();
         if self.en.is_some() {
             self.epump();
             return;
@@ -2032,6 +2044,10 @@ impl App {
             }
             return;
         }
+        if c0 == "model" && a0.trim().is_empty() && self.en.is_some() {
+            self.allmodels();
+            return;
+        }
         if c0 == "tasks" || c0 == "bashes" {
             if self.tasks.is_empty() {
                 self.toast("no tasks");
@@ -2493,6 +2509,31 @@ impl App {
             }
             if redo {
                 self.spages();
+            }
+            return;
+        }
+        if p.kind == 7 {
+            let nt = p.groups.len().max(1);
+            match k.code {
+                KeyCode::Esc => self.pk = None,
+                KeyCode::Right | KeyCode::Tab | KeyCode::Left | KeyCode::BackTab => {
+                    let back = matches!(k.code, KeyCode::Left | KeyCode::BackTab);
+                    p.tab = if back {
+                        (p.tab + nt - 1) % nt
+                    } else {
+                        (p.tab + 1) % nt
+                    };
+                    p.items = p.groups.get(p.tab).map(|g| g.1.clone()).unwrap_or_default();
+                    p.sel = 0;
+                }
+                KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+                KeyCode::Enter if n > 0 => {
+                    let key = p.items[p.sel].2.clone();
+                    self.pk = None;
+                    self.switch(&key);
+                }
+                _ => {}
             }
             return;
         }
@@ -4873,6 +4914,12 @@ fn ttl(a: &App) -> String {
         Some(e) => format!("{st}noname {e} · {d}"),
         None => format!("{st}noname · {d}"),
     }
+}
+
+/// The folder of the environment this window runs in, if any.
+fn env_dir() -> Option<std::path::PathBuf> {
+    ENV.get()
+        .map(|e| std::path::PathBuf::from(sys::cfgfile(&format!("envs/{e}"))))
 }
 
 /// The environment this window runs in (`--env NAME` or `NONAME_ENV`), shown in the title.
