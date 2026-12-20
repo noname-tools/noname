@@ -4206,6 +4206,68 @@ mod queue_tests {
         snapcheck(&out, &format!("{dir}/mcp.snap"));
     }
 
+    /// A fixed run of user actions against Claude: what noname sends to Claude and what the
+    /// screen shows afterwards.
+    #[test]
+    fn claude_interactions_send_the_same() {
+        use std::io::Read;
+        setcodemode(false);
+        let (mut a, mut c) = fake();
+        a.bs.clear();
+        a.todo.clear();
+        a.ask = None;
+        a.proj = "test".into();
+        // dialogs ignore keys for a moment after they open, so each press comes later
+        let k = |a: &mut App, code: KeyCode| {
+            a.dlgsync();
+            a.t += 1000;
+            a.key(KeyEvent::new(code, Km::NONE));
+        };
+        a.inp = "hello there".into();
+        a.submit();
+        a.ev(json!({"type": "user", "message": {"role": "user", "content": "hello there"}, "uuid": "u-1", "isReplay": true}));
+        a.ev(json!({"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "permission_suggestions": []}}));
+        a.ev(json!({"type": "control_request", "request_id": "p2", "request": {"subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": "/x/a.rs", "old_string": "a", "new_string": "b"}, "permission_suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}}));
+        a.answer('y');
+        a.answer('a');
+        a.ev(json!({"type": "control_request", "request_id": "q1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [{"question": "Which one?", "header": "pick", "options": [{"label": "red", "description": "warm"}, {"label": "blue", "description": "cold"}], "multiSelect": false}]}}}));
+        k(&mut a, KeyCode::Down);
+        k(&mut a, KeyCode::Enter);
+        a.ev(json!({"type": "control_request", "request_id": "pl1", "request": {"subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {"plan": "1. do it"}}}));
+        k(&mut a, KeyCode::Down);
+        k(&mut a, KeyCode::Enter);
+        a.ev(json!({"type": "control_request", "request_id": "p3", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm x"}}}));
+        a.ev(json!({"type": "control_cancel_request", "request_id": "p3"}));
+        a.ev(json!({"type": "control_request", "request_id": "p4", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm y"}}}));
+        a.answer('n');
+        a.ev(json!({"type": "control_request", "request_id": "x1", "request": {"subtype": "hook_callback"}}));
+        a.stop();
+        a.inp = "/compact".into();
+        a.submit();
+        a.inp = "second message".into();
+        a.submit();
+        let i = a.users()[0];
+        a.rewind(i, 2);
+        let shown = format!(
+            "{}mode {}
+",
+            snap(&a),
+            a.mode
+        );
+        drop(a);
+        let mut out = String::new();
+        c.stdout
+            .take()
+            .expect("cat's output is piped")
+            .read_to_string(&mut out)
+            .expect("cat's output is text");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude");
+        snapcheck(
+            &format!("{shown}\n--- sent to claude ---\n{out}"),
+            &format!("{dir}/interact.snap"),
+        );
+    }
+
     /// What a replay leaves on screen and in the bars, as text.
     fn snap(a: &App) -> String {
         format!(
