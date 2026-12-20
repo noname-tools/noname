@@ -55,7 +55,7 @@ impl Proto for Opencode {
             }
             "tool_use" => tool(p).into_iter().collect(),
             "step_finish" => {
-                self.tok += p["tokens"]["total"].as_u64().unwrap_or(0);
+                self.tok += step_tokens(&p["tokens"]);
                 vec![]
             }
             "error" => {
@@ -148,20 +148,55 @@ impl Proto for Opencode {
     }
 }
 
-/// The model from the opencode config (`"model": "provider/model"`), or "opencode".
+/// The tokens one step used: the total opencode reports, else its parts added up.
+fn step_tokens(t: &Value) -> u64 {
+    let n = |k: &str| t[k].as_u64().unwrap_or(0);
+    match t["total"].as_u64() {
+        Some(v) => v,
+        None => {
+            n("input")
+                + n("output")
+                + n("reasoning")
+                + t["cache"]["read"].as_u64().unwrap_or(0)
+                + t["cache"]["write"].as_u64().unwrap_or(0)
+        }
+    }
+}
+
+/// The top level `"model"` of an opencode config file, if it names one. A file with comments
+/// is no JSON, and then only its own lines are read.
+fn cfg_file_model(path: &str) -> Option<String> {
+    // lint-allow(swallowed-error): most folders have no opencode config, and an unreadable one
+    // means the same here as a missing one: opencode's own setting is unknown
+    let t = std::fs::read_to_string(path).ok()?;
+    let m = match serde_json::from_str::<Value>(&t) {
+        Ok(v) => sv(&v, "model"),
+        Err(_) => t
+            .lines()
+            .filter_map(|l| l.strip_prefix("  \"model\":"))
+            .map(|r| {
+                r.trim()
+                    .trim_end_matches(',')
+                    .trim()
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .find(|m| !m.is_empty())
+            .unwrap_or_default(),
+    };
+    (!m.is_empty()).then_some(m)
+}
+
+/// The model from the opencode config (`"model": "provider/model"`), or "opencode". A config in
+/// the working folder wins over the one in the config folder, as it does for opencode itself.
 pub(crate) fn cfg_model() -> String {
     let h = std::env::var("XDG_CONFIG_HOME")
         .unwrap_or_else(|_| format!("{}/.config", crate::sys::home()));
-    for f in ["opencode.jsonc", "opencode.json"] {
-        if let Ok(t) = std::fs::read_to_string(format!("{h}/opencode/{f}")) {
-            // top level keys sit at two spaces; nested ones are indented deeper
-            for l in t.lines() {
-                if let Some(r) = l.strip_prefix("  \"model\":") {
-                    let m = r.trim().trim_end_matches(',').trim().trim_matches('"');
-                    if !m.is_empty() {
-                        return m.to_string();
-                    }
-                }
+    let here = std::env::current_dir().unwrap_or_default();
+    for d in [here.to_string_lossy().to_string(), format!("{h}/opencode")] {
+        for f in ["opencode.jsonc", "opencode.json"] {
+            if let Some(m) = cfg_file_model(&format!("{d}/{f}")) {
+                return m;
             }
         }
     }
@@ -592,6 +627,32 @@ mod tests {
         let (v, i) = a("-x\nline two");
         assert!(v.iter().all(|s| !s.contains("line two")));
         assert_eq!(i, "-x\nline two");
+    }
+
+    #[test]
+    fn a_config_names_the_model_pretty_printed_or_not() {
+        let d = crate::scratch::Scratch::new("ocmodel");
+        let f = d.join("opencode.json");
+        let fs = f.to_string_lossy().to_string();
+        std::fs::write(&f, r#"{"model":"a/b"}"#).expect("write");
+        assert_eq!(cfg_file_model(&fs).as_deref(), Some("a/b"));
+        std::fs::write(
+            &f,
+            "{\n  \"model\": \"c/d\",\n  \"x\": {\n    \"model\": \"no\"\n  }\n}\n",
+        )
+        .expect("write");
+        assert_eq!(cfg_file_model(&fs).as_deref(), Some("c/d"));
+        std::fs::write(&f, "// a comment\n{\n  \"model\": \"e/f\"\n}\n").expect("write");
+        assert_eq!(cfg_file_model(&fs).as_deref(), Some("e/f"));
+        std::fs::write(&f, "{}").expect("write");
+        assert_eq!(cfg_file_model(&fs), None);
+    }
+
+    #[test]
+    fn token_parts_add_up_when_there_is_no_total() {
+        let t = serde_json::json!({"input": 101, "output": 14, "reasoning": 0, "cache": {"read": 13824, "write": 0}});
+        assert_eq!(step_tokens(&t), 13939);
+        assert_eq!(step_tokens(&serde_json::json!({"total": 7})), 7);
     }
 
     #[test]

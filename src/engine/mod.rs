@@ -608,6 +608,11 @@ impl App {
         } else {
             model.to_string()
         };
+        if !e.limits() {
+            self.ctx = -1.0;
+            self.h5 = -1.0;
+            self.d7 = -1.0;
+        }
         self.en = Some(e);
         self.keys.clear();
         self.ask = None;
