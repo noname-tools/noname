@@ -2681,6 +2681,14 @@ impl App {
             None => return,
         };
         for e in evs {
+            self.csev(e);
+        }
+    }
+
+    /// Shows one event of the Code Mode session.
+    #[cfg(unix)]
+    fn csev(&mut self, e: crate::cm::Se) {
+        {
             match e {
                 crate::cm::Se::Ev(v) => {
                     if v["type"] == "assistant" {
@@ -4132,6 +4140,42 @@ mod queue_tests {
         assert!(matches!(a.bs.last(), Some(B::Sys(x)) if x == "hook PreToolUse blocked: no rm"));
     }
 
+    /// Compares `got` with the snapshot at `p`; `NONAME_SNAP=1` rewrites it.
+    fn snapcheck(got: &str, p: &str) {
+        if std::env::var("NONAME_SNAP").is_ok() {
+            std::fs::write(p, got).expect("snapshot is writable");
+            return;
+        }
+        let want = std::fs::read_to_string(p).expect("snapshot exists");
+        assert!(got == want, "replay of {p} changed:\n{got}");
+    }
+
+    /// Replays a recorded Code Mode session the way `cspoll` hands its events over.
+    #[cfg(unix)]
+    #[test]
+    fn recorded_code_mode_session_replays_the_same() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude");
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.todo.clear();
+        a.ask = None;
+        let src = std::fs::read_to_string(format!("{dir}/codemode.jsonl")).expect("fixture exists");
+        for l in src.lines() {
+            let o: Value = serde_json::from_str(l).expect("fixture lines are JSON");
+            let se = if let Some(v) = o.get("ev") {
+                crate::cm::Se::Ev(v.clone())
+            } else if let Some(v) = o.get("done") {
+                crate::cm::Se::Done(v.clone())
+            } else if let Some(t) = o["out"].as_str() {
+                crate::cm::Se::Out(t.into())
+            } else {
+                continue;
+            };
+            a.csev(se);
+        }
+        snapcheck(&snap(&a), &format!("{dir}/codemode.snap"));
+    }
+
     /// What a replay leaves on screen and in the bars, as text.
     fn snap(a: &App) -> String {
         format!(
@@ -4172,14 +4216,7 @@ mod queue_tests {
             for l in src.lines() {
                 a.ev(serde_json::from_str(l).expect("fixture lines are JSON"));
             }
-            let got = snap(&a);
-            let p = format!("{dir}/{n}.snap");
-            if std::env::var("NONAME_SNAP").is_ok() {
-                std::fs::write(&p, &got).expect("snapshot is writable");
-                continue;
-            }
-            let want = std::fs::read_to_string(&p).expect("snapshot exists");
-            assert!(got == want, "replay of {n} changed:\n{got}");
+            snapcheck(&snap(&a), &format!("{dir}/{n}.snap"));
         }
     }
 

@@ -1,0 +1,136 @@
+[
+    Tl(
+        Tool {
+            k: Oth,
+            nm: "repl",
+            a: "{\"code\":\"const names = tools.list();\\nconst todo = names.filter(n => /todo/i.test(n));\\nco…",
+            sum: "1 line",
+            body: [
+                P(
+                    "(dispatched #1)",
+                ),
+            ],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Read,
+            nm: "read",
+            a: "/home/user/work/nn-play/notes.txt",
+            sum: "4 lines",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Bash,
+            nm: "bash",
+            a: "bash -c 'wc -l notes.txt'",
+            sum: "ok",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Oth,
+            nm: "repl",
+            a: "{\"code\":\"const r = await edit('notes.txt', [[ 'gamma\\\\n', 'gamma\\\\ndelta\\\\n' ]]).catch(e =…",
+            sum: "1 line",
+            body: [
+                P(
+                    "(dispatched #2)",
+                ),
+            ],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Read,
+            nm: "read",
+            a: "/home/user/work/nn-play/notes.txt",
+            sum: "4 lines",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Edit,
+            nm: "edit",
+            a: "/home/user/work/nn-play/notes.txt",
+            sum: "+2 -1",
+            body: [
+                D(
+                    0,
+                    "gamma",
+                ),
+                A(
+                    0,
+                    "gamma",
+                ),
+                A(
+                    0,
+                    "delta",
+                ),
+            ],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Read,
+            nm: "read",
+            a: "/home/user/work/nn-play/notes.txt",
+            sum: "5 lines",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Bash,
+            nm: "bash",
+            a: "bash -c 'wc -l notes.txt'",
+            sum: "ok",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    T(
+        "Done. `notes.txt` had 3 lines (`alpha`, `beta`, `gamma`). `wc -l` now reports 4 after `delta` was added.\n\nI couldn't use TodoWrite: no such tool is available in this session, so I skipped the 2-item todo list.",
+    ),
+    Rc(
+        "8.2s  ·  36.8k new  ·  93.0k cached  ·  +4% week  ·  1 edit",
+        1,
+    ),
+]
+busy false ctx 34 h5 12 d7 4
+model haiku 5.5 effs high
+todo []
+ask None
+qa None
+sug None
+toast None
+tasks []
+tokens 0 0 0 0
+hooks []
