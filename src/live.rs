@@ -1419,11 +1419,6 @@ impl App {
         self.lv.is_some() && codemode()
     }
 
-    /// Whether the Claude engine is the one in use.
-    pub fn is_live(&self) -> bool {
-        self.lv.is_some()
-    }
-
     fn send(&mut self, v: Value) {
         if let Some(l) = &mut self.lv {
             let _ = writeln!(l.inp, "{v}");

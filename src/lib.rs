@@ -863,37 +863,6 @@ fn p(s: &str) -> Ln {
     Ln::P(s.into())
 }
 
-/// Sample Rust source that the mock engine shows when it reads `feed.rs`.
-pub const FEED_RS: &str = "use std::time::Instant;
-
-pub struct Feed {
-    pub off: f32,
-    pub tgt: f32,
-    items: Vec<Card>,
-    last: Instant,
-}
-
-impl Feed {
-    #[must_use]
-    pub fn new(items: Vec<Card>) -> Self {
-        Self { off: 0.0, tgt: 0.0, items, last: Instant::now() }
-    }
-
-    pub fn next(&mut self) {
-        self.tgt = (self.tgt + 1.0).min(self.items.len() as f32 - 1.0);
-    }
-
-    pub fn tick(&mut self, dt: f32) {
-        let k = 1.0 - (-14.0 * dt).exp();
-        self.off += (self.tgt - self.off) * k;
-        self.clamp();
-    }
-
-    fn clamp(&mut self) {
-        self.off = self.off.clamp(0.0, self.items.len() as f32);
-    }
-}";
-
 fn edit1() -> Vec<Ln> {
     vec![
         Ln::C(40, "".into()),
