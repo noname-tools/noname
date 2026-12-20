@@ -101,7 +101,7 @@ pub(crate) fn kv(src: &str) -> BTreeMap<String, String> {
 }
 
 /// Provider `name` from file text `src`, on top of the built-in one of that name if any.
-fn parse(name: &str, src: &str, base: Option<Prov>) -> Prov {
+pub(crate) fn parse(name: &str, src: &str, base: Option<Prov>) -> Prov {
     let m = kv(src);
     let mut p = base.unwrap_or(Prov {
         name: name.to_string(),
@@ -129,7 +129,8 @@ fn parse(name: &str, src: &str, base: Option<Prov>) -> Prov {
     p
 }
 
-fn builtin(name: &str) -> Option<Prov> {
+/// The provider of that name noname ships with.
+pub(crate) fn builtin(name: &str) -> Option<Prov> {
     BUILTIN
         .iter()
         .find(|b| b.0 == name)
@@ -142,16 +143,18 @@ fn builtin(name: &str) -> Option<Prov> {
         })
 }
 
-/// Provider `name`: the user's file wins over the built-in one, which it extends.
+/// Provider `name`: the user's file wins over the built-in one, which it extends. Engine files
+/// come first, the older `providers/` folder still counts.
 pub(crate) fn get(name: &str) -> Option<Prov> {
-    let f = std::path::Path::new(&dir()).join(name);
-    match std::fs::read_to_string(f) {
-        Ok(src) => Some(parse(name, &src, builtin(name))),
-        Err(_) => builtin(name),
+    for d in [crate::engine::reg::dir(), dir()] {
+        if let Ok(src) = std::fs::read_to_string(std::path::Path::new(&d).join(name)) {
+            return Some(parse(name, &src, builtin(name)));
+        }
     }
+    builtin(name)
 }
 
-/// Every provider name, built-in and from files, sorted.
+/// Every provider name, built-in and from the `providers/` folder, sorted.
 pub(crate) fn names() -> Vec<String> {
     let mut v: Vec<String> = BUILTIN.iter().map(|b| b.0.to_string()).collect();
     if let Ok(rd) = std::fs::read_dir(dir()) {

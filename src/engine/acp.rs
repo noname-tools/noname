@@ -19,20 +19,6 @@ use super::claude;
 use super::{Call, Engine, Ev, Prompt, Reply, one, spawn_err, sv, tail};
 use crate::{Ln, St, Tk};
 
-/// Agents known to speak ACP, as (name for `--acp`, command line that starts the ACP server).
-pub(crate) const AGENTS: [(&str, &str); 10] = [
-    ("copilot", "copilot --acp"),
-    ("gemini", "gemini --acp"),
-    ("qwen", "qwen --acp"),
-    ("goose", "goose acp"),
-    ("cline", "cline --acp"),
-    ("junie", "junie --acp true"),
-    ("auggie", "auggie --acp"),
-    ("devin", "devin acp"),
-    ("vibe", "vibe-acp"),
-    ("opencode", "opencode acp"),
-];
-
 /// What a request noname sent is waiting for.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Want {
@@ -45,7 +31,7 @@ enum Want {
 
 /// An ACP agent as an [`Engine`].
 pub(crate) struct Acp {
-    name: &'static str,
+    name: String,
     /// Command line of the agent, with noname's extra arguments at the end.
     cmd: Vec<String>,
     ch: Option<Child>,
@@ -80,14 +66,13 @@ pub(crate) struct Acp {
 }
 
 impl Acp {
-    /// The agent named `n` (one of [`AGENTS`], else a whole command line), started with the
-    /// extra arguments `args`.
+    /// The agent named `n` (a known or user-added one, else a whole command line), started with
+    /// the extra arguments `args`.
     pub(crate) fn new(n: &str, args: Vec<String>) -> Self {
-        let (name, line) = AGENTS
-            .iter()
-            .find(|(k, _)| *k == n)
-            .map(|(k, c)| (*k, c.to_string()))
-            .unwrap_or(("acp", n.to_string()));
+        let (name, line) = match super::reg::acp_cmd(n) {
+            Some(c) => (n.to_string(), c),
+            None => ("acp".to_string(), n.to_string()),
+        };
         let mut cmd: Vec<String> = line.split_whitespace().map(String::from).collect();
         cmd.extend(args);
         Acp {
@@ -130,7 +115,7 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         claude::guard_pub(&mut cmd);
-        let mut ch = cmd.spawn().map_err(|e| spawn_err(self.name, &e))?;
+        let mut ch = cmd.spawn().map_err(|e| spawn_err(&self.name, &e))?;
         claude::track_child(&ch);
         let (Some(inp), Some(out), Some(er)) =
             (ch.stdin.take(), ch.stdout.take(), ch.stderr.take())
@@ -601,8 +586,8 @@ fn call(t: &Value) -> Call {
 }
 
 impl Engine for Acp {
-    fn name(&self) -> &'static str {
-        self.name
+    fn name(&self) -> &str {
+        &self.name
     }
 
     fn id(&self) -> String {
@@ -966,12 +951,12 @@ mod tests {
     fn known_agents_and_custom_commands_start_the_right_program() {
         let e = Acp::new("gemini", vec!["-m".into(), "x".into()]);
         assert_eq!(
-            (e.name, e.cmd.join(" ").as_str()),
+            (e.name.as_str(), e.cmd.join(" ").as_str()),
             ("gemini", "gemini --acp -m x")
         );
         let e = Acp::new("my-agent --stdio", vec![]);
         assert_eq!(
-            (e.name, e.cmd.join(" ").as_str()),
+            (e.name.as_str(), e.cmd.join(" ").as_str()),
             ("acp", "my-agent --stdio")
         );
     }

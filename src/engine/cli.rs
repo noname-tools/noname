@@ -149,7 +149,7 @@ impl<P: Proto> Drop for Cli<P> {
 }
 
 impl<P: Proto> Engine for Cli<P> {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         P::NAME
     }
 

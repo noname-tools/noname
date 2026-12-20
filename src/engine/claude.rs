@@ -68,7 +68,7 @@ pub(crate) fn clr(en: &Option<Box<dyn Engine>>) -> Option<&Lv> {
 /// dialogs, Code Mode) come back as [`Ev::Claude`] and run in the `App` methods below, which
 /// reach this state through [`cl`].
 impl Engine for Lv {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "claude"
     }
 

@@ -57,89 +57,83 @@ fn row(engine: &str, model: &str, label: &str, note: &str) -> (String, String, S
     )
 }
 
-/// The tabs for `/model`. `claude` lists Claude's models as (id, name), which a running Claude
-/// reports; without them the built-in list is used.
+/// The tabs for `/model`: one per engine that can run here, each with its models. `claude`
+/// lists Claude's models as (id, name), which a running Claude reports; without them the
+/// built-in list is used.
 pub(crate) fn tabs(claude: &[(String, String)]) -> Vec<Tab> {
-    let has = |b: &str| crate::sys::which(b).is_some();
+    use super::reg::{self, Kind};
     let mut v: Vec<Tab> = vec![];
-    if has("claude") {
-        let rows = if claude.is_empty() {
-            crate::MID_ALL[..5]
-                .iter()
-                .map(|(id, nm)| row("claude", id, nm, id))
-                .collect()
-        } else {
-            claude
-                .iter()
-                .map(|(id, nm)| row("claude", id, nm, id))
-                .collect()
+    for e in reg::all() {
+        if !reg::avail(&e.kind) {
+            continue;
+        }
+        let rows = match &e.kind {
+            Kind::Cli(c) if c == "claude" => claude_rows(claude),
+            Kind::Cli(c) if c == "opencode" => opencode_rows(),
+            Kind::Cli(_) => vec![row(&e.name, "", "default", "its own setting")],
+            Kind::Acp(_) => vec![row(&format!("acp:{}", e.name), "", "default", "over ACP")],
+            Kind::Api(p) => api_rows(&e.name, p),
         };
-        v.push(("claude".into(), rows));
-    }
-    if has("codex") {
-        v.push((
-            "codex".into(),
-            vec![row("codex", "", "default", "codex's own setting")],
-        ));
-    }
-    if has("opencode") {
-        fetch("opencode", || {
-            let o = match std::process::Command::new(crate::sys::bin("opencode"))
-                .arg("models")
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
-                Ok(o) => o,
-                Err(e) => return Err(format!("opencode models: {e}")),
-            };
-            Ok(String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.contains('/') && !l.contains(' '))
-                .map(String::from)
-                .collect())
-        });
-        let mut rows = vec![row("opencode", "", "default", "opencode's own setting")];
-        rows.extend(listed("opencode").iter().map(|m| row("opencode", m, m, "")));
-        v.push(("opencode".into(), rows));
-    }
-    if has("agy") {
-        v.push((
-            "agy".into(),
-            vec![row("agy", "", "default", "agy's own setting")],
-        ));
-    }
-    for n in prov::names() {
-        let Some(p) = prov::get(&n) else { continue };
-        if prov::key(&p).is_err() || p.url.is_empty() {
-            continue;
-        }
-        let q = p.clone();
-        fetch(&n, move || list(&q));
-        let mut ms = listed(&n);
-        if !p.model.is_empty() && !ms.contains(&p.model) {
-            ms.insert(0, p.model.clone());
-        }
-        let rows = ms
-            .iter()
-            .map(|m| {
-                let note = if *m == p.model { "default" } else { "" };
-                row("native", &format!("{n}/{m}"), m, note)
-            })
-            .collect();
-        v.push((n, rows));
-    }
-    for (n, cmd) in super::acp::AGENTS {
-        let bin = cmd.split_whitespace().next().unwrap_or(n);
-        if n == "opencode" || !has(bin) {
-            continue;
-        }
-        v.push((
-            n.to_string(),
-            vec![row(&format!("acp:{n}"), "", "default", "over ACP")],
-        ));
+        let title = if v.iter().any(|(t, _)| *t == e.name) {
+            format!("{} acp", e.name)
+        } else {
+            e.name
+        };
+        v.push((title, rows));
     }
     v
+}
+
+fn claude_rows(claude: &[(String, String)]) -> Vec<(String, String, String)> {
+    if claude.is_empty() {
+        crate::MID_ALL[..5]
+            .iter()
+            .map(|(id, nm)| row("claude", id, nm, id))
+            .collect()
+    } else {
+        claude
+            .iter()
+            .map(|(id, nm)| row("claude", id, nm, id))
+            .collect()
+    }
+}
+
+fn opencode_rows() -> Vec<(String, String, String)> {
+    fetch("opencode", || {
+        let o = match std::process::Command::new(crate::sys::bin("opencode"))
+            .arg("models")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => return Err(format!("opencode models: {e}")),
+        };
+        Ok(String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains('/') && !l.contains(' '))
+            .map(String::from)
+            .collect())
+    });
+    let mut rows = vec![row("opencode", "", "default", "its own setting")];
+    rows.extend(listed("opencode").iter().map(|m| row("opencode", m, m, "")));
+    rows
+}
+
+fn api_rows(name: &str, p: &prov::Prov) -> Vec<(String, String, String)> {
+    let q = p.clone();
+    let tab = name.to_string();
+    fetch(name, move || list(&q));
+    let mut ms = listed(&tab);
+    if !p.model.is_empty() && !ms.contains(&p.model) {
+        ms.insert(0, p.model.clone());
+    }
+    ms.iter()
+        .map(|m| {
+            let note = if *m == p.model { "default" } else { "" };
+            row("native", &format!("{name}/{m}"), m, note)
+        })
+        .collect()
 }
 
 /// The model ids provider `p` lists at its `/models` endpoint.

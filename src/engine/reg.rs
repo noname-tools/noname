@@ -1,0 +1,277 @@
+//! Every engine `/model` can offer, built-in ones and those the user adds as flat files in
+//! `<config>/engines/<name>`. A file holds `key = value` lines and either names a CLI noname
+//! drives (`cli = codex`), an agent that speaks ACP (`acp = my-agent --acp`) or an HTTP API
+//! (`url = ...`). Keys noname does not know are ignored, so a file keeps working when noname
+//! learns new ones. A file named like a built-in engine extends it.
+
+use super::native::prov;
+
+/// What noname starts for an engine.
+#[derive(Clone, Debug)]
+pub(crate) enum Kind {
+    /// One of the CLIs noname drives itself.
+    Cli(String),
+    /// An agent that speaks ACP, started with this command line.
+    Acp(String),
+    /// An HTTP API, which the native engine talks to.
+    Api(prov::Prov),
+}
+
+/// One engine, by the name its `/model` tab carries.
+#[derive(Clone, Debug)]
+pub(crate) struct Eng {
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+}
+
+/// The CLIs noname drives itself, in the order their tabs come.
+pub(crate) const CLIS: [&str; 4] = ["claude", "codex", "opencode", "agy"];
+
+/// The ACP agents noname knows, as (name, command line).
+pub(crate) const ACPS: [(&str, &str); 10] = [
+    ("copilot", "copilot --acp"),
+    ("gemini", "gemini --acp"),
+    ("qwen", "qwen --acp"),
+    ("goose", "goose acp"),
+    ("cline", "cline --acp"),
+    ("junie", "junie --acp true"),
+    ("auggie", "auggie --acp"),
+    ("devin", "devin acp"),
+    ("vibe", "vibe-acp"),
+    ("opencode", "opencode acp"),
+];
+
+/// Folder with the user's engine files.
+pub(crate) fn dir() -> String {
+    crate::sys::cfgfile("engines")
+}
+
+/// The built-in engine of that name.
+pub(crate) fn builtin(name: &str) -> Option<Kind> {
+    if let Some(c) = CLIS.iter().find(|c| **c == name) {
+        return Some(Kind::Cli((*c).to_string()));
+    }
+    if let Some(p) = prov::builtin(name) {
+        return Some(Kind::Api(p));
+    }
+    ACPS.iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| Kind::Acp((*c).to_string()))
+}
+
+/// The engine a file describes, on top of the built-in one of that name if any.
+pub(crate) fn parse(name: &str, src: &str) -> Option<Kind> {
+    let m = prov::kv(src);
+    if let Some(c) = m.get("cli").filter(|c| CLIS.contains(&c.as_str())) {
+        return Some(Kind::Cli(c.clone()));
+    }
+    if let Some(c) = m.get("acp").filter(|c| !c.is_empty()) {
+        return Some(Kind::Acp(c.clone()));
+    }
+    if m.contains_key("url") {
+        return Some(Kind::Api(prov::parse(name, src, prov::builtin(name))));
+    }
+    match builtin(name)? {
+        Kind::Api(_) => Some(Kind::Api(prov::parse(name, src, prov::builtin(name)))),
+        k => Some(k),
+    }
+}
+
+/// The text of every engine file, as (name, text), sorted by name.
+fn files() -> Vec<(String, String)> {
+    let mut v = vec![];
+    let Ok(rd) = std::fs::read_dir(dir()) else {
+        return v;
+    };
+    for e in rd.flatten() {
+        let Some(n) = e.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if n.starts_with('.') {
+            continue;
+        }
+        match std::fs::read_to_string(e.path()) {
+            Ok(src) => v.push((n, src)),
+            // lint-allow(swallowed-error): an unreadable engine file is left out, like a missing one
+            Err(_) => continue,
+        }
+    }
+    v.sort();
+    v
+}
+
+/// The engine `name`, the user's file winning over the built-in one it extends.
+pub(crate) fn get(name: &str) -> Option<Eng> {
+    let kind = match std::fs::read_to_string(std::path::Path::new(&dir()).join(name)) {
+        Ok(src) => parse(name, &src)?,
+        Err(_) => builtin(name)?,
+    };
+    Some(Eng {
+        name: name.to_string(),
+        kind,
+    })
+}
+
+fn tag(k: &Kind) -> u8 {
+    match k {
+        Kind::Cli(_) => 0,
+        Kind::Api(_) => 1,
+        Kind::Acp(_) => 2,
+    }
+}
+
+/// Every engine there is: the CLIs first, then the HTTP APIs and the ACP agents by name. One
+/// name can be both an API and an ACP agent, as `gemini` is, and then it is two engines.
+pub(crate) fn all() -> Vec<Eng> {
+    let fs = files();
+    let mut v: Vec<Eng> = vec![];
+    let mut add = |name: String, kind: Option<Kind>| {
+        if let Some(kind) = kind
+            && !v
+                .iter()
+                .any(|e| e.name == name && tag(&e.kind) == tag(&kind))
+        {
+            v.push(Eng { name, kind });
+        }
+    };
+    let file = |n: &str| fs.iter().find(|(f, _)| f == n).map(|(_, s)| s.clone());
+    for c in CLIS {
+        add(
+            c.to_string(),
+            match file(c) {
+                Some(src) => parse(c, &src),
+                None => builtin(c),
+            },
+        );
+    }
+    for n in prov::names() {
+        let k = match file(&n) {
+            Some(src) => parse(&n, &src),
+            None => prov::builtin(&n).map(Kind::Api),
+        };
+        add(n, k.filter(|k| matches!(k, Kind::Api(_))));
+    }
+    for (n, c) in ACPS {
+        add(
+            n.to_string(),
+            Some(Kind::Acp(acp_cmd(n).unwrap_or(c.into()))),
+        );
+    }
+    for (n, src) in &fs {
+        add(n.clone(), parse(n, src));
+    }
+    v
+}
+
+/// The command line an ACP agent of that name starts with, the user's file winning.
+pub(crate) fn acp_cmd(name: &str) -> Option<String> {
+    if let Ok(src) = std::fs::read_to_string(std::path::Path::new(&dir()).join(name))
+        && let Some(c) = prov::kv(&src).get("acp").filter(|c| !c.is_empty())
+    {
+        return Some(c.clone());
+    }
+    ACPS.iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| (*c).to_string())
+}
+
+/// Whether the engine can run here: its CLI is installed, or its API has a URL and a key.
+pub(crate) fn avail(k: &Kind) -> bool {
+    match k {
+        Kind::Cli(c) => crate::sys::which(c).is_some(),
+        Kind::Acp(c) => c
+            .split_whitespace()
+            .next()
+            .is_some_and(|b| crate::sys::which(b).is_some()),
+        Kind::Api(p) => !p.url.is_empty() && prov::key(p).is_ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acp_of(name: &str, src: &str) -> Option<String> {
+        match parse(name, src) {
+            Some(Kind::Acp(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn cli_of(name: &str, src: &str) -> Option<String> {
+        match parse(name, src) {
+            Some(Kind::Cli(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_acp_line_makes_an_acp_engine() {
+        assert_eq!(
+            acp_of("mine", "acp = my-agent --acp\n").as_deref(),
+            Some("my-agent --acp")
+        );
+    }
+
+    #[test]
+    fn a_url_makes_an_api_engine() {
+        let Some(Kind::Api(p)) = parse("mine", "url = https://x.test/v1/\nmodel = m1\n") else {
+            panic!("no api engine");
+        };
+        assert_eq!(
+            (p.url.as_str(), p.model.as_str()),
+            ("https://x.test/v1", "m1")
+        );
+    }
+
+    #[test]
+    fn a_cli_line_points_at_a_built_in_driver() {
+        assert_eq!(cli_of("mine", "cli = codex\n").as_deref(), Some("codex"));
+        assert!(parse("mine", "cli = nope\n").is_none());
+    }
+
+    #[test]
+    fn keys_noname_does_not_know_are_ignored() {
+        assert_eq!(
+            acp_of("mine", "# hi\nacp = a --acp\nfuture = 1\n").as_deref(),
+            Some("a --acp")
+        );
+    }
+
+    #[test]
+    fn a_file_named_like_a_built_in_engine_extends_it() {
+        let Some(Kind::Api(p)) = parse("ollama", "model = llama9\n") else {
+            panic!("no api engine");
+        };
+        assert_eq!(p.model, "llama9");
+        assert!(p.url.contains("11434"));
+        assert_eq!(cli_of("codex", "model = x\n").as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn an_empty_file_of_an_unknown_name_is_no_engine() {
+        assert!(parse("mine", "\n").is_none());
+    }
+
+    #[test]
+    fn every_built_in_engine_shows_up_once() {
+        let v = all();
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names[..4], CLIS);
+        for (n, _) in ACPS {
+            assert!(
+                v.iter()
+                    .any(|e| e.name == n && matches!(e.kind, Kind::Acp(_))),
+                "{n}"
+            );
+        }
+        assert!(matches!(
+            v.iter().find(|e| e.name == "opencode").map(|e| &e.kind),
+            Some(Kind::Cli(_))
+        ));
+        assert!(
+            v.iter()
+                .any(|e| e.name == "opencode" && matches!(e.kind, Kind::Acp(_)))
+        );
+    }
+}

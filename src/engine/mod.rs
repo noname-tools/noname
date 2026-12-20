@@ -10,6 +10,7 @@ pub(crate) mod codex;
 pub(crate) mod models;
 pub(crate) mod native;
 pub(crate) mod opencode;
+pub(crate) mod reg;
 
 use std::collections::HashMap;
 use std::io;
@@ -159,7 +160,7 @@ pub(crate) enum Reply {
 /// An engine noname drives: Claude, the native engine, or another CLI.
 pub(crate) trait Engine {
     /// Short name shown in messages, such as `codex`.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     /// The engine as `/model` names it: [`by_name`]'s name, `claude` for Claude.
     fn id(&self) -> String {
         self.name().to_string()
@@ -282,7 +283,8 @@ pub(crate) fn skill_text(s: &[(String, String, std::path::PathBuf)]) -> String {
     t
 }
 
-/// Picks an engine by name: `native`, `codex`, `opencode` or `agy` (`antigravity`).
+/// Picks an engine by name: `native`, one of the CLIs noname drives, `acp:AGENT`, or an engine
+/// the user added as a file.
 pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     Some(match n {
         "native" => Box::new(native::Native::new(args)),
@@ -290,7 +292,12 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
         "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), args)),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), args)),
         _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
-        _ => return None,
+        _ => match reg::get(n)?.kind {
+            reg::Kind::Cli(c) if c != n => return by_name(&c, args),
+            reg::Kind::Acp(_) => Box::new(acp::Acp::new(n, args)),
+            reg::Kind::Api(_) => Box::new(native::Native::new(args)),
+            reg::Kind::Cli(_) => return None,
+        },
     })
 }
 
@@ -392,7 +399,7 @@ impl App {
     }
 
     /// Name of the engine driving this session ("claude" when it is Claude).
-    pub(crate) fn eng(&self) -> &'static str {
+    pub(crate) fn eng(&self) -> &str {
         self.en.as_ref().map_or("claude", |e| e.name())
     }
 
