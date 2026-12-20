@@ -9,7 +9,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::engine::{Ev, one};
+use crate::engine::{Engine, Ev, Prompt, Reply, one};
 
 pub(crate) struct Lv {
     inp: ChildStdin,
@@ -38,6 +38,72 @@ pub(crate) struct Lv {
     cs: Option<crate::cm::Sess>,
     #[cfg_attr(windows, allow(dead_code))]
     cre: bool,
+}
+
+/// The Claude state in engine slot `en`, when Claude is the engine.
+pub(crate) fn cl(en: &mut Option<Box<dyn Engine>>) -> Option<&mut Lv> {
+    en.as_mut().and_then(|e| e.claude())
+}
+
+/// The Claude state in engine slot `en`, when Claude is the engine.
+pub(crate) fn clr(en: &Option<Box<dyn Engine>>) -> Option<&Lv> {
+    en.as_ref().and_then(|e| e.claude_ref())
+}
+
+/// Claude in the engine slot. Its turns still run through `App`'s `l*` methods, which reach
+/// this state through [`cl`]; the methods here are what the other engines' paths ask of it.
+impl Engine for Lv {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+
+    fn model(&self) -> String {
+        String::new()
+    }
+
+    fn send(&mut self, _p: &Prompt) -> Result<(), String> {
+        Err("claude takes messages through App::lsubmit".into())
+    }
+
+    fn poll(&mut self) -> Vec<Ev> {
+        vec![]
+    }
+
+    fn ingest(&mut self, _e: Value) -> Vec<Ev> {
+        vec![]
+    }
+
+    fn stop(&mut self) {}
+
+    fn reset(&mut self) {}
+
+    fn resume(&mut self, _id: &str) {}
+
+    fn session(&self) -> Option<String> {
+        Some(self.sid.clone()).filter(|s| !s.is_empty())
+    }
+
+    fn command(&mut self, _c: &str, _arg: &str) -> Reply {
+        Reply::Unknown
+    }
+
+    fn commands(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+
+    fn limits(&self) -> bool {
+        true
+    }
+
+    fn set_env(&mut self, _dirs: Vec<std::path::PathBuf>) {}
+
+    fn claude(&mut self) -> Option<&mut Lv> {
+        Some(self)
+    }
+
+    fn claude_ref(&self) -> Option<&Lv> {
+        Some(self)
+    }
 }
 
 impl Lv {
@@ -739,7 +805,7 @@ fn strip(s: &str) -> String {
 impl App {
     /// The Claude session id, empty until claude reports it.
     pub(crate) fn session_id(&self) -> String {
-        self.lv.as_ref().map(|l| l.sid.clone()).unwrap_or_default()
+        clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default()
     }
 
     pub(crate) fn subtxt(&mut self, p: &str, s: &str) {
@@ -775,7 +841,7 @@ impl App {
     }
 
     pub(crate) fn fsuggest(&mut self, q: &str) -> bool {
-        if self.lv.is_none() {
+        if !self.claude() {
             return false;
         }
         self.ctrl("fsg", json!({"subtype": "file_suggestions", "query": q}));
@@ -814,7 +880,7 @@ impl App {
             self.model = i;
         }
         self.mname = d.to_lowercase().replace(' ', "-");
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             // /clear and resume restart claude with these args, so they must carry the new model
             l.args = with_model(&l.args, v);
             l.cre = true;
@@ -831,10 +897,10 @@ impl App {
 
     pub(crate) fn seteffort(&mut self, v: &str) {
         self.effs = v.to_string();
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.cre = true;
         }
-        if self.lv.is_some() {
+        if self.claude() {
             self.ctrl(
                 "eff",
                 json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": v}}),
@@ -844,7 +910,7 @@ impl App {
     }
 
     pub(crate) fn mcpact(&mut self, name: &str, toggle: bool) {
-        if self.lv.is_none() {
+        if !self.claude() {
             return;
         }
         let st = self
@@ -874,7 +940,7 @@ impl App {
 
     pub(crate) fn tpoll(&mut self, i: usize) {
         let Some(t) = self.tasks.get(i) else { return };
-        if t.kind > 1 || self.lv.is_none() {
+        if t.kind > 1 || !self.claude() {
             return;
         }
         let id = t.id.clone();
@@ -897,7 +963,7 @@ impl App {
             }
             return;
         }
-        if self.lv.is_none() {
+        if !self.claude() {
             if let Some(t) = self.tasks.get_mut(i) {
                 t.st = 3;
                 t.t1 = self.t.max(1);
@@ -909,7 +975,7 @@ impl App {
     }
 
     pub(crate) fn tbg(&mut self) {
-        if self.lv.is_some() && self.busy {
+        if self.claude() && self.busy {
             self.ctrl("bgt", json!({"subtype": "background_tasks"}));
             self.toast("moved to background");
         }
@@ -1620,7 +1686,7 @@ impl App {
                 e
             }
         })?;
-        a.lv = Some(Lv {
+        a.en = Some(Box::new(Lv {
             inp,
             rx,
             ch,
@@ -1645,9 +1711,9 @@ impl App {
             #[cfg(unix)]
             cs: None,
             cre: false,
-        });
+        }));
         a.ctrl("init", init());
-        let ar = a.lv.as_ref().map(|l| l.args.clone()).unwrap_or_default();
+        let ar = clr(&a.en).map(|l| l.args.clone()).unwrap_or_default();
         let cwd = std::env::current_dir()?.to_string_lossy().to_string();
         let rid = if let Some(v) = fval(&ar, &["-r", "--resume"]) {
             Some(v).filter(|v| !v.is_empty())
@@ -1657,7 +1723,7 @@ impl App {
             None
         };
         if let Some(id) = rid {
-            if let Some(l) = &mut a.lv {
+            if let Some(l) = cl(&mut a.en) {
                 l.sid = id.clone();
             }
             a.load(&id, &cwd);
@@ -1672,7 +1738,7 @@ impl App {
 
     /// The slash commands for the command menu as (name, description) pairs: those reported by the Claude session when known, else a built-in list, plus noname's own commands.
     pub fn cmds(&self) -> Vec<(String, String)> {
-        let mut v = match &self.lv {
+        let mut v = match clr(&self.en) {
             Some(l) if !l.cmds.is_empty() => l.cmds.clone(),
             _ if self.is_engine() => self.ecmds(),
             _ => CMDS
@@ -1689,7 +1755,7 @@ impl App {
                 "dictate: whisper or parakeet, runs on this machine".into(),
             ));
         }
-        if self.lv.is_some() {
+        if self.claude() {
             let learned = TTY.lock().map(|t| t.clone()).unwrap_or_default();
             let tty = TTY0
                 .iter()
@@ -1712,7 +1778,7 @@ impl App {
             "talk on the phone, the text lands in this input (off to stop)".into(),
         ));
         v.push(("noname".into(), "noname settings".into()));
-        if cfg!(unix) && self.lv.is_some() {
+        if cfg!(unix) && self.claude() {
             v.push((
                 "codemode".into(),
                 format!(
@@ -1760,12 +1826,12 @@ impl App {
                 "folder that /clear moves session files to (see /noname)",
             ),
         ] {
-            if self.lv.is_some() || matches!(c, "model" | "effort" | "tasks" | "project") {
+            if self.claude() || matches!(c, "model" | "effort" | "tasks" | "project") {
                 v.retain(|x| x.0 != c);
                 v.push((c.into(), d.into()));
             }
         }
-        if self.lv.is_some() {
+        if self.claude() {
             v.retain(|x| x.0 != "profile");
             v.push((
                 "profile".into(),
@@ -1788,20 +1854,17 @@ impl App {
 
     fn swok(&self) -> bool {
         self.wk.is_some()
-            && swcmd().is_none_or(|p| {
-                self.lv
-                    .as_ref()
-                    .is_some_and(|l| l.cmds.iter().any(|c| c.0 == p))
-            })
+            && swcmd()
+                .is_none_or(|p| clr(&self.en).is_some_and(|l| l.cmds.iter().any(|c| c.0 == p)))
     }
 
     /// Whether messages go to a Claude Code session with Code Mode on.
     pub fn code_on(&self) -> bool {
-        self.lv.is_some() && codemode()
+        self.claude() && codemode()
     }
 
     fn send(&mut self, v: Value) {
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.send(&v);
         }
     }
@@ -1811,7 +1874,7 @@ impl App {
         if self.pk.as_ref().is_none_or(|k| k.kind != 5) {
             return;
         }
-        let sid = self.lv.as_ref().map(|l| l.sid.clone()).unwrap_or_default();
+        let sid = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
         let model = if self.mname.is_empty() || self.mname == "…" {
             String::new()
         } else {
@@ -1877,7 +1940,7 @@ impl App {
     }
 
     fn ctrl(&mut self, tag: &str, req: Value) {
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.ctrl(tag, req);
         }
     }
@@ -1917,8 +1980,7 @@ impl App {
             #[cfg(unix)]
             "codemode" => self.lcode(arg),
             "clear" | "new" => {
-                let args: Vec<String> =
-                    self.lv.as_ref().map(|l| fresh(&l.args)).unwrap_or_default();
+                let args: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
                 let old = self.session_id();
                 if let Ok(mut n) = App::live(args) {
                     n.tc = self.t;
@@ -1987,18 +2049,18 @@ impl App {
                 );
                 self.stitle = t;
             }
-            "remote-control" | "rc" if self.lv.is_some() => {
+            "remote-control" | "rc" if self.claude() => {
                 let on = match arg.trim() {
                     "on" => true,
                     "off" => false,
-                    _ => !self.lv.as_ref().is_some_and(|l| l.rc),
+                    _ => !clr(&self.en).is_some_and(|l| l.rc),
                 };
                 self.toast(if on {
                     "remote control  connecting…"
                 } else {
                     "remote control  off"
                 });
-                if !on && let Some(l) = &mut self.lv {
+                if !on && let Some(l) = cl(&mut self.en) {
                     l.rc = false;
                 }
                 self.ctrl(
@@ -2052,9 +2114,7 @@ impl App {
     /// Whether `claude -p` did not list `c` among its commands. In Code Mode the hidden pty gives no
     /// "isn't available" notice, so such commands go to visible Claude Code instead.
     fn headless_lacks(&self, c: &str) -> bool {
-        self.lv
-            .as_ref()
-            .is_some_and(|l| !l.cmds.is_empty() && !l.cmds.iter().any(|x| x.0 == c))
+        clr(&self.en).is_some_and(|l| !l.cmds.is_empty() && !l.cmds.iter().any(|x| x.0 == c))
     }
 
     /// Stops the engine before interactive Claude Code takes the terminal, so only one process
@@ -2068,7 +2128,7 @@ impl App {
         self.sb = None;
         let mode = PM[self.mode];
         let byp = self.bypok();
-        let Some(l) = &mut self.lv else {
+        let Some(l) = cl(&mut self.en) else {
             return vec![];
         };
         #[cfg(unix)]
@@ -2108,7 +2168,7 @@ impl App {
                 std::path::Path::new(&format!("{}/{id}.jsonl", pdir(&cwd))).exists()
             })
         });
-        if let (Some(id), Some(l)) = (&to, &mut self.lv) {
+        if let (Some(id), Some(l)) = (&to, cl(&mut self.en)) {
             l.sid = id.clone();
         }
         if self.session_id().is_empty() {
@@ -2130,7 +2190,7 @@ impl App {
     }
 
     fn lbtw(&mut self, q: &str) {
-        let sid = self.lv.as_ref().map(|l| l.sid.clone()).unwrap_or_default();
+        let sid = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
         let mut c = Command::new(crate::sys::bin("claude"));
         c.args([
             "-p",
@@ -2163,7 +2223,7 @@ impl App {
         };
         track(&ch);
         let rx = rd(ch.stdout.take().expect("stdout is piped above"));
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             if let Some(mut o) = l.bch.take() {
                 reap(&mut o);
             }
@@ -2183,7 +2243,7 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default();
-        let cur = self.lv.as_ref().map(|l| l.sid.clone()).unwrap_or_default();
+        let cur = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
         let Ok(rd) = std::fs::read_dir(pdir(&cwd)) else {
             return vec![];
         };
@@ -2312,7 +2372,7 @@ impl App {
         if let Ok(mut t) = TOK.lock() {
             *t = tok;
         }
-        let sid = self.lv.as_ref().map(|l| l.sid.clone()).unwrap_or_default();
+        let sid = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
         if sid.is_empty() {
             self.work = to_work;
             self.lcmd("clear");
@@ -2331,7 +2391,7 @@ impl App {
     /// Whether nothing went to the engine yet: no message, no engine command and no resumed session.
     pub(crate) fn unsent(&self) -> bool {
         !self.busy
-            && self.lv.as_ref().is_some_and(|l| !resumes(&l.args))
+            && clr(&self.en).is_some_and(|l| !resumes(&l.args))
             && !self
                 .bs
                 .iter()
@@ -2340,7 +2400,7 @@ impl App {
 
     /// Active profile name for the footer; `None` for the default folder or another engine.
     pub fn prof(&self) -> Option<String> {
-        self.lv.as_ref().and(profile())
+        clr(&self.en).and(profile())
     }
 
     /// `/profile [name]`: restarts Claude with the config folder `~/.claude-<name>`, creating it when missing.
@@ -2395,7 +2455,7 @@ impl App {
     }
 
     pub(crate) fn lresume(&mut self, id: &str) {
-        let mut o: Vec<String> = self.lv.as_ref().map(|l| fresh(&l.args)).unwrap_or_default();
+        let mut o: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
         o.extend(["--resume".into(), id.to_string()]);
         match App::live(o) {
             Ok(mut n) => {
@@ -2414,7 +2474,7 @@ impl App {
         // lmode rewrites the args, so the first sight of bypass is remembered
         BYP.load(std::sync::atomic::Ordering::Relaxed)
             || crate::defmode() == Some(4)
-            || self.lv.as_ref().is_some_and(|l| {
+            || clr(&self.en).is_some_and(|l| {
                 l.args.iter().any(|x| {
                     x == "--dangerously-skip-permissions"
                         || x == "--allow-dangerously-skip-permissions"
@@ -2431,7 +2491,7 @@ impl App {
         if self.bypok() {
             BYP.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.args = with_mode(&l.args, m);
             l.cre = true;
         }
@@ -2440,7 +2500,7 @@ impl App {
 
     pub(crate) fn lstop(&mut self) {
         #[cfg(unix)]
-        if let Some(c) = self.lv.as_mut().and_then(|l| l.cs.as_mut()) {
+        if let Some(c) = cl(&mut self.en).and_then(|l| l.cs.as_mut()) {
             c.int();
             self.busy = false;
         }
@@ -2469,9 +2529,7 @@ impl App {
     }
 
     fn ldead(&mut self) -> bool {
-        self.lv
-            .as_mut()
-            .is_some_and(|l| l.dead || exited(&mut l.ch))
+        cl(&mut self.en).is_some_and(|l| l.dead || exited(&mut l.ch))
     }
 
     fn revive(&mut self) -> bool {
@@ -2494,9 +2552,7 @@ impl App {
     }
 
     fn lgone(&mut self, why: &str) {
-        let ids: Vec<String> = self
-            .lv
-            .as_ref()
+        let ids: Vec<String> = clr(&self.en)
             .map(|l| l.cms.iter().map(|c| c.tid.clone()).collect())
             .unwrap_or_default();
         for id in &ids {
@@ -2523,7 +2579,7 @@ impl App {
                 Some(i) if ok => {
                     self.mode = i;
                     self.tm = self.t.max(1);
-                    if let Some(l) = &mut self.lv {
+                    if let Some(l) = cl(&mut self.en) {
                         l.args = with_mode(&l.args, PM[i]);
                     }
                     json!({"behavior": "allow", "updatedInput": q.inp, "updatedPermissions": [{"type": "setMode", "mode": PM[i], "destination": "session"}]})
@@ -2555,7 +2611,7 @@ impl App {
         if let B::Ask(a) = &mut self.bs[i] {
             a.ans = Some(c);
         }
-        let Some((id, inp, sug)) = self.lv.as_mut().and_then(|l| l.areq.take()) else {
+        let Some((id, inp, sug)) = cl(&mut self.en).and_then(|l| l.areq.take()) else {
             return;
         };
         let r = match c {
@@ -2568,14 +2624,14 @@ impl App {
     }
 
     pub(crate) fn pump(&mut self) {
-        let evs: Vec<Value> = match &self.lv {
+        let evs: Vec<Value> = match clr(&self.en) {
             Some(l) => l.rx.try_iter().collect(),
             None => return,
         };
         for e in evs {
             self.ev(e);
         }
-        let bev: Vec<Value> = match self.lv.as_ref().and_then(|l| l.brx.as_ref()) {
+        let bev: Vec<Value> = match clr(&self.en).and_then(|l| l.brx.as_ref()) {
             Some(r) => r.try_iter().collect(),
             None => vec![],
         };
@@ -2589,7 +2645,7 @@ impl App {
 
     #[cfg(unix)]
     fn kmsubmit(&mut self, s: String) {
-        if let Some(c) = self.lv.as_mut().and_then(|l| l.cs.as_mut())
+        if let Some(c) = cl(&mut self.en).and_then(|l| l.cs.as_mut())
             && c.ask
         {
             c.key(&s);
@@ -2612,7 +2668,7 @@ impl App {
 
     #[cfg(unix)]
     fn cmslash(&mut self, r: &str) {
-        if let Some(c) = self.lv.as_ref().and_then(|l| l.cs.as_ref())
+        if let Some(c) = clr(&self.en).and_then(|l| l.cs.as_ref())
             && c.busy
         {
             self.toast("code mode is busy, try again when the turn is done");
@@ -2636,7 +2692,7 @@ impl App {
             .unwrap_or_default();
         self.tb = self.bs.len();
         self.w0 = w;
-        let Some(l) = &mut self.lv else { return };
+        let Some(l) = cl(&mut self.en) else { return };
         if l.cre && l.cs.as_ref().is_some_and(|c| !c.busy) {
             l.cs = None;
         }
@@ -2676,7 +2732,7 @@ impl App {
 
     #[cfg(unix)]
     fn cspoll(&mut self) {
-        let evs = match self.lv.as_mut().and_then(|l| l.cs.as_mut()) {
+        let evs = match cl(&mut self.en).and_then(|l| l.cs.as_mut()) {
             Some(c) => c.poll(),
             None => return,
         };
@@ -2722,7 +2778,7 @@ impl App {
                     "code mode is asking for permission, answer with the option number or n:\n{t}"
                 ))),
                 crate::cm::Se::Fail(m) => {
-                    if let Some(l) = &mut self.lv {
+                    if let Some(l) = cl(&mut self.en) {
                         l.cs = None;
                     }
                     self.busy = false;
@@ -2742,7 +2798,7 @@ impl App {
         };
         setcodemode(on);
         if !on {
-            let c = self.lv.as_mut().and_then(|l| l.cs.take());
+            let c = cl(&mut self.en).and_then(|l| l.cs.take());
             if let Some(c) = c {
                 let id = c.id.clone();
                 let used = c.turns > 0 || c.busy;
@@ -2847,7 +2903,7 @@ impl App {
             };
             self.bs.push(B::Ask(Ask { cmd, ans: None }));
             self.ask = Some(self.bs.len() - 1);
-            if let Some(l) = &mut self.lv {
+            if let Some(l) = cl(&mut self.en) {
                 l.areq = Some((
                     sv(e, "request_id"),
                     r["input"].clone(),
@@ -2861,7 +2917,7 @@ impl App {
 
     fn lnext(&mut self) {
         while self.ask.is_none() && self.qa.is_none() {
-            let Some(e) = self.lv.as_mut().and_then(|l| l.pq.pop_front()) else {
+            let Some(e) = cl(&mut self.en).and_then(|l| l.pq.pop_front()) else {
                 return;
             };
             self.creq(&e);
@@ -2869,16 +2925,14 @@ impl App {
     }
 
     fn lcancel(&mut self, id: &str) {
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.pq.retain(|x| sv(x, "request_id") != id);
         }
-        if self
-            .lv
-            .as_ref()
+        if clr(&self.en)
             .and_then(|l| l.areq.as_ref())
             .is_some_and(|a| a.0 == id)
         {
-            if let Some(l) = &mut self.lv {
+            if let Some(l) = cl(&mut self.en) {
                 l.areq = None;
             }
             if let Some(i) = self.ask.take()
@@ -2895,9 +2949,7 @@ impl App {
     }
 
     fn ldeny(&mut self, why: &str) {
-        let ids: Vec<String> = self
-            .lv
-            .as_mut()
+        let ids: Vec<String> = cl(&mut self.en)
             .map(|l| l.pq.drain(..).map(|x| sv(&x, "request_id")).collect())
             .unwrap_or_default();
         for id in ids {
@@ -2928,12 +2980,10 @@ impl App {
             "tools/call" => self.cmcall(rid, mid, &m["params"]),
             "notifications/cancelled" => {
                 let q = m["params"]["requestId"].clone();
-                let gone: Vec<String> = self
-                    .lv
-                    .as_ref()
+                let gone: Vec<String> = clr(&self.en)
                     .map(|l| l.cms.iter().filter(|c| c.mid == q).map(|c| c.tid.clone()).collect())
                     .unwrap_or_default();
-                if let Some(l) = &mut self.lv {
+                if let Some(l) = cl(&mut self.en) {
                     l.cms.retain(|c| c.mid != q);
                 }
                 let now = self.t.max(1);
@@ -3001,14 +3051,14 @@ impl App {
             tool: tu,
             ..Default::default()
         });
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.cms.push(Cmr { rid, mid, run, tid });
         }
     }
 
     fn cmpoll(&mut self) {
         let mut evs = vec![];
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             for c in &mut l.cms {
                 for e in c.run.poll() {
                     evs.push((c.tid.clone(), c.run.tools, e));
@@ -3046,7 +3096,7 @@ impl App {
     }
 
     fn cmend(&mut self, tid: &str, x: String, err: bool) {
-        let Some(c) = self.lv.as_mut().and_then(|l| {
+        let Some(c) = cl(&mut self.en).and_then(|l| {
             let i = l.cms.iter().position(|c| c.tid == tid)?;
             Some(l.cms.remove(i))
         }) else {
@@ -3080,7 +3130,7 @@ impl App {
             }
             "_eof" => {
                 b.fin = true;
-                if let Some(mut c) = self.lv.as_mut().and_then(|l| l.bch.take()) {
+                if let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take()) {
                     reap(&mut c);
                 }
             }
@@ -3089,7 +3139,7 @@ impl App {
     }
 
     fn ev(&mut self, e: Value) {
-        let r = match &mut self.lv {
+        let r = match cl(&mut self.en) {
             Some(l) => translate(l, e),
             None => Err(e),
         };
@@ -3111,9 +3161,7 @@ impl App {
                 "init" => {
                     let sid = sv(&e, "session_id");
                     let cwd = sv(&e, "cwd");
-                    let (rs, ld, lb) = self
-                        .lv
-                        .as_ref()
+                    let (rs, ld, lb) = clr(&self.en)
                         .map(|l| {
                             (
                                 resumes(&l.args) && !l.args.iter().any(|x| x == "--fork-session"),
@@ -3122,7 +3170,7 @@ impl App {
                             )
                         })
                         .unwrap_or_default();
-                    if let Some(l) = &mut self.lv {
+                    if let Some(l) = cl(&mut self.en) {
                         l.sid = sid.clone();
                     }
                     if !self.proj.is_empty() {
@@ -3134,7 +3182,7 @@ impl App {
                         if ok && !ld.is_empty() && self.bs.len() == lb {
                             self.bs.clear();
                             self.keys.clear();
-                            if let Some(l) = &mut self.lv {
+                            if let Some(l) = cl(&mut self.en) {
                                 l.uid.clear();
                             }
                             self.load(&sid, &cwd);
@@ -3142,7 +3190,7 @@ impl App {
                             self.load(&sid, &cwd);
                         }
                     }
-                    if let Some(l) = &mut self.lv {
+                    if let Some(l) = cl(&mut self.en) {
                         l.ld = sid.clone();
                     }
                     let m = sv(&e, "model");
@@ -3202,7 +3250,7 @@ impl App {
                     let u = sv(&e, "uuid");
                     if !u.is_empty()
                         && let Some(i) = self.bs.iter().rposition(|b| matches!(b, B::U(..)))
-                        && let Some(l) = &mut self.lv
+                        && let Some(l) = cl(&mut self.en)
                     {
                         l.uid.entry(i).or_insert(u);
                     }
@@ -3221,7 +3269,7 @@ impl App {
                     self.mcp(&e);
                 } else if r["subtype"] == "can_use_tool" {
                     if self.ask.is_some() || self.qa.is_some() {
-                        if let Some(l) = &mut self.lv {
+                        if let Some(l) = cl(&mut self.en) {
                             l.pq.push_back(e.clone());
                         }
                     } else {
@@ -3239,13 +3287,13 @@ impl App {
                 let p = &r["response"];
                 if id.starts_with("init") {
                     self.cinfo = p.clone();
-                    if let (Some(l), Some(cs)) = (&mut self.lv, p["commands"].as_array()) {
+                    if let (Some(l), Some(cs)) = (cl(&mut self.en), p["commands"].as_array()) {
                         l.cmds = cs
                             .iter()
                             .map(|c| (sv(c, "name"), one(&sv(c, "description"), 60)))
                             .collect();
                     }
-                    let ar = self.lv.as_ref().map(|l| l.args.clone()).unwrap_or_default();
+                    let ar = clr(&self.en).map(|l| l.args.clone()).unwrap_or_default();
                     let want = fval(&ar, &["--model"])
                         .filter(|x| !x.is_empty())
                         .unwrap_or_else(|| "default".into());
@@ -3334,7 +3382,7 @@ impl App {
                         }
                         None => self.toast("files restored"),
                     }
-                    if let Some((i, conv)) = self.lv.as_mut().and_then(|l| l.rwp.take())
+                    if let Some((i, conv)) = cl(&mut self.en).and_then(|l| l.rwp.take())
                         && conv
                     {
                         self.rconv(i);
@@ -3448,7 +3496,7 @@ impl App {
                     if r["subtype"] == "error" {
                         self.toast(format!("remote control  {}", one(&sv(r, "error"), 60)));
                     } else {
-                        if let Some(l) = &mut self.lv {
+                        if let Some(l) = cl(&mut self.en) {
                             l.rc = true;
                         }
                         let u = sv(p, "session_url");
@@ -3473,9 +3521,7 @@ impl App {
                     let t = p["totalTokens"].as_f64().unwrap_or(0.0);
                     let m = p["maxTokens"].as_f64().unwrap_or(0.0);
                     #[cfg(unix)]
-                    let t = self
-                        .lv
-                        .as_ref()
+                    let t = clr(&self.en)
                         .and_then(|l| l.cs.as_ref())
                         .filter(|c| c.tok > 0 && codemode())
                         .map_or(t, |c| c.tok as f64);
@@ -3516,7 +3562,7 @@ impl App {
             }
             "_eof" => {
                 self.busy = false;
-                if let Some(l) = &mut self.lv {
+                if let Some(l) = cl(&mut self.en) {
                     reap(&mut l.ch);
                     l.dead = true;
                     l.areq = None;
@@ -3541,7 +3587,7 @@ impl App {
         let Ok(f) = std::fs::read_to_string(format!("{}/{sid}.jsonl", pdir(cwd))) else {
             return;
         };
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.ld = sid.to_string();
         }
         let keep = std::mem::take(&mut self.bs);
@@ -3572,7 +3618,7 @@ impl App {
                         self.bs.push(B::U(t.clone(), String::new()));
                         let i = self.bs.len() - 1;
                         let u = sv(&o, "uuid");
-                        if let Some(l) = &mut self.lv {
+                        if let Some(l) = cl(&mut self.en) {
                             l.uid.insert(i, u);
                         }
                     }
@@ -3622,13 +3668,13 @@ impl App {
         self.bs.extend(keep);
         let n = self.bs.len();
         self.tb = n;
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.lb = n;
         }
     }
 
     pub(crate) fn lrewind(&mut self, i: usize, mode: usize) {
-        let u = self.lv.as_ref().and_then(|l| l.uid.get(&i).cloned());
+        let u = clr(&self.en).and_then(|l| l.uid.get(&i).cloned());
         let Some(u) = u else {
             self.toast("cannot rewind this message");
             return;
@@ -3637,7 +3683,7 @@ impl App {
             self.rconv(i);
             return;
         }
-        if let Some(l) = &mut self.lv {
+        if let Some(l) = cl(&mut self.en) {
             l.rwp = Some((i, mode == 0));
         }
         self.ctrl(
@@ -3647,7 +3693,7 @@ impl App {
     }
 
     fn rconv(&mut self, i: usize) {
-        let Some(l) = &self.lv else { return };
+        let Some(l) = clr(&self.en) else { return };
         let u = l.uid.get(&i).cloned().unwrap_or_default();
         let sid = l.sid.clone();
         let base = fresh(&l.args);
@@ -3693,7 +3739,7 @@ impl App {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         self.lgone("stopped: the conversation was rewound");
-        self.lv = Some(Lv {
+        self.en = Some(Box::new(Lv {
             inp,
             rx,
             ch,
@@ -3718,7 +3764,7 @@ impl App {
             #[cfg(unix)]
             cs: None,
             cre: false,
-        });
+        }));
         self.tb = 0;
         self.w0 = -1.0;
         self.keys.clear();
@@ -4074,7 +4120,7 @@ mod queue_tests {
         let ch = Command::new("sleep").arg("30").spawn().expect("sleep runs");
         let (_tx, rx) = channel();
         let mut a = App::new();
-        a.lv = Some(Lv {
+        a.en = Some(Box::new(Lv {
             inp,
             rx,
             ch,
@@ -4099,7 +4145,7 @@ mod queue_tests {
             #[cfg(unix)]
             cs: None,
             cre: false,
-        });
+        }));
         a.w0 = 0.0;
         (a, cat)
     }
@@ -4316,7 +4362,7 @@ mod queue_tests {
     fn remote_control_shows_link_and_messages_from_elsewhere() {
         let (mut a, _c) = fake();
         a.ev(json!({"type": "control_response", "response": {"subtype": "success", "request_id": "rcn-1", "response": {"session_url": "https://claude.ai/code/session_x"}}}));
-        assert!(a.lv.as_ref().is_some_and(|l| l.rc));
+        assert!(clr(&a.en).is_some_and(|l| l.rc));
         assert!(
             matches!(a.bs.last(), Some(B::Sys(s)) if s.contains("https://claude.ai/code/session_x"))
         );
@@ -4326,7 +4372,7 @@ mod queue_tests {
         a.ev(json!({"type": "user", "message": {"role": "user", "content": "from the phone"}, "uuid": "u2", "isReplay": true, "origin": {"kind": "human"}}));
         assert!(matches!(a.bs.last(), Some(B::U(t, _)) if t == "from the phone"));
         a.ev(json!({"type": "system", "subtype": "bridge_state", "state": "failed"}));
-        assert!(a.lv.as_ref().is_some_and(|l| !l.rc));
+        assert!(clr(&a.en).is_some_and(|l| !l.rc));
     }
 
     #[test]
@@ -4413,7 +4459,7 @@ mod queue_tests {
     }
 
     fn sent(mut a: App, mut cat: Child) -> Vec<Value> {
-        drop(a.lv.take());
+        drop(a.en.take());
         let mut o = String::new();
         if let Some(mut r) = cat.stdout.take() {
             let _ = io::Read::read_to_string(&mut r, &mut o);
@@ -4487,12 +4533,12 @@ mod queue_tests {
     #[test]
     fn mode_changes_reach_the_restart_args() {
         let (mut a, cat) = fake();
-        if let Some(l) = &mut a.lv {
+        if let Some(l) = cl(&mut a.en) {
             l.args = vec!["--permission-mode".into(), "bypassPermissions".into()];
         }
         a.mode = 0;
         a.lmode();
-        let ar = a.lv.as_ref().map(|l| l.args.clone()).unwrap_or_default();
+        let ar = clr(&a.en).map(|l| l.args.clone()).unwrap_or_default();
         let _ = sent(a, cat);
         assert_eq!(ar, vec!["--permission-mode".to_string(), "default".into()]);
     }

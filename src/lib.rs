@@ -634,12 +634,11 @@ pub struct App {
     pub mname: String,
     /// Current effort level as text.
     pub effs: String,
-    lv: Option<live::Lv>,
     /// Index in `bs` where the running turn's output begins.
     tb: usize,
     /// Weekly limit usage when the turn began, or below 0 before the first turn.
     w0: f32,
-    /// The engine when it is not Claude.
+    /// The engine: Claude or another one.
     en: Option<Box<dyn engine::Engine>>,
     /// Chat block of each key the engine reported, for updating it in place.
     keys: engine::Keys,
@@ -1005,7 +1004,6 @@ impl App {
             tm: 0,
             mname: MODELS[0].into(),
             effs: EFF[2].into(),
-            lv: None,
             tb: 0,
             w0: -1.0,
             en: None,
@@ -1249,11 +1247,11 @@ impl App {
         {
             self.toast = None;
         }
-        if self.lv.is_some() {
+        if self.claude() {
             self.pump();
             return;
         }
-        if self.en.is_some() {
+        if self.is_engine() {
             self.epump();
             return;
         }
@@ -1344,11 +1342,11 @@ impl App {
 
     /// Answers the pending permission question with `y` (yes), `n` (no) or `a` (yes and always).
     pub fn answer(&mut self, c: char) {
-        if self.lv.is_some() {
+        if self.claude() {
             self.lanswer(c);
             return;
         }
-        if self.en.is_some() {
+        if self.is_engine() {
             self.eanswer(c);
             return;
         }
@@ -1381,11 +1379,11 @@ impl App {
 
     /// Interrupts the running turn and clears what was queued.
     pub fn stop(&mut self) {
-        if self.en.is_some() {
+        if self.is_engine() {
             self.estop();
             return;
         }
-        if self.lv.is_some() {
+        if self.claude() {
             self.lstop();
             return;
         }
@@ -1454,11 +1452,11 @@ impl App {
             self.cmd(r);
             return;
         }
-        if self.lv.is_some() {
+        if self.claude() {
             self.lsubmit(s);
             return;
         }
-        if self.en.is_some() {
+        if self.is_engine() {
             self.esubmit(s);
             return;
         }
@@ -1486,7 +1484,7 @@ impl App {
             None => self.toast("background  off"),
         }
         self.bgw = k;
-        if self.lv.is_some() || self.en.is_some() {
+        if self.en.is_some() {
             let f = bgfile();
             wcfg(&f, k.unwrap_or("off"));
         }
@@ -1951,7 +1949,7 @@ impl App {
 
     /// Sets the default permission mode to index `i` of `MODES`, saves it and applies it to the session.
     pub fn setdefmode(&mut self, i: usize) {
-        if self.lv.is_some() || self.en.is_some() {
+        if self.en.is_some() {
             let f = modefile();
             wcfg(&f, MODES[i]);
         }
@@ -2015,7 +2013,7 @@ impl App {
     pub fn settheme(&mut self, i: usize) {
         pal::set(i);
         self.toast(format!("theme  {}", pal::all()[pal::cur()].name));
-        if self.lv.is_some() || self.en.is_some() {
+        if self.en.is_some() {
             pal::save();
         }
     }
@@ -2038,7 +2036,7 @@ impl App {
         if (c0 == "model" || c0 == "effort")
             && a0.trim().is_empty()
             && !self.is_engine()
-            && self.lv.is_none()
+            && !self.claude()
         {
             if c0 == "model" {
                 self.modelpicker()
@@ -2105,11 +2103,11 @@ impl App {
             self.copylast(a0.trim() == "code");
             return;
         }
-        if self.lv.is_some() {
+        if self.claude() {
             self.lcmd(r);
             return;
         }
-        if self.en.is_some() {
+        if self.is_engine() {
             self.ecmd(r);
             return;
         }
@@ -2890,7 +2888,7 @@ impl App {
 
     /// Rewinds the chat to user message `i`: `mode` 0 is code and conversation, 1 conversation only, 2 code only.
     pub fn rewind(&mut self, i: usize, mode: usize) {
-        if self.lv.is_some() {
+        if self.claude() {
             self.lrewind(i, mode);
             return;
         }

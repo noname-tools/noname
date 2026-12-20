@@ -174,6 +174,14 @@ pub(crate) trait Engine {
     fn answer(&mut self, _c: char) {}
     /// Environment folders whose `.claude/skills` this session may use.
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>);
+    /// The Claude state, when this engine is Claude.
+    fn claude(&mut self) -> Option<&mut crate::live::Lv> {
+        None
+    }
+    /// The Claude state, when this engine is Claude.
+    fn claude_ref(&self) -> Option<&crate::live::Lv> {
+        None
+    }
     /// Makes the session forget its last `back` user messages and everything after them, so
     /// the next message continues from there. Files stay as they are.
     ///
@@ -327,7 +335,12 @@ impl App {
 
     /// Whether an engine other than Claude drives this session.
     pub fn is_engine(&self) -> bool {
-        self.en.is_some()
+        self.en.as_ref().is_some_and(|e| e.claude_ref().is_none())
+    }
+
+    /// Whether Claude drives this session.
+    pub(crate) fn claude(&self) -> bool {
+        crate::live::clr(&self.en).is_some()
     }
 
     /// Name of the engine driving this session ("claude" when it is Claude).
@@ -339,8 +352,10 @@ impl App {
     /// empty while there is no session yet.
     pub(crate) fn resume_args(&self) -> String {
         let (flag, sid) = match &self.en {
-            Some(e) => (format!("--{} ", e.name()), e.session().unwrap_or_default()),
-            None => (String::new(), self.session_id()),
+            Some(e) if !self.claude() => {
+                (format!("--{} ", e.name()), e.session().unwrap_or_default())
+            }
+            _ => (String::new(), self.session_id()),
         };
         if sid.is_empty() {
             String::new()
