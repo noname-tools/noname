@@ -742,7 +742,7 @@ impl App {
         self.lv.as_ref().map(|l| l.sid.clone()).unwrap_or_default()
     }
 
-    fn subtxt(&mut self, p: &str, s: &str) {
+    pub(crate) fn subtxt(&mut self, p: &str, s: &str) {
         let Some(&i) = self.keys.get(p) else {
             return;
         };
@@ -756,7 +756,7 @@ impl App {
         }
     }
 
-    fn subact(&mut self, p: &str, line: String) {
+    pub(crate) fn subact(&mut self, p: &str, line: String) {
         if let Some(&i) = self.keys.get(p)
             && let Some(B::Tl(t)) = self.bs.get_mut(i)
         {
@@ -983,8 +983,33 @@ fn sv(v: &Value, k: &str) -> String {
 /// Turns one Claude Code stream event into engine events, or hands it back when the old
 /// handler in [`App`] still owns it.
 fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
-    if e.get("parent_tool_use_id").is_some_and(Value::is_string) {
-        return Err(e);
+    if let Some(p) = e.get("parent_tool_use_id").and_then(Value::as_str) {
+        // a subagent's events go to its top-level agent call, however deep it is nested
+        let p = l.sm.get(p).cloned().unwrap_or_else(|| p.to_string());
+        let mut v = vec![];
+        if e["type"] == "assistant" {
+            for c in e["message"]["content"].as_array().into_iter().flatten() {
+                match c["type"].as_str().unwrap_or("") {
+                    "tool_use" => {
+                        let n = sv(c, "name");
+                        if matches!(n.as_str(), "Task" | "Agent") {
+                            l.sm.insert(sv(c, "id"), p.clone());
+                        }
+                        let t = mk(&n, &c["input"]);
+                        v.push(Ev::SubAct {
+                            key: p.clone(),
+                            line: format!("{} {}", t.nm, t.a).trim().to_string(),
+                        });
+                    }
+                    "text" => v.push(Ev::SubText {
+                        key: p.clone(),
+                        text: sv(c, "text"),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        return Ok(v);
     }
     let ev = match (
         e["type"].as_str().unwrap_or(""),
@@ -2933,36 +2958,6 @@ impl App {
     /// The part of the Claude event handler not yet moved into [`translate`].
     fn lev(&mut self, e: Value) {
         let ty = e["type"].as_str().unwrap_or("").to_string();
-        if let Some(p) = e.get("parent_tool_use_id").and_then(|v| v.as_str()) {
-            let mut p = p.to_string();
-            if let Some(r) = self.lv.as_ref().and_then(|l| l.sm.get(&p).cloned()) {
-                p = r;
-            }
-            if e["type"] == "assistant" {
-                for c in e["message"]["content"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    match c["type"].as_str().unwrap_or("") {
-                        "tool_use" => {
-                            let n = sv(&c, "name");
-                            if matches!(n.as_str(), "Task" | "Agent") {
-                                let id = sv(&c, "id");
-                                if let Some(l) = &mut self.lv {
-                                    l.sm.insert(id, p.clone());
-                                }
-                            }
-                            let t = mk(&n, &c["input"]);
-                            self.subact(&p, format!("{} {}", t.nm, t.a).trim().to_string());
-                        }
-                        "text" => self.subtxt(&p, &sv(&c, "text")),
-                        _ => {}
-                    }
-                }
-            }
-            return;
-        }
         match ty.as_str() {
             "system" => match e["subtype"].as_str().unwrap_or("") {
                 "init" => {
@@ -4110,6 +4105,21 @@ mod queue_tests {
         });
         a.w0 = 0.0;
         (a, cat)
+    }
+
+    #[test]
+    fn nested_subagent_steps_land_in_the_top_level_agent_call() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.ev(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Agent", "input": {"prompt": "find it"}}]}}));
+        a.ev(json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Agent", "input": {"prompt": "deeper"}}]}}));
+        a.ev(json!({"type": "assistant", "parent_tool_use_id": "t2", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/x/a.rs"}}, {"type": "text", "text": "found it"}]}}));
+        assert_eq!(a.bs.len(), 1);
+        let Some(B::Tl(t)) = a.bs.first() else {
+            panic!("the agent call is the only block")
+        };
+        assert_eq!(t.body.len(), 3);
+        assert!(matches!(&t.body[2], Ln::C(0, x) if x == "found it"));
     }
 
     /// What a replay leaves on screen and in the bars, as text.

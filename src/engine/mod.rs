@@ -102,6 +102,10 @@ pub(crate) enum Ev {
         key: String,
         f: Box<dyn FnOnce(&mut Tool, u64) + Send>,
     },
+    /// A step of the subagent run by the tool call under `key`, such as `read src/main.rs`.
+    SubAct { key: String, line: String },
+    /// Text the subagent under `key` wrote.
+    SubText { key: String, text: String },
     /// Index of the running model in the model list.
     ModelIx(usize),
     /// What a turn cost: seconds, new and cached tokens, dollars where known.
@@ -618,6 +622,8 @@ impl App {
                 }
             }
             Ev::ModelIx(i) => self.model = i,
+            Ev::SubAct { key, line } => self.subact(&key, line),
+            Ev::SubText { key, text } => self.subtxt(&key, &text),
             Ev::End { text, error, why } => {
                 let quiet = !self
                     .bs
