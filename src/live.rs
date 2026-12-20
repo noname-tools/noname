@@ -4137,6 +4137,57 @@ mod queue_tests {
         (a, cat)
     }
 
+    /// What a replay leaves on screen and in the bars, as text.
+    fn snap(a: &App) -> String {
+        format!(
+            "{:#?}\nbusy {} ctx {} h5 {} d7 {}\nmodel {} effs {}\ntodo {:?}\nask {:?}\nqa {:#?}\nsug {:?}\ntoast {:?}\ntasks {:#?}\ntokens {} {} {} {}\nhooks {:?}\n",
+            a.bs,
+            a.busy,
+            a.ctx,
+            a.h5,
+            a.d7,
+            a.mname,
+            a.effs,
+            a.todo,
+            a.ask,
+            a.qa,
+            a.sug,
+            a.toast.as_ref().map(|t| &t.0),
+            a.tasks,
+            a.tc,
+            a.ts,
+            a.to,
+            a.tm,
+            a.hooks
+        )
+    }
+
+    /// Replays recorded Claude Code streams and compares the result with the stored snapshot;
+    /// `NONAME_SNAP=1` rewrites the snapshots.
+    #[test]
+    fn recorded_claude_streams_replay_the_same() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude");
+        for n in ["text", "tools", "todo", "agent"] {
+            let (mut a, _c) = fake();
+            // App::new starts with the demo chat; a replay starts from nothing
+            a.bs.clear();
+            a.todo.clear();
+            a.ask = None;
+            let src = std::fs::read_to_string(format!("{dir}/{n}.jsonl")).expect("fixture exists");
+            for l in src.lines() {
+                a.ev(serde_json::from_str(l).expect("fixture lines are JSON"));
+            }
+            let got = snap(&a);
+            let p = format!("{dir}/{n}.snap");
+            if std::env::var("NONAME_SNAP").is_ok() {
+                std::fs::write(&p, &got).expect("snapshot is writable");
+                continue;
+            }
+            let want = std::fs::read_to_string(&p).expect("snapshot exists");
+            assert!(got == want, "replay of {n} changed:\n{got}");
+        }
+    }
+
     #[test]
     fn remote_control_shows_link_and_messages_from_elsewhere() {
         let (mut a, _c) = fake();

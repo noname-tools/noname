@@ -1,0 +1,49 @@
+[
+    Tl(
+        Tool {
+            k: Task,
+            nm: "agent",
+            a: "explore: Find file that prints hi",
+            sum: "background",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    T(
+        "The search is running in the background; I'll answer once it reports which file prints \"hi\".",
+    ),
+    Rc(
+        "1.9s  ·  8.7k new  ·  34.9k cached  ·  $0.00  ·  +4% week",
+        1,
+    ),
+]
+busy false ctx 34 h5 12 d7 4
+model haiku 5.5 effs high
+todo []
+ask None
+qa None
+sug None
+toast None
+tasks [
+    Task {
+        id: "ac718b9a298e65a6f",
+        kind: 2,
+        desc: "Find file that prints hi",
+        st: 0,
+        t0: 1,
+        t1: 0,
+        tool: "toolu_011nE6rynV2Dm4XmJpgYesWT",
+        last: "",
+        tools: 0,
+        toks: 0,
+        out: "",
+        acts: [],
+        wf: [],
+        phase: "",
+        name: "",
+    },
+]
+tokens 0 0 0 0
+hooks []

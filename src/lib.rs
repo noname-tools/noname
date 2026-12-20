@@ -421,7 +421,7 @@ impl Tk {
 }
 
 /// State of a tool call.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum St {
     /// Still running.
     Run,
@@ -432,7 +432,7 @@ pub enum St {
 }
 
 /// One output line of a tool call.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Ln {
     /// Plain output text.
     P(String),
@@ -445,7 +445,7 @@ pub enum Ln {
 }
 
 /// One tool call shown in the chat.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Tool {
     /// Kind of tool.
     pub k: Tk,
@@ -466,7 +466,7 @@ pub struct Tool {
 }
 
 /// A permission question for a command, shown in the chat.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Ask {
     /// The command that needs permission.
     pub cmd: String,
@@ -475,7 +475,7 @@ pub struct Ask {
 }
 
 /// One question of a question dialog.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Qq {
     /// The question text.
     pub q: String,
@@ -488,6 +488,7 @@ pub struct Qq {
 }
 
 /// State of an open question dialog (a question set from Claude or a plan approval).
+#[derive(Debug)]
 pub struct Qa {
     /// Id of the request to answer when the dialog closes.
     pub id: String,
@@ -508,6 +509,7 @@ pub struct Qa {
 }
 
 /// One block of the chat.
+#[derive(Debug)]
 pub enum B {
     /// An answered question: the question and the chosen answer.
     Qa(String, String),
@@ -799,7 +801,7 @@ pub struct Pk {
 }
 
 /// A background task: shell, monitor, agent or workflow.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Task {
     /// Task id.
     pub id: String,
