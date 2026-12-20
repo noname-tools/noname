@@ -4176,6 +4176,36 @@ mod queue_tests {
         snapcheck(&snap(&a), &format!("{dir}/codemode.snap"));
     }
 
+    /// The answers of noname's own MCP server (the code agent behind Code Mode) to Claude.
+    #[cfg(unix)]
+    #[test]
+    fn code_agent_server_answers_claude_the_same() {
+        use std::io::Read;
+        let (mut a, mut c) = fake();
+        let msgs = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "other"}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": crate::cm::TOOL, "arguments": {"task": " "}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"}),
+        ];
+        for (i, m) in msgs.into_iter().enumerate() {
+            a.ev(json!({"type": "control_request", "request_id": format!("r{i}"), "request": {"subtype": "mcp_message", "server_name": crate::cm::SRV, "message": m}}));
+        }
+        a.ev(json!({"type": "control_request", "request_id": "r9", "request": {"subtype": "mcp_message", "server_name": "other", "message": {"jsonrpc": "2.0", "id": 9, "method": "initialize"}}}));
+        drop(a);
+        let mut out = String::new();
+        c.stdout
+            .take()
+            .expect("cat's output is piped")
+            .read_to_string(&mut out)
+            .expect("cat's output is text");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude");
+        let out = out.replace(env!("CARGO_PKG_VERSION"), "VERSION");
+        snapcheck(&out, &format!("{dir}/mcp.snap"));
+    }
+
     /// What a replay leaves on screen and in the bars, as text.
     fn snap(a: &App) -> String {
         format!(
