@@ -3643,6 +3643,7 @@ impl App {
         self.bs.extend(keep);
         let n = self.bs.len();
         self.tb = n;
+        self.tq = None;
         if let Some(l) = cl(&mut self.en) {
             l.lb = n;
         }
@@ -3742,6 +3743,7 @@ impl App {
         }));
         self.tb = 0;
         self.w0 = -1.0;
+        self.tq = None;
         self.keys.clear();
         self.bs.truncate(i);
         self.ask = None;
@@ -4159,6 +4161,36 @@ mod queue_tests {
         a.ev(json!({"type": "system", "subtype": "hook_response", "hook_id": "h", "hook_event": "PreToolUse", "exit_code": 2, "stderr": "no rm\n"}));
         assert!(a.hooks.is_empty());
         assert!(matches!(a.bs.last(), Some(B::Sys(x)) if x == "hook PreToolUse blocked: no rm"));
+    }
+
+    #[test]
+    fn a_prompt_sent_while_a_turn_ends_does_not_repeat_its_answer() {
+        let (mut a, _c) = fake();
+        setcodemode(false);
+        a.bs.clear();
+        let say = |a: &mut App, s: &str| {
+            a.inp = s.into();
+            a.submit();
+        };
+        let texts = |a: &App, s: &str| {
+            a.bs.iter()
+                .filter(|b| matches!(b, B::T(x) if x == s))
+                .count()
+        };
+        say(&mut a, "danke");
+        for e in [
+            json!({"type": "message_start", "message": {}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Gerne"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ] {
+            a.ev(json!({"type": "stream_event", "event": e}));
+        }
+        say(&mut a, "b");
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Gerne"}));
+        assert_eq!(texts(&a, "Gerne"), 1);
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Ciao"}));
+        assert_eq!(texts(&a, "Ciao"), 1);
     }
 
     /// Compares `got` with the snapshot at `p`; `NONAME_SNAP=1` rewrites it.

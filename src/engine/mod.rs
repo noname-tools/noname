@@ -417,8 +417,14 @@ impl App {
             self.t0 = self.t;
         }
         self.bs.push(B::U(s.clone(), self.clock()));
-        self.tb = self.bs.len();
-        self.w0 = self.d7;
+        if was {
+            // the running turn still reports its end, measured from its own start
+            self.tq = Some((self.bs.len(), self.d7));
+        } else {
+            self.tb = self.bs.len();
+            self.w0 = self.d7;
+            self.tq = None;
+        }
         self.busy = true;
         self.sb = None;
         let imgs: Vec<(&'static str, Vec<u8>)> = self
@@ -766,6 +772,10 @@ impl App {
             Ev::Done => {
                 self.busy = false;
                 self.sb = None;
+                if let Some((tb, w0)) = self.tq.take() {
+                    self.tb = tb;
+                    self.w0 = w0;
+                }
                 for b in self.bs.iter_mut() {
                     if let B::Tl(t) = b
                         && t.st == St::Run

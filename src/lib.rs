@@ -638,6 +638,9 @@ pub struct App {
     tb: usize,
     /// Weekly limit usage when the turn began, or below 0 before the first turn.
     w0: f32,
+    /// Where the prompt sent during a running turn starts its own turn, with the weekly use
+    /// then: it becomes `tb` and `w0` when the running turn ends.
+    tq: Option<(usize, f32)>,
     /// The engine: Claude or another one.
     en: Option<Box<dyn engine::Engine>>,
     /// Chat block of each key the engine reported, for updating it in place.
@@ -1006,6 +1009,7 @@ impl App {
             effs: EFF[2].into(),
             tb: 0,
             w0: -1.0,
+            tq: None,
             en: None,
             keys: engine::Keys::new(),
             bgw: None,
