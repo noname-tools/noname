@@ -87,6 +87,23 @@ pub(crate) enum Ev {
         error: bool,
         why: Option<String>,
     },
+    /// A streamed event arrived, which ends a retry notice; `start` opens a new message.
+    Stream { start: bool },
+    /// Opens an empty reply (`think` false) or thinking block under `key` that pieces stream into.
+    Open { key: String, think: bool },
+    /// Adds a streamed piece to the block opened under `key`.
+    Append { key: String, text: String },
+    /// The block under `key` is complete.
+    Close { key: String },
+    /// A tool call under `key`; an update keeps the timing, and the result once it is in.
+    Put { key: String, tool: Tool },
+    /// Fills in the tool call under `key`, for example with its result, at the given tick.
+    Fill {
+        key: String,
+        f: Box<dyn FnOnce(&mut Tool, u64) + Send>,
+    },
+    /// Index of the running model in the model list.
+    ModelIx(usize),
     /// What a turn cost: seconds, new and cached tokens, dollars where known.
     Cost {
         secs: f32,
@@ -545,6 +562,62 @@ impl App {
                 }
             }
             Ev::Title(t) => self.stitle = t,
+            Ev::Stream { start } => {
+                self.retry = None;
+                if start {
+                    self.busy = true;
+                }
+            }
+            Ev::Open { key, think } => {
+                self.keyed(
+                    key,
+                    if think {
+                        B::Th(String::new())
+                    } else {
+                        B::T(String::new())
+                    },
+                );
+                self.sb = Some(self.bs.len() - 1);
+            }
+            Ev::Append { key, text } => {
+                if let Some(B::T(s) | B::Th(s)) =
+                    self.keys.get(&key).and_then(|&i| self.bs.get_mut(i))
+                {
+                    s.push_str(&text);
+                }
+            }
+            Ev::Close { key } => {
+                if self.keys.get(&key).is_some_and(|&i| self.sb == Some(i)) {
+                    self.sb = None;
+                }
+            }
+            Ev::Put { key, mut tool } => {
+                match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
+                    Some(B::Tl(o)) => {
+                        tool.t0 = o.t0;
+                        tool.st = o.st;
+                        tool.t1 = o.t1;
+                        if o.st != St::Run {
+                            tool.sum = o.sum.clone();
+                            if tool.k != Tk::Edit {
+                                tool.body = o.body.clone();
+                            }
+                        }
+                        *o = tool;
+                    }
+                    Some(_) => {}
+                    None => {
+                        tool.t0 = now;
+                        self.keyed(key, B::Tl(tool));
+                    }
+                }
+            }
+            Ev::Fill { key, f } => {
+                if let Some(B::Tl(t)) = self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
+                    f(t, now);
+                }
+            }
+            Ev::ModelIx(i) => self.model = i,
             Ev::End { text, error, why } => {
                 let quiet = !self
                     .bs

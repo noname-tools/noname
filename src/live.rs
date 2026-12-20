@@ -16,9 +16,9 @@ pub(crate) struct Lv {
     rx: Receiver<Value>,
     ch: Child,
     rid: u64,
-    tm: HashMap<String, usize>,
     sm: HashMap<String, String>,
-    bm: HashMap<u64, usize>,
+    /// Counts assistant messages, so stream block keys of one message never meet another's.
+    g: u64,
     areq: Option<(String, Value, Value)>,
     pq: VecDeque<Value>,
     dead: bool,
@@ -743,7 +743,7 @@ impl App {
     }
 
     fn subtxt(&mut self, p: &str, s: &str) {
-        let Some(i) = self.lv.as_ref().and_then(|l| l.tm.get(p).copied()) else {
+        let Some(&i) = self.keys.get(p) else {
             return;
         };
         if let Some(B::Tl(t)) = self.bs.get_mut(i) {
@@ -757,7 +757,7 @@ impl App {
     }
 
     fn subact(&mut self, p: &str, line: String) {
-        if let Some(i) = self.lv.as_ref().and_then(|l| l.tm.get(p).copied())
+        if let Some(&i) = self.keys.get(p)
             && let Some(B::Tl(t)) = self.bs.get_mut(i)
         {
             t.body.push(Ln::P(one(&line, 200)));
@@ -1065,6 +1065,75 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
             ))
         }
         ("system", "session_title_changed") => Ev::Title(one(&sv(&e, "title"), 80)),
+        ("stream_event", _) => {
+            let ev = &e["event"];
+            let idx = ev["index"].as_u64().unwrap_or(0);
+            let key = |g: u64| format!("m{g}b{idx}");
+            return Ok(match ev["type"].as_str().unwrap_or("") {
+                "message_start" => {
+                    l.g += 1;
+                    vec![Ev::Stream { start: true }]
+                }
+                "content_block_start" => {
+                    let cb = &ev["content_block"];
+                    let open = match cb["type"].as_str().unwrap_or("") {
+                        "text" => Some(Ev::Open {
+                            key: key(l.g),
+                            think: false,
+                        }),
+                        "thinking" | "redacted_thinking" => Some(Ev::Open {
+                            key: key(l.g),
+                            think: true,
+                        }),
+                        "tool_use" => Some(Ev::Put {
+                            key: sv(cb, "id"),
+                            tool: mk(&sv(cb, "name"), &json!({})),
+                        }),
+                        _ => None,
+                    };
+                    std::iter::once(Ev::Stream { start: false })
+                        .chain(open)
+                        .collect()
+                }
+                "content_block_delta" => {
+                    let d = &ev["delta"];
+                    let text = match d["type"].as_str().unwrap_or("") {
+                        "text_delta" => sv(d, "text"),
+                        "thinking_delta" => sv(d, "thinking"),
+                        _ => String::new(),
+                    };
+                    let mut v = vec![Ev::Stream { start: false }];
+                    if !text.is_empty() {
+                        v.push(Ev::Append {
+                            key: key(l.g),
+                            text,
+                        });
+                    }
+                    v
+                }
+                "content_block_stop" => {
+                    vec![Ev::Stream { start: false }, Ev::Close { key: key(l.g) }]
+                }
+                _ => vec![Ev::Stream { start: false }],
+            });
+        }
+        ("assistant", _) if e["local_command_outcome"]["kind"] != "unavailable_headless" => {
+            let mut v = vec![];
+            // the model that really answered; keeps the name on screen true whatever changed it
+            let m = sv(&e["message"], "model");
+            if m.starts_with("claude-") {
+                if let Some(i) = MID_ALL.iter().position(|x| m.starts_with(x.0)) {
+                    v.push(Ev::ModelIx(i));
+                }
+                v.push(Ev::Model(mnm(&m)));
+            }
+            for c in e["message"]["content"].as_array().into_iter().flatten() {
+                if c["type"] == "tool_use" {
+                    v.extend(tool_use(c));
+                }
+            }
+            return Ok(v);
+        }
         ("result", _) => {
             l.ctrl("get", json!({"subtype": "get_settings"}));
             let tot = e["total_cost_usd"].as_f64().unwrap_or(0.0);
@@ -1391,9 +1460,8 @@ impl App {
             rx,
             ch,
             rid: 0,
-            tm: HashMap::new(),
             sm: HashMap::new(),
-            bm: HashMap::new(),
+            g: 0,
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -2742,17 +2810,14 @@ impl App {
             .map(|t| t.tool.clone())
             .collect();
         let tu = self
-            .lv
-            .as_ref()
-            .and_then(|l| {
-                l.tm.iter()
-                    .filter(|(k, i)| {
-                        !used.contains(k)
-                            && matches!(self.bs.get(**i), Some(B::Tl(t)) if t.nm == "code agent" && t.st == St::Run)
-                    })
-                    .max_by_key(|(_, i)| **i)
-                    .map(|(k, _)| k.clone())
+            .keys
+            .iter()
+            .filter(|(k, i)| {
+                !used.contains(k)
+                    && matches!(self.bs.get(**i), Some(B::Tl(t)) if t.nm == "code agent" && t.st == St::Run)
             })
+            .max_by_key(|(_, i)| **i)
+            .map(|(k, _)| k.clone())
             .unwrap_or_default();
         let tid = format!("cm-{rid}");
         self.tasks.push(Task {
@@ -2925,8 +2990,8 @@ impl App {
                             std::path::Path::new(&format!("{}/{sid}.jsonl", pdir(&cwd))).exists();
                         if ok && !ld.is_empty() && self.bs.len() == lb {
                             self.bs.clear();
+                            self.keys.clear();
                             if let Some(l) = &mut self.lv {
-                                l.tm.clear();
                                 l.uid.clear();
                             }
                             self.load(&sid, &cwd);
@@ -3100,10 +3165,6 @@ impl App {
                 }
                 _ => {}
             },
-            "stream_event" => {
-                self.retry = None;
-                self.se(&e["event"])
-            }
             "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
                 let tb = self.tb;
                 let c = self
@@ -3118,25 +3179,6 @@ impl App {
                 if let Some(c) = c {
                     learn_tty(c.split(' ').next().unwrap_or(""));
                     self.ext = Some(c);
-                }
-            }
-            "assistant" => {
-                // the model that really answered; keeps the name on screen true whatever changed it
-                let m = sv(&e["message"], "model");
-                if e["parent_tool_use_id"].is_null() && m.starts_with("claude-") {
-                    if let Some(i) = MID_ALL.iter().position(|x| m.starts_with(x.0)) {
-                        self.model = i;
-                    }
-                    self.mname = mnm(&m);
-                }
-                for c in e["message"]["content"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    if c["type"] == "tool_use" {
-                        self.tuse(&c);
-                    }
                 }
             }
             "user" => {
@@ -3176,7 +3218,7 @@ impl App {
                 if let Some(a) = e["message"]["content"].as_array() {
                     for c in a.clone() {
                         if c["type"] == "tool_result" {
-                            self.tres(&c, &e["tool_use_result"]);
+                            self.apply(tool_result(&c, &e["tool_use_result"]));
                         }
                     }
                 }
@@ -3545,7 +3587,7 @@ impl App {
                     Value::Array(a) => {
                         for x in a.clone() {
                             match x["type"].as_str().unwrap_or("") {
-                                "tool_result" => self.tres(&x, &o["toolUseResult"]),
+                                "tool_result" => self.apply(tool_result(&x, &o["toolUseResult"])),
                                 "text" if sv(&x, "text").starts_with("[Request interrupted") => {
                                     self.bs.push(B::Sys("interrupted".into()))
                                 }
@@ -3562,7 +3604,11 @@ impl App {
                     for x in c.as_array().cloned().unwrap_or_default() {
                         match x["type"].as_str().unwrap_or("") {
                             "text" => self.bs.push(B::T(sv(&x, "text"))),
-                            "tool_use" => self.tuse(&x),
+                            "tool_use" => {
+                                for ev in tool_use(&x) {
+                                    self.apply(ev);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -3660,9 +3706,8 @@ impl App {
             rx,
             ch,
             rid: 0,
-            tm: HashMap::new(),
             sm: HashMap::new(),
-            bm: HashMap::new(),
+            g: 0,
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -3684,6 +3729,7 @@ impl App {
         });
         self.tb = 0;
         self.w0 = -1.0;
+        self.keys.clear();
         self.bs.truncate(i);
         self.ask = None;
         self.qa = None;
@@ -3694,200 +3740,126 @@ impl App {
         self.ctrl("init", init());
         self.toast("rewound");
     }
+}
 
-    fn se(&mut self, ev: &Value) {
-        let idx = ev["index"].as_u64().unwrap_or(0);
-        match ev["type"].as_str().unwrap_or("") {
-            "message_start" => {
-                if let Some(l) = &mut self.lv {
-                    l.bm.clear();
-                }
-                self.busy = true;
-            }
-            "content_block_start" => {
-                let cb = &ev["content_block"];
-                let b = match cb["type"].as_str().unwrap_or("") {
-                    "text" => B::T(String::new()),
-                    "thinking" | "redacted_thinking" => B::Th(String::new()),
-                    "tool_use" => {
-                        let mut t = mk(&sv(cb, "name"), &json!({}));
-                        t.t0 = self.t.max(1);
-                        let id = sv(cb, "id");
-                        self.bs.push(B::Tl(t));
-                        let i = self.bs.len() - 1;
-                        if let Some(l) = &mut self.lv {
-                            l.tm.insert(id, i);
-                            l.bm.insert(idx, i);
-                        }
-                        return;
-                    }
-                    _ => return,
+/// Engine events for tool_use block `c`: the todo list for TodoWrite, then the call itself.
+fn tool_use(c: &Value) -> Vec<Ev> {
+    let name = sv(c, "name");
+    let mut t = mk(&name, &c["input"]);
+    let mut v = vec![];
+    if name == "TodoWrite"
+        && let Some(ts) = c["input"]["todos"].as_array()
+    {
+        let todo: Vec<(u8, String)> = ts
+            .iter()
+            .map(|x| {
+                let s = match x["status"].as_str().unwrap_or("") {
+                    "completed" => 2,
+                    "in_progress" => 1,
+                    _ => 0,
                 };
-                self.bs.push(b);
-                let i = self.bs.len() - 1;
-                self.sb = Some(i);
-                if let Some(l) = &mut self.lv {
-                    l.bm.insert(idx, i);
-                }
-            }
-            "content_block_delta" => {
-                let Some(i) = self.lv.as_ref().and_then(|l| l.bm.get(&idx).copied()) else {
-                    return;
-                };
-                let d = &ev["delta"];
-                let add = match d["type"].as_str().unwrap_or("") {
-                    "text_delta" => sv(d, "text"),
-                    "thinking_delta" => sv(d, "thinking"),
-                    _ => return,
-                };
-                if let Some(B::T(s) | B::Th(s)) = self.bs.get_mut(i) {
-                    s.push_str(&add);
-                }
-            }
-            "content_block_stop" => {
-                let i = self.lv.as_ref().and_then(|l| l.bm.get(&idx).copied());
-                if i.is_some() && self.sb == i {
-                    self.sb = None;
-                }
-            }
-            _ => {}
-        }
+                (s, sv(x, "content"))
+            })
+            .collect();
+        t.a = format!("{} items", todo.len());
+        v.push(Ev::Todo(todo));
     }
+    v.push(Ev::Put {
+        key: sv(c, "id"),
+        tool: t,
+    });
+    v
+}
 
-    fn tuse(&mut self, c: &Value) {
-        let id = sv(c, "id");
-        let name = sv(c, "name");
-        let mut t = mk(&name, &c["input"]);
-        if name == "TodoWrite"
-            && let Some(ts) = c["input"]["todos"].as_array()
-        {
-            self.todo = ts
-                .iter()
-                .map(|x| {
-                    let s = match x["status"].as_str().unwrap_or("") {
-                        "completed" => 2,
-                        "in_progress" => 1,
-                        _ => 0,
-                    };
-                    (s, sv(x, "content"))
-                })
-                .collect();
-            t.a = format!("{} items", self.todo.len());
-        }
-        let ex = self.lv.as_ref().and_then(|l| l.tm.get(&id).copied());
-        match ex {
-            Some(i) => {
-                if let Some(B::Tl(o)) = self.bs.get_mut(i) {
-                    t.t0 = o.t0;
-                    t.st = o.st;
-                    t.t1 = o.t1;
-                    if o.st != St::Run {
-                        t.sum = o.sum.clone();
-                        if t.k != Tk::Edit {
-                            t.body = o.body.clone();
-                        }
-                    }
-                    *o = t;
-                }
-            }
-            None => {
-                t.t0 = self.t.max(1);
-                self.bs.push(B::Tl(t));
-                let i = self.bs.len() - 1;
-                if let Some(l) = &mut self.lv {
-                    l.tm.insert(id, i);
-                }
-            }
-        }
+/// The engine event that fills in the call of tool_result block `c` with metadata `m`.
+fn tool_result(c: &Value, m: &Value) -> Ev {
+    let (c, m) = (c.clone(), m.clone());
+    Ev::Fill {
+        key: sv(&c, "tool_use_id"),
+        f: Box::new(move |t, now| fin(t, &c, &m, now)),
     }
+}
 
-    fn tres(&mut self, c: &Value, m: &Value) {
-        let id = sv(c, "tool_use_id");
-        let Some(i) = self.lv.as_ref().and_then(|l| l.tm.get(&id).copied()) else {
-            return;
-        };
-        let err = c["is_error"] == true;
-        let txt = rtext(c);
-        let now = self.t.max(1);
-        if let Some(B::Tl(t)) = self.bs.get_mut(i) {
-            t.t1 = now;
-            if t.t0 == 0 {
-                t.t0 = now;
-            }
-            let ls: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
-            if err {
-                t.st = St::Err;
-                t.sum = one(ls.first().copied().unwrap_or("error"), 48);
-                t.body = ls.iter().take(8).map(|l| Ln::P(one(l, 200))).collect();
+/// Fills in tool call `t` from tool result `c` with metadata `m`.
+fn fin(t: &mut Tool, c: &Value, m: &Value, now: u64) {
+    let err = c["is_error"] == true;
+    let txt = rtext(c);
+    t.t1 = now;
+    if t.t0 == 0 {
+        t.t0 = now;
+    }
+    let ls: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    if err {
+        t.st = St::Err;
+        t.sum = one(ls.first().copied().unwrap_or("error"), 48);
+        t.body = ls.iter().take(8).map(|l| Ln::P(one(l, 200))).collect();
+        return;
+    }
+    t.st = St::Ok;
+    match t.k {
+        Tk::Edit => {}
+        Tk::Task => {
+            if m["status"] == "async_launched" {
+                t.sum = "background".into();
                 return;
             }
-            t.st = St::Ok;
-            match t.k {
-                Tk::Edit => {}
-                Tk::Task => {
-                    if m["status"] == "async_launched" {
-                        t.sum = "background".into();
-                        return;
-                    }
-                    let n = m["totalToolUseCount"]
-                        .as_u64()
-                        .unwrap_or(t.body.iter().filter(|x| matches!(x, Ln::P(_))).count() as u64);
-                    let mut s = vec![];
-                    if n > 0 {
-                        s.push(if n == 1 {
-                            "1 tool".to_string()
-                        } else {
-                            format!("{n} tools")
-                        });
-                    }
-                    if let Some(k) = m["totalTokens"].as_u64() {
-                        s.push(format!("{:.1}k tok", k as f32 / 1000.0));
-                    }
-                    let ms = m["totalDurationMs"].as_u64().unwrap_or(if t.t1 > t.t0 {
-                        (t.t1 - t.t0) * 33
-                    } else {
-                        0
-                    });
-                    if ms > 0 {
-                        let sc = ms / 1000;
-                        s.push(if sc >= 60 {
-                            format!("{}m {}s", sc / 60, sc % 60)
-                        } else {
-                            format!("{sc}s")
-                        });
-                    }
-                    t.sum = if s.is_empty() {
-                        "done".into()
-                    } else {
-                        s.join(" · ")
-                    };
-                }
-                Tk::Read => t.sum = rsum(c, m, &txt),
-                Tk::Grep => t.sum = gsum(m, &ls),
-                Tk::Bash => {
-                    t.sum = match ls.last() {
-                        Some(l) if !l.starts_with('(') => one(l, 48),
-                        _ => "ok".into(),
-                    };
-                    t.body = ls
-                        .iter()
-                        .rev()
-                        .take(400)
-                        .rev()
-                        .map(|l| Ln::P(one(l, 200)))
-                        .collect();
-                }
-                _ => {
-                    t.sum = if hasimg(c) {
-                        "image".into()
-                    } else if ls.is_empty() {
-                        "done".into()
-                    } else {
-                        nof(ls.len(), "line")
-                    };
-                    t.body = ls.iter().take(12).map(|l| Ln::P(one(l, 200))).collect();
-                }
+            let n = m["totalToolUseCount"]
+                .as_u64()
+                .unwrap_or(t.body.iter().filter(|x| matches!(x, Ln::P(_))).count() as u64);
+            let mut s = vec![];
+            if n > 0 {
+                s.push(if n == 1 {
+                    "1 tool".to_string()
+                } else {
+                    format!("{n} tools")
+                });
             }
+            if let Some(k) = m["totalTokens"].as_u64() {
+                s.push(format!("{:.1}k tok", k as f32 / 1000.0));
+            }
+            let ms = m["totalDurationMs"].as_u64().unwrap_or(if t.t1 > t.t0 {
+                (t.t1 - t.t0) * 33
+            } else {
+                0
+            });
+            if ms > 0 {
+                let sc = ms / 1000;
+                s.push(if sc >= 60 {
+                    format!("{}m {}s", sc / 60, sc % 60)
+                } else {
+                    format!("{sc}s")
+                });
+            }
+            t.sum = if s.is_empty() {
+                "done".into()
+            } else {
+                s.join(" · ")
+            };
+        }
+        Tk::Read => t.sum = rsum(c, m, &txt),
+        Tk::Grep => t.sum = gsum(m, &ls),
+        Tk::Bash => {
+            t.sum = match ls.last() {
+                Some(l) if !l.starts_with('(') => one(l, 48),
+                _ => "ok".into(),
+            };
+            t.body = ls
+                .iter()
+                .rev()
+                .take(400)
+                .rev()
+                .map(|l| Ln::P(one(l, 200)))
+                .collect();
+        }
+        _ => {
+            t.sum = if hasimg(c) {
+                "image".into()
+            } else if ls.is_empty() {
+                "done".into()
+            } else {
+                nof(ls.len(), "line")
+            };
+            t.body = ls.iter().take(12).map(|l| Ln::P(one(l, 200))).collect();
         }
     }
 }
@@ -4115,9 +4087,8 @@ mod queue_tests {
             rx,
             ch,
             rid: 0,
-            tm: HashMap::new(),
             sm: HashMap::new(),
-            bm: HashMap::new(),
+            g: 0,
             areq: None,
             pq: VecDeque::new(),
             dead: false,
