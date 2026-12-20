@@ -1247,11 +1247,7 @@ impl App {
         {
             self.toast = None;
         }
-        if self.claude() {
-            self.pump();
-            return;
-        }
-        if self.is_engine() {
+        if self.en.is_some() {
             self.epump();
             return;
         }

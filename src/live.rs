@@ -40,6 +40,19 @@ pub(crate) struct Lv {
     cre: bool,
 }
 
+/// A raw event from one of Claude's sources, handed to [`App::claude_ev`].
+pub(crate) enum ClaudeEv {
+    /// A line of the main session's stream.
+    Line(Value),
+    /// A line of the `/btw` side session's stream.
+    Btw(Value),
+    /// An event of a code agent run: task id, tool calls so far, event.
+    Agent(String, u64, crate::cm::Ev),
+    /// An event of the Code Mode session.
+    #[cfg(unix)]
+    Code(crate::cm::Se),
+}
+
 /// The Claude state in engine slot `en`, when Claude is the engine.
 pub(crate) fn cl(en: &mut Option<Box<dyn Engine>>) -> Option<&mut Lv> {
     en.as_mut().and_then(|e| e.claude())
@@ -66,7 +79,24 @@ impl Engine for Lv {
     }
 
     fn poll(&mut self) -> Vec<Ev> {
-        vec![]
+        let mut v: Vec<Ev> = self
+            .rx
+            .try_iter()
+            .map(|e| Ev::Claude(ClaudeEv::Line(e)))
+            .collect();
+        if let Some(r) = &self.brx {
+            v.extend(r.try_iter().map(|e| Ev::Claude(ClaudeEv::Btw(e))));
+        }
+        for c in &mut self.cms {
+            for e in c.run.poll() {
+                v.push(Ev::Claude(ClaudeEv::Agent(c.tid.clone(), c.run.tools, e)));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(c) = &mut self.cs {
+            v.extend(c.poll().into_iter().map(|e| Ev::Claude(ClaudeEv::Code(e))));
+        }
+        v
     }
 
     fn ingest(&mut self, _e: Value) -> Vec<Ev> {
@@ -2623,24 +2653,15 @@ impl App {
         self.lnext();
     }
 
-    pub(crate) fn pump(&mut self) {
-        let evs: Vec<Value> = match clr(&self.en) {
-            Some(l) => l.rx.try_iter().collect(),
-            None => return,
-        };
-        for e in evs {
-            self.ev(e);
+    /// Handles one raw event Claude's [`Engine::poll`] picked up, in the order it was read.
+    pub(crate) fn claude_ev(&mut self, x: ClaudeEv) {
+        match x {
+            ClaudeEv::Line(e) => self.ev(e),
+            ClaudeEv::Btw(e) => self.bev(e),
+            ClaudeEv::Agent(tid, n, e) => self.cmev(tid, n, e),
+            #[cfg(unix)]
+            ClaudeEv::Code(e) => self.csev(e),
         }
-        let bev: Vec<Value> = match clr(&self.en).and_then(|l| l.brx.as_ref()) {
-            Some(r) => r.try_iter().collect(),
-            None => vec![],
-        };
-        for e in bev {
-            self.bev(e);
-        }
-        self.cmpoll();
-        #[cfg(unix)]
-        self.cspoll();
     }
 
     #[cfg(unix)]
@@ -2730,61 +2751,48 @@ impl App {
         }
     }
 
-    #[cfg(unix)]
-    fn cspoll(&mut self) {
-        let evs = match cl(&mut self.en).and_then(|l| l.cs.as_mut()) {
-            Some(c) => c.poll(),
-            None => return,
-        };
-        for e in evs {
-            self.csev(e);
-        }
-    }
-
     /// Shows one event of the Code Mode session.
     #[cfg(unix)]
     fn csev(&mut self, e: crate::cm::Se) {
-        {
-            match e {
-                crate::cm::Se::Ev(v) => {
-                    if v["type"] == "assistant" {
-                        for c in v["message"]["content"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default()
-                        {
-                            match c["type"].as_str().unwrap_or("") {
-                                "text" if !sv(&c, "text").trim().is_empty() => {
-                                    self.bs.push(B::T(sv(&c, "text")))
-                                }
-                                "thinking" if !sv(&c, "thinking").trim().is_empty() => {
-                                    self.bs.push(B::Th(sv(&c, "thinking")))
-                                }
-                                _ => {}
+        match e {
+            crate::cm::Se::Ev(v) => {
+                if v["type"] == "assistant" {
+                    for c in v["message"]["content"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                    {
+                        match c["type"].as_str().unwrap_or("") {
+                            "text" if !sv(&c, "text").trim().is_empty() => {
+                                self.bs.push(B::T(sv(&c, "text")))
                             }
+                            "thinking" if !sv(&c, "thinking").trim().is_empty() => {
+                                self.bs.push(B::Th(sv(&c, "thinking")))
+                            }
+                            _ => {}
                         }
                     }
-                    self.ev(v);
                 }
-                crate::cm::Se::Done(mut v) => {
-                    v["type"] = "result".into();
-                    v["result"] = "".into();
-                    self.ev(v);
+                self.ev(v);
+            }
+            crate::cm::Se::Done(mut v) => {
+                v["type"] = "result".into();
+                v["result"] = "".into();
+                self.ev(v);
+            }
+            crate::cm::Se::Out(t) => self
+                .bs
+                .push(B::T(format!("```\n{}\n```", t.replace("```", "'''")))),
+            crate::cm::Se::Ask(t) => self.bs.push(B::Sys(format!(
+                "code mode is asking for permission, answer with the option number or n:\n{t}"
+            ))),
+            crate::cm::Se::Fail(m) => {
+                if let Some(l) = cl(&mut self.en) {
+                    l.cs = None;
                 }
-                crate::cm::Se::Out(t) => self
-                    .bs
-                    .push(B::T(format!("```\n{}\n```", t.replace("```", "'''")))),
-                crate::cm::Se::Ask(t) => self.bs.push(B::Sys(format!(
-                    "code mode is asking for permission, answer with the option number or n:\n{t}"
-                ))),
-                crate::cm::Se::Fail(m) => {
-                    if let Some(l) = cl(&mut self.en) {
-                        l.cs = None;
-                    }
-                    self.busy = false;
-                    self.sb = None;
-                    self.bs.push(B::Sys(m));
-                }
+                self.busy = false;
+                self.sb = None;
+                self.bs.push(B::Sys(m));
             }
         }
     }
@@ -3056,42 +3064,33 @@ impl App {
         }
     }
 
-    fn cmpoll(&mut self) {
-        let mut evs = vec![];
-        if let Some(l) = cl(&mut self.en) {
-            for c in &mut l.cms {
-                for e in c.run.poll() {
-                    evs.push((c.tid.clone(), c.run.tools, e));
-                }
-            }
+    /// Shows event `e` of code agent run `tid`, which has made `n` tool calls so far.
+    fn cmev(&mut self, tid: String, n: u64, e: crate::cm::Ev) {
+        let tu = self
+            .tasks
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.tool.clone())
+            .unwrap_or_default();
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == tid) {
+            t.tools = n;
         }
-        for (tid, n, e) in evs {
-            let tu = self
-                .tasks
-                .iter()
-                .find(|t| t.id == tid)
-                .map(|t| t.tool.clone())
-                .unwrap_or_default();
-            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == tid) {
-                t.tools = n;
-            }
-            match e {
-                crate::cm::Ev::Act(a) => {
-                    if tu.is_empty() {
-                        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == tid) {
-                            t.acts.push(one(&a, 200));
-                            if t.acts.len() > 50 {
-                                t.acts.remove(0);
-                            }
-                            t.last = one(&a, 200);
+        match e {
+            crate::cm::Ev::Act(a) => {
+                if tu.is_empty() {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == tid) {
+                        t.acts.push(one(&a, 200));
+                        if t.acts.len() > 50 {
+                            t.acts.remove(0);
                         }
-                    } else {
-                        self.subact(&tu, a);
+                        t.last = one(&a, 200);
                     }
+                } else {
+                    self.subact(&tu, a);
                 }
-                crate::cm::Ev::Done(x) => self.cmend(&tid, x, /* err = */ false),
-                crate::cm::Ev::Fail(x) => self.cmend(&tid, x, /* err = */ true),
             }
+            crate::cm::Ev::Done(x) => self.cmend(&tid, x, /* err = */ false),
+            crate::cm::Ev::Fail(x) => self.cmend(&tid, x, /* err = */ true),
         }
     }
 

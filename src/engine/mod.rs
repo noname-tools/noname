@@ -117,6 +117,8 @@ pub(crate) enum Ev {
         id: String,
         f: Box<dyn FnOnce(&mut crate::Task, u64) + Send>,
     },
+    /// A raw event from Claude, handled by Claude's own code in `App`.
+    Claude(crate::live::ClaudeEv),
     /// Index of the running model in the model list.
     ModelIx(usize),
     /// What a turn cost: seconds, new and cached tokens, dollars where known.
@@ -648,6 +650,7 @@ impl App {
                 }
             }
             Ev::ModelIx(i) => self.model = i,
+            Ev::Claude(x) => self.claude_ev(x),
             Ev::HookStart { id, event } => {
                 self.hooks.retain(|h| h.0 != id);
                 self.hooks.push((id, event, self.t));
