@@ -359,6 +359,7 @@ mod tests {
             imgs: &[],
             mode: 0,
             t: 0,
+            effort: "",
         };
         assert!(c.send(&p).unwrap_err().contains("not found"));
         c.p.0.borrow().last().cloned().unwrap_or_default()

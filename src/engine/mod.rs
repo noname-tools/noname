@@ -15,6 +15,12 @@ use serde_json::Value;
 
 use crate::{App, B, Ln, St, Tk, Tool};
 
+/// A change to a tool call block, applied at the given tick.
+pub(crate) type Fill = Box<dyn FnOnce(&mut Tool, u64) + Send>;
+
+/// A change to a background task, applied at the given tick.
+pub(crate) type TaskFill = Box<dyn FnOnce(&mut crate::Task, u64) + Send>;
+
 /// One prompt handed to an engine.
 pub(crate) struct Prompt<'a> {
     /// The prompt text with `@` mentions expanded.
@@ -25,6 +31,15 @@ pub(crate) struct Prompt<'a> {
     pub(crate) mode: usize,
     /// Current tick, which makes temporary file names unique.
     pub(crate) t: u64,
+    /// Effort chosen in noname, or "" for the engine's default.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "only Code Mode reads it, and Code Mode needs a Unix terminal"
+        )
+    )]
+    pub(crate) effort: &'a str,
 }
 
 /// A tool call as an engine reports it; the same `key` updates the same block.
@@ -98,10 +113,7 @@ pub(crate) enum Ev {
     /// A tool call under `key`; an update keeps the timing, and the result once it is in.
     Put { key: String, tool: Tool },
     /// Fills in the tool call under `key`, for example with its result, at the given tick.
-    Fill {
-        key: String,
-        f: Box<dyn FnOnce(&mut Tool, u64) + Send>,
-    },
+    Fill { key: String, f: Fill },
     /// A step of the subagent run by the tool call under `key`, such as `read src/main.rs`.
     SubAct { key: String, line: String },
     /// Text the subagent under `key` wrote.
@@ -113,10 +125,7 @@ pub(crate) enum Ev {
     /// A background task started, or started again.
     TaskStart(crate::Task),
     /// Updates the background task `id` at the given tick.
-    TaskEdit {
-        id: String,
-        f: Box<dyn FnOnce(&mut crate::Task, u64) + Send>,
-    },
+    TaskEdit { id: String, f: TaskFill },
     /// A raw event from Claude, handled by Claude's own code in `App`.
     Claude(crate::live::ClaudeEv),
     /// Index of the running model in the model list.
@@ -177,6 +186,20 @@ pub(crate) trait Engine {
     /// to show right away, such as questions that waited for this one.
     fn answer(&mut self, _c: char) -> Vec<Ev> {
         vec![]
+    }
+    /// Whether the engine takes a new prompt while a turn runs; such an engine may still fill
+    /// blocks of earlier prompts, so their keys stay.
+    fn queues(&self) -> bool {
+        false
+    }
+    /// Whether the engine can take a prompt now; `false` means it has to be restarted first.
+    fn alive(&mut self) -> bool {
+        true
+    }
+    /// Hands typed text to a question the engine waits on in its own interface instead of
+    /// starting a turn; returns the line to show, or `None` when nothing waits.
+    fn reply(&mut self, _s: &str) -> Option<String> {
+        None
     }
     /// Environment folders whose `.claude/skills` this session may use.
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>);
@@ -376,13 +399,28 @@ impl App {
     }
 
     pub(crate) fn esubmit(&mut self, s: String) {
-        if self.busy {
+        let Some(e) = &mut self.en else { return };
+        if let Some(m) = e.reply(&s) {
+            self.bs.push(B::Sys(m));
+            return;
+        }
+        let queues = e.queues();
+        if self.busy && !queues {
             self.toast(format!("{} is busy", self.eng()));
             return;
         }
-        self.t0 = self.t;
+        if !self.revive() {
+            return;
+        }
+        let was = self.busy;
+        if !was {
+            self.t0 = self.t;
+        }
         self.bs.push(B::U(s.clone(), self.clock()));
+        self.tb = self.bs.len();
+        self.w0 = self.d7;
         self.busy = true;
+        self.sb = None;
         let imgs: Vec<(&'static str, Vec<u8>)> = self
             .content(&s)
             .unwrap_or_default()
@@ -390,16 +428,20 @@ impl App {
             .map(|(m, b)| (m, b.to_vec()))
             .collect();
         let text = self.expand(&s);
+        let effort = self.effs.clone();
         let p = Prompt {
             text: &text,
             imgs: &imgs,
             mode: self.mode,
             t: self.t,
+            effort: &effort,
         };
         let Some(e) = &mut self.en else { return };
-        self.keys.clear();
+        if !queues {
+            self.keys.clear();
+        }
         if let Err(m) = e.send(&p) {
-            self.busy = false;
+            self.busy = was;
             self.bs.push(B::Sys(m));
         }
     }

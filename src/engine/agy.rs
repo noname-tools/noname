@@ -385,6 +385,7 @@ mod tests {
             imgs: &[],
             mode,
             t: 0,
+            effort: "",
         })
     }
 

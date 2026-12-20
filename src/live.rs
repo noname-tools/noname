@@ -74,8 +74,54 @@ impl Engine for Lv {
         String::new()
     }
 
-    fn send(&mut self, _p: &Prompt) -> Result<(), String> {
-        Err("claude takes messages through App::lsubmit".into())
+    fn send(&mut self, p: &Prompt) -> Result<(), String> {
+        #[cfg(unix)]
+        if codemode() {
+            let txt = if p.imgs.is_empty() {
+                p.text.to_string()
+            } else {
+                noimg(p.text)
+            };
+            return self.code_send(&txt, p.imgs, p.mode, p.effort);
+        }
+        let c = if p.imgs.is_empty() {
+            Value::String(p.text.to_string())
+        } else {
+            let mut c: Vec<Value> = p.imgs.iter().map(|(m, b)| json!({"type": "image", "source": {"type": "base64", "media_type": m, "data": crate::img::b64(b)}})).collect();
+            c.push(json!({"type": "text", "text": p.text}));
+            Value::Array(c)
+        };
+        Lv::send(
+            self,
+            &json!({"type": "user", "message": {"role": "user", "content": c}}),
+        );
+        Ok(())
+    }
+
+    fn queues(&self) -> bool {
+        true
+    }
+
+    fn alive(&mut self) -> bool {
+        #[cfg(unix)]
+        if codemode() {
+            return true;
+        }
+        !(self.dead || exited(&mut self.ch))
+    }
+
+    fn reply(&mut self, s: &str) -> Option<String> {
+        #[cfg(unix)]
+        if codemode()
+            && let Some(c) = self.cs.as_mut()
+            && c.ask
+        {
+            c.key(s);
+            return Some(format!("answered  {}", s.trim()));
+        }
+        #[cfg(not(unix))]
+        let _ = s;
+        None
     }
 
     fn poll(&mut self) -> Vec<Ev> {
@@ -170,6 +216,51 @@ impl Engine for Lv {
 }
 
 impl Lv {
+    /// Sends `txt` to the Code Mode session, starting it (or a fresh one after a mode change)
+    /// with permission mode `mode` and effort `effort` when none runs.
+    #[cfg(unix)]
+    fn code_send(
+        &mut self,
+        txt: &str,
+        im: &[(&'static str, Vec<u8>)],
+        mode: usize,
+        effort: &str,
+    ) -> Result<(), String> {
+        let im: Vec<(&str, &[u8])> = im.iter().map(|(m, b)| (*m, b.as_slice())).collect();
+        if self.cre && self.cs.as_ref().is_some_and(|c| !c.busy) {
+            self.cs = None;
+        }
+        if let Some(c) = &mut self.cs {
+            c.send(txt, &im);
+            return Ok(());
+        }
+        self.cre = false;
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut f: Vec<String> = vec!["--permission-mode".into(), PM[mode].into()];
+        if let Some(v) = fval(&self.args, &["--model"]).filter(|v| !v.is_empty()) {
+            f.extend(["--model".into(), v]);
+        }
+        let ef = Some(effort.to_string())
+            .filter(|v| EFF.contains(&v.as_str()))
+            .or_else(|| fval(&self.args, &["--effort"]).filter(|v| !v.is_empty()));
+        if let Some(v) = ef {
+            f.extend(["--effort".into(), v]);
+        }
+        let old = Some(self.sid.clone()).filter(|x| {
+            !x.is_empty() && std::path::Path::new(&format!("{}/{x}.jsonl", pdir(&cwd))).exists()
+        });
+        match crate::cm::Sess::start(old.as_deref(), &f, &cwd, txt, &im) {
+            Ok(c) => {
+                self.sid = c.id.clone();
+                self.cs = Some(c);
+                Ok(())
+            }
+            Err(e) => Err(format!("code mode could not start: {e}")),
+        }
+    }
+
     /// Writes one line to Claude's stdin.
     fn send(&mut self, v: &Value) {
         let _ = writeln!(self.inp, "{v}");
@@ -2008,34 +2099,6 @@ impl App {
         }
     }
 
-    pub(crate) fn lsubmit(&mut self, s: String) {
-        #[cfg(unix)]
-        if codemode() {
-            self.kmsubmit(s);
-            return;
-        }
-        if !self.revive() {
-            return;
-        }
-        if !self.busy {
-            self.t0 = self.t;
-        }
-        self.bs.push(B::U(s.clone(), self.clock()));
-        self.tb = self.bs.len();
-        self.w0 = self.d7;
-        self.busy = true;
-        self.sb = None;
-        let c = match self.content(&s) {
-            Some(v) => {
-                let mut c: Vec<Value> = v.into_iter().map(|(m, b)| json!({"type": "image", "source": {"type": "base64", "media_type": m, "data": crate::img::b64(b)}})).collect();
-                c.push(json!({"type": "text", "text": self.expand(&s)}));
-                Value::Array(c)
-            }
-            None => Value::String(self.expand(&s)),
-        };
-        self.send(json!({"type": "user", "message": {"role": "user", "content": c}}));
-    }
-
     pub(crate) fn lcmd(&mut self, r: &str) {
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
         match c {
@@ -2561,12 +2624,9 @@ impl App {
         self.ctrl("pm", json!({"subtype": "set_permission_mode", "mode": m}));
     }
 
-    fn ldead(&mut self) -> bool {
-        cl(&mut self.en).is_some_and(|l| l.dead || exited(&mut l.ch))
-    }
-
-    fn revive(&mut self) -> bool {
-        if !self.ldead() {
+    /// Restarts the engine when it stopped; returns whether it can take a prompt now.
+    pub(crate) fn revive(&mut self) -> bool {
+        if self.en.as_mut().is_none_or(|e| e.alive()) {
             return true;
         }
         let sid = self.session_id();
@@ -2575,7 +2635,7 @@ impl App {
         } else {
             self.lresume(&sid);
         }
-        if self.ldead() {
+        if self.en.as_mut().is_some_and(|e| !e.alive()) {
             self.bs.push(B::Sys(
                 "claude is not running and could not be restarted".into(),
             ));
@@ -2651,29 +2711,6 @@ impl App {
     }
 
     #[cfg(unix)]
-    fn kmsubmit(&mut self, s: String) {
-        if let Some(c) = cl(&mut self.en).and_then(|l| l.cs.as_mut())
-            && c.ask
-        {
-            c.key(&s);
-            self.bs.push(B::Sys(format!("answered  {}", s.trim())));
-            return;
-        }
-        let im: Vec<(&'static str, Vec<u8>)> = self
-            .content(&s)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(m, b)| (m, b.to_vec()))
-            .collect();
-        let mut txt = self.expand(&s);
-        if !im.is_empty() {
-            txt = noimg(&txt);
-        }
-        self.bs.push(B::U(s, self.clock()));
-        self.cmsend(&txt, &im);
-    }
-
-    #[cfg(unix)]
     fn cmslash(&mut self, r: &str) {
         if let Some(c) = clr(&self.en).and_then(|l| l.cs.as_ref())
             && c.busy
@@ -2690,50 +2727,16 @@ impl App {
         if !self.busy {
             self.t0 = self.t;
         }
-        let im: Vec<(&str, &[u8])> = im.iter().map(|(m, b)| (*m, b.as_slice())).collect();
-        let w = self.d7;
-        let mode = PM[self.mode];
-        let effs = self.effs.clone();
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
         self.tb = self.bs.len();
-        self.w0 = w;
+        self.w0 = self.d7;
+        let (mode, effs) = (self.mode, self.effs.clone());
         let Some(l) = cl(&mut self.en) else { return };
-        if l.cre && l.cs.as_ref().is_some_and(|c| !c.busy) {
-            l.cs = None;
-        }
-        if let Some(c) = &mut l.cs {
-            c.send(txt, &im);
-            self.busy = true;
-            self.sb = None;
-            return;
-        }
-        l.cre = false;
-        let mut f: Vec<String> = vec!["--permission-mode".into(), mode.into()];
-        if let Some(v) = fval(&l.args, &["--model"]).filter(|v| !v.is_empty()) {
-            f.extend(["--model".into(), v]);
-        }
-        let ef = Some(effs)
-            .filter(|v| EFF.contains(&v.as_str()))
-            .or_else(|| fval(&l.args, &["--effort"]).filter(|v| !v.is_empty()));
-        if let Some(v) = ef {
-            f.extend(["--effort".into(), v]);
-        }
-        let old = Some(l.sid.clone()).filter(|x| {
-            !x.is_empty() && std::path::Path::new(&format!("{}/{x}.jsonl", pdir(&cwd))).exists()
-        });
-        match crate::cm::Sess::start(old.as_deref(), &f, &cwd, txt, &im) {
-            Ok(c) => {
-                l.sid = c.id.clone();
-                l.cs = Some(c);
+        match l.code_send(txt, im, mode, &effs) {
+            Ok(()) => {
                 self.busy = true;
                 self.sb = None;
             }
-            Err(e) => {
-                self.bs
-                    .push(B::Sys(format!("code mode could not start: {e}")));
-            }
+            Err(m) => self.bs.push(B::Sys(m)),
         }
     }
 
@@ -3133,54 +3136,50 @@ impl App {
     fn lev(&mut self, e: Value) {
         let ty = e["type"].as_str().unwrap_or("").to_string();
         match ty.as_str() {
-            "system" => match e["subtype"].as_str().unwrap_or("") {
-                "init" => {
-                    let sid = sv(&e, "session_id");
-                    let cwd = sv(&e, "cwd");
-                    let (rs, ld, lb) = clr(&self.en)
-                        .map(|l| {
-                            (
-                                resumes(&l.args) && !l.args.iter().any(|x| x == "--fork-session"),
-                                l.ld.clone(),
-                                l.lb,
-                            )
-                        })
-                        .unwrap_or_default();
-                    if let Some(l) = cl(&mut self.en) {
-                        l.sid = sid.clone();
-                    }
-                    if !self.proj.is_empty() {
-                        crate::proj::save_session(&sid, &self.proj);
-                    }
-                    if rs && !sid.is_empty() && ld != sid {
-                        let ok =
-                            std::path::Path::new(&format!("{}/{sid}.jsonl", pdir(&cwd))).exists();
-                        if ok && !ld.is_empty() && self.bs.len() == lb {
-                            self.bs.clear();
-                            self.keys.clear();
-                            if let Some(l) = cl(&mut self.en) {
-                                l.uid.clear();
-                            }
-                            self.load(&sid, &cwd);
-                        } else if ok && ld.is_empty() {
-                            self.load(&sid, &cwd);
+            "system" if e["subtype"] == "init" => {
+                let sid = sv(&e, "session_id");
+                let cwd = sv(&e, "cwd");
+                let (rs, ld, lb) = clr(&self.en)
+                    .map(|l| {
+                        (
+                            resumes(&l.args) && !l.args.iter().any(|x| x == "--fork-session"),
+                            l.ld.clone(),
+                            l.lb,
+                        )
+                    })
+                    .unwrap_or_default();
+                if let Some(l) = cl(&mut self.en) {
+                    l.sid = sid.clone();
+                }
+                if !self.proj.is_empty() {
+                    crate::proj::save_session(&sid, &self.proj);
+                }
+                if rs && !sid.is_empty() && ld != sid {
+                    let ok = std::path::Path::new(&format!("{}/{sid}.jsonl", pdir(&cwd))).exists();
+                    if ok && !ld.is_empty() && self.bs.len() == lb {
+                        self.bs.clear();
+                        self.keys.clear();
+                        if let Some(l) = cl(&mut self.en) {
+                            l.uid.clear();
                         }
-                    }
-                    if let Some(l) = cl(&mut self.en) {
-                        l.ld = sid.clone();
-                    }
-                    let m = sv(&e, "model");
-                    if let Some(i) = MID_ALL.iter().position(|x| m.starts_with(x.0)) {
-                        self.model = i;
-                    }
-                    self.mname = mnm(&m);
-                    let pm = sv(&e, "permissionMode");
-                    if let Some(i) = PM.iter().position(|x| *x == pm) {
-                        self.mode = i;
+                        self.load(&sid, &cwd);
+                    } else if ok && ld.is_empty() {
+                        self.load(&sid, &cwd);
                     }
                 }
-                _ => {}
-            },
+                if let Some(l) = cl(&mut self.en) {
+                    l.ld = sid.clone();
+                }
+                let m = sv(&e, "model");
+                if let Some(i) = MID_ALL.iter().position(|x| m.starts_with(x.0)) {
+                    self.model = i;
+                }
+                self.mname = mnm(&m);
+                let pm = sv(&e, "permissionMode");
+                if let Some(i) = PM.iter().position(|x| *x == pm) {
+                    self.mode = i;
+                }
+            }
             "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
                 let tb = self.tb;
                 let c = self

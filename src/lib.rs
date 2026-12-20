@@ -1440,11 +1440,7 @@ impl App {
             self.cmd(r);
             return;
         }
-        if self.claude() {
-            self.lsubmit(s);
-            return;
-        }
-        if self.is_engine() {
+        if self.en.is_some() {
             self.esubmit(s);
             return;
         }

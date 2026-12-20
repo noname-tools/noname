@@ -478,6 +478,7 @@ mod tests {
                 imgs: &[],
                 mode: 0,
                 t: 0,
+                effort: "",
             };
             let (c, i) = c.build(&p);
             let v = c

@@ -375,6 +375,7 @@ mod tests {
             imgs: &[],
             mode: 0,
             t: 0,
+            effort: "",
         };
         let (cmd, i) = c.build(&p);
         let v = cmd
