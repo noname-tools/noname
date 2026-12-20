@@ -1338,11 +1338,7 @@ impl App {
 
     /// Answers the pending permission question with `y` (yes), `n` (no) or `a` (yes and always).
     pub fn answer(&mut self, c: char) {
-        if self.claude() {
-            self.lanswer(c);
-            return;
-        }
-        if self.is_engine() {
+        if self.en.is_some() {
             self.eanswer(c);
             return;
         }
@@ -1375,12 +1371,8 @@ impl App {
 
     /// Interrupts the running turn and clears what was queued.
     pub fn stop(&mut self) {
-        if self.is_engine() {
+        if self.en.is_some() {
             self.estop();
-            return;
-        }
-        if self.claude() {
-            self.lstop();
             return;
         }
         self.q.clear();

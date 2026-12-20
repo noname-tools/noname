@@ -274,8 +274,9 @@ impl<P: Proto> Engine for Cli<P> {
         v
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         self.kill();
+        true
     }
 
     fn reset(&mut self) {

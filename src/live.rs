@@ -103,7 +103,40 @@ impl Engine for Lv {
         vec![]
     }
 
-    fn stop(&mut self) {}
+    fn stop(&mut self) -> bool {
+        #[cfg(unix)]
+        let code = self.cs.as_mut().map(|c| c.int()).is_some();
+        #[cfg(not(unix))]
+        let code = false;
+        self.ctrl("int", json!({"subtype": "interrupt"}));
+        let queued: Vec<Value> = self.pq.drain(..).collect();
+        for x in queued {
+            let id = sv(&x, "request_id");
+            self.send(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"behavior": "deny", "message": "The user interrupted."}}}));
+        }
+        if let Some((id, _, _)) = self.areq.take() {
+            self.send(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"behavior": "deny", "message": "The user denied this action."}}}));
+        }
+        code || self.dead || exited(&mut self.ch)
+    }
+
+    fn answer(&mut self, c: char) -> Vec<Ev> {
+        let Some((id, inp, sug)) = self.areq.take() else {
+            return vec![];
+        };
+        let r = match c {
+            'n' => json!({"behavior": "deny", "message": "The user denied this action."}),
+            'a' => json!({"behavior": "allow", "updatedInput": inp, "updatedPermissions": sug}),
+            _ => json!({"behavior": "allow", "updatedInput": inp}),
+        };
+        self.send(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": r}}));
+        // questions that waited go through the control request handler again, which shows
+        // the first and queues the rest behind it
+        self.pq
+            .drain(..)
+            .map(|e| Ev::Claude(ClaudeEv::Line(e)))
+            .collect()
+    }
 
     fn reset(&mut self) {}
 
@@ -2528,36 +2561,6 @@ impl App {
         self.ctrl("pm", json!({"subtype": "set_permission_mode", "mode": m}));
     }
 
-    pub(crate) fn lstop(&mut self) {
-        #[cfg(unix)]
-        if let Some(c) = cl(&mut self.en).and_then(|l| l.cs.as_mut()) {
-            c.int();
-            self.busy = false;
-        }
-        self.ctrl("int", json!({"subtype": "interrupt"}));
-        self.ldeny("The user interrupted.");
-        if self.ask.is_some() {
-            self.lanswer('n');
-        }
-        if self.qa.is_some() {
-            self.qdone(/* ok = */ false);
-        }
-        for b in self.bs.iter_mut() {
-            if let B::Tl(t) = b
-                && t.st == St::Run
-            {
-                t.st = St::Err;
-                t.t1 = self.t;
-                t.sum = "interrupted".into();
-            }
-        }
-        self.sb = None;
-        if self.ldead() {
-            self.busy = false;
-        }
-        self.bs.push(B::Sys("interrupted".into()));
-    }
-
     fn ldead(&mut self) -> bool {
         cl(&mut self.en).is_some_and(|l| l.dead || exited(&mut l.ch))
     }
@@ -2633,23 +2636,6 @@ impl App {
             json!({"behavior": "deny", "message": "The user dismissed the question."})
         };
         self.send(json!({"type": "control_response", "response": {"subtype": "success", "request_id": q.id, "response": r}}));
-        self.lnext();
-    }
-
-    pub(crate) fn lanswer(&mut self, c: char) {
-        let Some(i) = self.ask.take() else { return };
-        if let B::Ask(a) = &mut self.bs[i] {
-            a.ans = Some(c);
-        }
-        let Some((id, inp, sug)) = cl(&mut self.en).and_then(|l| l.areq.take()) else {
-            return;
-        };
-        let r = match c {
-            'n' => json!({"behavior": "deny", "message": "The user denied this action."}),
-            'a' => json!({"behavior": "allow", "updatedInput": inp, "updatedPermissions": sug}),
-            _ => json!({"behavior": "allow", "updatedInput": inp}),
-        };
-        self.send(json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": r}}));
         self.lnext();
     }
 
@@ -2954,15 +2940,6 @@ impl App {
             self.bs.push(B::Sys("question withdrawn".into()));
         }
         self.lnext();
-    }
-
-    fn ldeny(&mut self, why: &str) {
-        let ids: Vec<String> = cl(&mut self.en)
-            .map(|l| l.pq.drain(..).map(|x| sv(&x, "request_id")).collect())
-            .unwrap_or_default();
-        for id in ids {
-            self.send(json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"behavior": "deny", "message": why}}}));
-        }
     }
 
     fn mres(&mut self, rid: &str, m: Value) {
@@ -4493,9 +4470,9 @@ mod queue_tests {
         a.ev(json!({"type": "control_request", "request_id": "q", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [{"question": "x?", "header": "h", "options": [{"label": "1"}]}]}}}));
         assert!(a.ask.is_some());
         assert!(a.qa.is_none());
-        a.lanswer('y');
+        a.answer('y');
         assert!(a.ask.is_some());
-        a.lanswer('n');
+        a.answer('n');
         assert!(a.ask.is_none());
         let q = a.qa.take().expect("question shown");
         a.lqa(q, false);
@@ -4520,7 +4497,7 @@ mod queue_tests {
         assert!(a.ask.is_some());
         a.ev(json!({"type": "control_cancel_request", "request_id": "c"}));
         a.ev(perm("d"));
-        a.lstop();
+        a.stop();
         assert!(a.ask.is_none());
         let v = sent(a, cat);
         assert_eq!(
@@ -4547,7 +4524,7 @@ mod queue_tests {
         let (mut a, cat) = fake();
         a.ev(json!({"type": "_eof"}));
         a.busy = true;
-        a.lstop();
+        a.stop();
         assert!(!a.busy);
         let _ = sent(a, cat);
     }

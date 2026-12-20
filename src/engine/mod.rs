@@ -158,8 +158,9 @@ pub(crate) trait Engine {
     fn poll(&mut self) -> Vec<Ev>;
     /// Turns one raw event of the engine into `Ev`s; `poll` uses it, tests feed it directly.
     fn ingest(&mut self, e: Value) -> Vec<Ev>;
-    /// Ends the running turn.
-    fn stop(&mut self);
+    /// Ends the running turn; returns whether it is over now, or whether the engine still
+    /// reports its end.
+    fn stop(&mut self) -> bool;
     /// Forgets the session, so the next message starts a new one.
     fn reset(&mut self);
     /// Makes the next message continue session `id`.
@@ -172,8 +173,11 @@ pub(crate) trait Engine {
     fn commands(&self) -> Vec<(String, String)>;
     /// Whether the engine reports context and limit numbers for the usage bars.
     fn limits(&self) -> bool;
-    /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always.
-    fn answer(&mut self, _c: char) {}
+    /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always; returns events
+    /// to show right away, such as questions that waited for this one.
+    fn answer(&mut self, _c: char) -> Vec<Ev> {
+        vec![]
+    }
     /// Environment folders whose `.claude/skills` this session may use.
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>);
     /// The Claude state, when this engine is Claude.
@@ -420,13 +424,14 @@ impl App {
     }
 
     pub(crate) fn estop(&mut self) {
-        if let Some(e) = &mut self.en {
-            e.stop();
-        }
+        let over = self.en.as_mut().is_none_or(|e| e.stop());
         if let Some(i) = self.ask.take()
             && let Some(B::Ask(a)) = self.bs.get_mut(i)
         {
             a.ans = Some('n');
+        }
+        if self.qa.is_some() {
+            self.qdone(/* ok = */ false);
         }
         for b in self.bs.iter_mut() {
             if let B::Tl(t) = b
@@ -437,7 +442,9 @@ impl App {
                 t.sum = "interrupted".into();
             }
         }
-        self.busy = false;
+        if over {
+            self.busy = false;
+        }
         self.sb = None;
         self.bs.push(B::Sys("interrupted".into()));
     }
@@ -492,8 +499,9 @@ impl App {
         if let Some(B::Ask(a)) = self.bs.get_mut(i) {
             a.ans = Some(c);
         }
-        if let Some(e) = &mut self.en {
-            e.answer(c);
+        let evs = self.en.as_mut().map(|e| e.answer(c)).unwrap_or_default();
+        for ev in evs {
+            self.apply(ev);
         }
     }
 

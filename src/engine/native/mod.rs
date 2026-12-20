@@ -721,7 +721,7 @@ impl Engine for Native {
         vec![]
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         if let Some(c) = &self.ctl {
             c.stop.store(true, Ordering::Relaxed);
             if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
@@ -734,6 +734,7 @@ impl Engine for Native {
         self.rx = None;
         self.ctl = None;
         self.save();
+        true
     }
 
     fn reset(&mut self) {
@@ -779,7 +780,7 @@ impl Engine for Native {
         Ok(())
     }
 
-    fn answer(&mut self, c: char) {
+    fn answer(&mut self, c: char) -> Vec<Ev> {
         let tx = self
             .ctl
             .as_ref()
@@ -787,6 +788,7 @@ impl Engine for Native {
         if let Some(tx) = tx {
             let _ = tx.send(c);
         }
+        vec![]
     }
 
     fn command(&mut self, c: &str, arg: &str) -> Reply {
