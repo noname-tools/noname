@@ -106,6 +106,17 @@ pub(crate) enum Ev {
     SubAct { key: String, line: String },
     /// Text the subagent under `key` wrote.
     SubText { key: String, text: String },
+    /// A hook started running.
+    HookStart { id: String, event: String },
+    /// A hook finished.
+    HookEnd { id: String },
+    /// A background task started, or started again.
+    TaskStart(crate::Task),
+    /// Updates the background task `id` at the given tick.
+    TaskEdit {
+        id: String,
+        f: Box<dyn FnOnce(&mut crate::Task, u64) + Send>,
+    },
     /// Index of the running model in the model list.
     ModelIx(usize),
     /// What a turn cost: seconds, new and cached tokens, dollars where known.
@@ -622,6 +633,29 @@ impl App {
                 }
             }
             Ev::ModelIx(i) => self.model = i,
+            Ev::HookStart { id, event } => {
+                self.hooks.retain(|h| h.0 != id);
+                self.hooks.push((id, event, self.t));
+            }
+            Ev::HookEnd { id } => self.hooks.retain(|h| h.0 != id),
+            Ev::TaskStart(mut task) => match self.tasks.iter_mut().find(|t| t.id == task.id) {
+                Some(t) => {
+                    // a restart runs again: fresh start time, no old end time
+                    t.desc = task.desc;
+                    t.st = 0;
+                    t.t0 = now;
+                    t.t1 = 0;
+                }
+                None => {
+                    task.t0 = now;
+                    self.tasks.push(task);
+                }
+            },
+            Ev::TaskEdit { id, f } => {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    f(t, now);
+                }
+            }
             Ev::SubAct { key, line } => self.subact(&key, line),
             Ev::SubText { key, text } => self.subtxt(&key, &text),
             Ev::End { text, error, why } => {

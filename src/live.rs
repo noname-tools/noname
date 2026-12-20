@@ -1089,6 +1089,146 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 }
             ))
         }
+        ("system", "hook_started") => Ev::HookStart {
+            id: sv(&e, "hook_id"),
+            event: sv(&e, "hook_event"),
+        },
+        ("system", "hook_response") => {
+            let mut v = vec![Ev::HookEnd {
+                id: sv(&e, "hook_id"),
+            }];
+            let code = e["exit_code"].as_i64().unwrap_or(0);
+            if sv(&e, "outcome") == "error" || code == 2 {
+                let er = strip(&sv(&e, "stderr"));
+                let er = er
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                v.push(Ev::Sys(format!(
+                    "hook {} {}{}",
+                    sv(&e, "hook_event"),
+                    if code == 2 { "blocked" } else { "failed" },
+                    if er.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", one(&er, 120))
+                    }
+                )));
+            }
+            return Ok(v);
+        }
+        ("system", "stop_hook_summary") => {
+            let errs: Vec<String> = e["hook_errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(|s| one(s, 120)))
+                .collect();
+            if e["prevented_continuation"] == true {
+                Ev::Sys(format!(
+                    "stop hook kept going{}",
+                    errs.first().map(|x| format!(": {x}")).unwrap_or_default()
+                ))
+            } else if let Some(x) = errs.first() {
+                Ev::Sys(format!("stop hook error: {x}"))
+            } else {
+                return Ok(vec![]);
+            }
+        }
+        ("system", "task_started") => {
+            let ty = sv(&e, "task_type");
+            let kind = match ty.as_str() {
+                "local_bash" => 0,
+                t if t.starts_with("monitor") => 1,
+                t if t.contains("workflow") => 3,
+                _ => 2,
+            };
+            let name = sv(&e, "workflow_name");
+            let mut desc = sv(&e, "description");
+            if desc.is_empty() {
+                desc = name.clone();
+            }
+            Ev::TaskStart(Task {
+                id: sv(&e, "task_id"),
+                kind,
+                desc: one(&desc, 200),
+                tool: sv(&e, "tool_use_id"),
+                name: one(&name, 60),
+                ..Default::default()
+            })
+        }
+        ("system", "task_progress") => Ev::TaskEdit {
+            id: sv(&e, "task_id"),
+            f: Box::new(move |t, _| {
+                let s = sv(&e, "summary");
+                let l = sv(&e, "last_tool_name");
+                if !s.is_empty() {
+                    t.last = one(&s, 200);
+                } else if !l.is_empty() {
+                    t.last = l;
+                }
+                t.tools = e["usage"]["tool_uses"].as_u64().unwrap_or(t.tools);
+                t.toks = e["usage"]["total_tokens"].as_u64().unwrap_or(t.toks);
+                let mut ph = String::new();
+                for r in e["workflow_progress"]
+                    .as_array()
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[])
+                {
+                    if r["type"] != "workflow_agent" {
+                        continue;
+                    }
+                    let ix = r["index"].as_u64().unwrap_or(0);
+                    let n = match r["state"].as_str().unwrap_or("") {
+                        "done" => 1,
+                        "error" => 2,
+                        _ => 0,
+                    };
+                    if n == 0 {
+                        ph = sv(r, "phaseTitle");
+                    }
+                    match t.wf.iter_mut().find(|x| x.0 == ix) {
+                        Some(x) => x.1 = x.1.max(n),
+                        None => t.wf.push((ix, n)),
+                    }
+                }
+                if !ph.is_empty() {
+                    t.phase = one(&ph, 80);
+                }
+            }),
+        },
+        ("system", "task_updated" | "task_notification") => {
+            let st = if e["subtype"] == "task_updated" {
+                sv(&e["patch"], "status")
+            } else {
+                sv(&e, "status")
+            };
+            Ev::TaskEdit {
+                id: sv(&e, "task_id"),
+                f: Box::new(move |t, now| {
+                    let n = match st.as_str() {
+                        "" => t.st,
+                        "running" | "pending" => 0,
+                        "completed" | "done" | "success" => 1,
+                        "failed" | "error" => 2,
+                        _ => 3,
+                    };
+                    if n != 0 && t.st == 0 {
+                        t.t1 = now;
+                    }
+                    t.st = n;
+                    let s = sv(&e, "summary");
+                    if !s.is_empty() {
+                        t.last = one(&s, 200);
+                    }
+                    let d = sv(&e["patch"], "description");
+                    if !d.is_empty() {
+                        t.desc = one(&d, 200);
+                    }
+                }),
+            }
+        }
         ("system", "session_title_changed") => Ev::Title(one(&sv(&e, "title"), 80)),
         ("stream_event", _) => {
             let ev = &e["event"];
@@ -3007,157 +3147,6 @@ impl App {
                         self.mode = i;
                     }
                 }
-                "hook_started" => {
-                    let id = sv(&e, "hook_id");
-                    let now = self.t;
-                    self.hooks.retain(|h| h.0 != id);
-                    self.hooks.push((id, sv(&e, "hook_event"), now));
-                }
-                "hook_response" => {
-                    let id = sv(&e, "hook_id");
-                    self.hooks.retain(|h| h.0 != id);
-                    let code = e["exit_code"].as_i64().unwrap_or(0);
-                    if sv(&e, "outcome") == "error" || code == 2 {
-                        let er = strip(&sv(&e, "stderr"));
-                        let er = er
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("")
-                            .to_string();
-                        self.bs.push(B::Sys(format!(
-                            "hook {} {}{}",
-                            sv(&e, "hook_event"),
-                            if code == 2 { "blocked" } else { "failed" },
-                            if er.is_empty() {
-                                String::new()
-                            } else {
-                                format!(": {}", one(&er, 120))
-                            }
-                        )));
-                    }
-                }
-                "stop_hook_summary" => {
-                    let errs: Vec<String> = e["hook_errors"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|x| x.as_str().map(|s| one(s, 120)))
-                        .collect();
-                    if e["prevented_continuation"] == true {
-                        self.bs.push(B::Sys(format!(
-                            "stop hook kept going{}",
-                            errs.first().map(|x| format!(": {x}")).unwrap_or_default()
-                        )));
-                    } else if let Some(x) = errs.first() {
-                        self.bs.push(B::Sys(format!("stop hook error: {x}")));
-                    }
-                }
-                "task_started" => {
-                    let id = sv(&e, "task_id");
-                    let ty = sv(&e, "task_type");
-                    let kind = match ty.as_str() {
-                        "local_bash" => 0,
-                        t if t.starts_with("monitor") => 1,
-                        t if t.contains("workflow") => 3,
-                        _ => 2,
-                    };
-                    let name = sv(&e, "workflow_name");
-                    let mut desc = sv(&e, "description");
-                    if desc.is_empty() {
-                        desc = name.clone();
-                    }
-                    let now = self.t.max(1);
-                    let tool = sv(&e, "tool_use_id");
-                    match self.tasks.iter_mut().find(|t| t.id == id) {
-                        Some(t) => {
-                            // a restart runs again: fresh start time, no old end time
-                            t.desc = one(&desc, 200);
-                            t.st = 0;
-                            t.t0 = now;
-                            t.t1 = 0;
-                        }
-                        None => self.tasks.push(Task {
-                            id,
-                            kind,
-                            desc: one(&desc, 200),
-                            t0: now,
-                            tool,
-                            name: one(&name, 60),
-                            ..Default::default()
-                        }),
-                    }
-                }
-                "task_progress" => {
-                    let id = sv(&e, "task_id");
-                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-                        let s = sv(&e, "summary");
-                        let l = sv(&e, "last_tool_name");
-                        if !s.is_empty() {
-                            t.last = one(&s, 200);
-                        } else if !l.is_empty() {
-                            t.last = l;
-                        }
-                        t.tools = e["usage"]["tool_uses"].as_u64().unwrap_or(t.tools);
-                        t.toks = e["usage"]["total_tokens"].as_u64().unwrap_or(t.toks);
-                        let mut ph = String::new();
-                        for r in e["workflow_progress"]
-                            .as_array()
-                            .map(|v| v.as_slice())
-                            .unwrap_or(&[])
-                        {
-                            if r["type"] != "workflow_agent" {
-                                continue;
-                            }
-                            let ix = r["index"].as_u64().unwrap_or(0);
-                            let n = match r["state"].as_str().unwrap_or("") {
-                                "done" => 1,
-                                "error" => 2,
-                                _ => 0,
-                            };
-                            if n == 0 {
-                                ph = sv(r, "phaseTitle");
-                            }
-                            match t.wf.iter_mut().find(|x| x.0 == ix) {
-                                Some(x) => x.1 = x.1.max(n),
-                                None => t.wf.push((ix, n)),
-                            }
-                        }
-                        if !ph.is_empty() {
-                            t.phase = one(&ph, 80);
-                        }
-                    }
-                }
-                "task_updated" | "task_notification" => {
-                    let id = sv(&e, "task_id");
-                    let st = if e["subtype"] == "task_updated" {
-                        sv(&e["patch"], "status")
-                    } else {
-                        sv(&e, "status")
-                    };
-                    let now = self.t.max(1);
-                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-                        let n = match st.as_str() {
-                            "" => t.st,
-                            "running" | "pending" => 0,
-                            "completed" | "done" | "success" => 1,
-                            "failed" | "error" => 2,
-                            _ => 3,
-                        };
-                        if n != 0 && t.st == 0 {
-                            t.t1 = now;
-                        }
-                        t.st = n;
-                        let s = sv(&e, "summary");
-                        if !s.is_empty() {
-                            t.last = one(&s, 200);
-                        }
-                        let d = sv(&e["patch"], "description");
-                        if !d.is_empty() {
-                            t.desc = one(&d, 200);
-                        }
-                    }
-                }
                 _ => {}
             },
             "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
@@ -4120,6 +4109,27 @@ mod queue_tests {
         };
         assert_eq!(t.body.len(), 3);
         assert!(matches!(&t.body[2], Ln::C(0, x) if x == "found it"));
+    }
+
+    #[test]
+    fn background_tasks_and_hooks_update_in_place() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.t = 10;
+        a.ev(json!({"type": "system", "subtype": "task_started", "task_id": "k1", "task_type": "local_bash", "description": "cargo build", "tool_use_id": "t1"}));
+        a.t = 20;
+        a.ev(json!({"type": "system", "subtype": "task_progress", "task_id": "k1", "summary": "compiling", "usage": {"tool_uses": 3, "total_tokens": 100}}));
+        a.ev(json!({"type": "system", "subtype": "task_updated", "task_id": "k1", "patch": {"status": "completed"}}));
+        let t = &a.tasks[0];
+        assert_eq!(
+            (t.kind, t.st, t.t0, t.t1, t.tools, t.last.as_str()),
+            (0, 1, 10, 20, 3, "compiling")
+        );
+        a.ev(json!({"type": "system", "subtype": "hook_started", "hook_id": "h", "hook_event": "PreToolUse"}));
+        assert_eq!(a.hooks.len(), 1);
+        a.ev(json!({"type": "system", "subtype": "hook_response", "hook_id": "h", "hook_event": "PreToolUse", "exit_code": 2, "stderr": "no rm\n"}));
+        assert!(a.hooks.is_empty());
+        assert!(matches!(a.bs.last(), Some(B::Sys(x)) if x == "hook PreToolUse blocked: no rm"));
     }
 
     /// What a replay leaves on screen and in the bars, as text.
