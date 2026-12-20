@@ -95,6 +95,11 @@ impl Proto for Agy {
             .collect()
     }
 
+    fn replays(&self) -> bool {
+        // agy rewinds only in its own TUI (`/rewind`), not in print mode
+        true
+    }
+
     fn command(&mut self, c: &str, arg: &str, _args: &mut Vec<String>) -> Reply {
         // agy answers its own TUI commands itself, which a one-shot print run cannot do
         if matches!(
@@ -406,13 +411,15 @@ mod tests {
     }
 
     #[test]
-    fn a_rewind_the_engine_cannot_do_leaves_the_chat_alone() {
-        let mut a = app();
+    fn a_rewind_starts_a_new_conversation_with_the_kept_chat() {
+        let mut a = App::with_engine(Box::new(cli(vec!["-r".into(), "c-1".into()]))).unwrap();
         a.apply(Ev::User("one".into()));
         a.apply(Ev::User("two".into()));
         let i = a.users()[1];
         a.rewind(i, 1);
-        assert_eq!(a.users().len(), 2);
+        assert_eq!(a.users().len(), 1);
+        assert_eq!(a.inp, "two");
+        assert_eq!(sid(&a), None);
     }
 
     fn sid(a: &App) -> Option<String> {

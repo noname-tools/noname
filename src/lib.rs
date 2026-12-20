@@ -2879,11 +2879,12 @@ impl App {
             .iter()
             .filter(|b| matches!(b, B::U(..)))
             .count();
+        let kept = kept_text(&self.bs[..i.min(self.bs.len())]);
         let r = self.en.as_mut().map(|e| {
             if mode == 2 {
                 Err(format!("{} cannot rewind files", e.name()))
             } else {
-                e.rewind(back)
+                e.rewind(back, &kept)
             }
         });
         if let Some(Err(m)) = r {
@@ -5055,6 +5056,24 @@ impl App {
             }
         }
     }
+}
+
+/// The user messages and replies in `bs` as a plain transcript, at most the last 40,000
+/// characters, for an engine that starts a new session after a rewind.
+fn kept_text(bs: &[B]) -> String {
+    let mut t = String::new();
+    for b in bs {
+        match b {
+            B::U(x, _) => t.push_str(&format!("User: {x}\n\n")),
+            B::T(x) => t.push_str(&format!("Assistant: {x}\n\n")),
+            _ => {}
+        }
+    }
+    let n = t.chars().count();
+    if n > 40_000 {
+        t = t.chars().skip(n - 40_000).collect();
+    }
+    t.trim_end().to_string()
 }
 
 #[cfg(test)]

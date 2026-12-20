@@ -769,7 +769,7 @@ impl Engine for Native {
         (!self.sid.is_empty()).then(|| self.sid.clone())
     }
 
-    fn rewind(&mut self, back: usize) -> Result<(), String> {
+    fn rewind(&mut self, back: usize, _kept: &str) -> Result<(), String> {
         self.stop();
         if back == 0 {
             return Ok(());

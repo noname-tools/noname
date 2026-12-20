@@ -215,12 +215,13 @@ pub(crate) trait Engine {
         None
     }
     /// Makes the session forget its last `back` user messages and everything after them, so
-    /// the next message continues from there. Files stay as they are.
+    /// the next message continues from there. Files stay as they are. `kept` is the chat that
+    /// stays, as text, for an engine that cannot cut its session and starts a new one with it.
     ///
     /// # Errors
     ///
     /// Returns a message for the chat when the engine cannot rewind its session.
-    fn rewind(&mut self, _back: usize) -> Result<(), String> {
+    fn rewind(&mut self, _back: usize, _kept: &str) -> Result<(), String> {
         Err(format!("{} cannot rewind its session", self.name()))
     }
 }

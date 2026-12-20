@@ -87,6 +87,34 @@ impl Proto for Opencode {
             .collect()
     }
 
+    fn rewind(&mut self, sid: &str, back: usize) -> Result<Option<String>, String> {
+        let r = api(&[
+            "GET",
+            &format!(
+                "/api/session/{sid}/message?type=user&order=desc&limit={}",
+                back + 1
+            ),
+        ])?;
+        let ids: Vec<String> = r["data"]
+            .as_array()
+            .map(|a| a.iter().map(|m| sv(m, "id")).collect())
+            .unwrap_or_default();
+        let Some(m) = cut_at(&ids, back)? else {
+            return Ok(None);
+        };
+        let r = api(&[
+            "POST",
+            &format!("/api/session/{sid}/fork"),
+            "-d",
+            &serde_json::json!({ "before": m }).to_string(),
+        ])?;
+        r["data"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| Some(id.to_string()))
+            .ok_or_else(|| "opencode did not name the rewound session".to_string())
+    }
+
     fn command(&mut self, c: &str, arg: &str, args: &mut Vec<String>) -> Reply {
         // a model id has a slash, a provider filter has none
         if c == "models" && arg.contains('/') {
@@ -275,6 +303,60 @@ fn clean(args: &[String], t: &str) -> String {
     t.to_string()
 }
 
+/// The user message to fork before when the last `back` turns go, given the newest user
+/// message ids first (`back + 1` of them at most), or `None` when no turn is left.
+fn cut_at(ids: &[String], back: usize) -> Result<Option<&str>, String> {
+    if back == 0 || ids.len() < back {
+        return Err(format!(
+            "the session has {} turns, the chat {back} to drop",
+            ids.len()
+        ));
+    }
+    Ok(ids.get(back).map(|_| ids[back - 1].as_str()))
+}
+
+/// Runs `opencode api ARGS` against opencode's background server and returns its JSON answer.
+fn api(args: &[&str]) -> Result<Value, String> {
+    use std::io::Read;
+    let mut cmd = Command::new(crate::sys::bin("opencode"));
+    cmd.arg("api")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::engine::claude::guard_pub(&mut cmd);
+    let mut ch = cmd.spawn().map_err(|e| super::spawn_err("opencode", &e))?;
+    crate::engine::claude::track_child(&ch);
+    let (Some(mut out), Some(mut err)) = (ch.stdout.take(), ch.stderr.take()) else {
+        crate::engine::claude::reap_pub(&mut ch);
+        return Err("opencode api has no pipes".into());
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut o, mut e) = (String::new(), String::new());
+        let r = out
+            .read_to_string(&mut o)
+            .and_then(|_| err.read_to_string(&mut e));
+        // the receiver is gone only after it gave up waiting
+        let _ = tx.send(r.map(|_| (o, e)));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+    crate::engine::claude::reap_pub(&mut ch);
+    let (o, e) = match got {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return Err(format!("opencode api: {e}")),
+        Err(_) => return Err("opencode did not answer".into()),
+    };
+    serde_json::from_str(&o).map_err(|_| {
+        let m = if e.trim().is_empty() {
+            o.trim()
+        } else {
+            e.trim()
+        };
+        format!("opencode: {}", one(m, 200))
+    })
+}
+
 /// `/name args` -> (`name`, `args`), for running an opencode command or skill with `--command`.
 pub(crate) fn split_cmd(x: &str) -> Option<(&str, &str)> {
     let r = x.strip_prefix('/')?;
@@ -418,6 +500,16 @@ mod tests {
     use super::super::Prompt;
     use super::super::cli::Cli;
     use super::*;
+
+    #[test]
+    fn rewinding_forks_before_the_oldest_dropped_user_message() {
+        let ids: Vec<String> = ["m3", "m2", "m1"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(cut_at(&ids, 1), Ok(Some("m3")));
+        assert_eq!(cut_at(&ids, 2), Ok(Some("m2")));
+        assert_eq!(cut_at(&ids[..2], 2), Ok(None));
+        assert!(cut_at(&ids[..1], 2).is_err());
+        assert!(cut_at(&ids, 0).is_err());
+    }
 
     #[test]
     fn reads_commands_and_skills() {

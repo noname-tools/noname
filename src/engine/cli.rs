@@ -61,6 +61,11 @@ pub(crate) trait Proto {
     fn limits(&self) -> bool {
         false
     }
+    /// Whether the CLI cannot cut its sessions, so a rewind starts a new session that hears the
+    /// kept chat with its first message instead.
+    fn replays(&self) -> bool {
+        false
+    }
     /// Copies session `sid` without its last `back` turns and returns the copy's id, or `None`
     /// when nothing is left, so the next message starts a new session.
     fn rewind(&mut self, _sid: &str, _back: usize) -> Result<Option<String>, String> {
@@ -80,6 +85,8 @@ pub(crate) struct Cli<P: Proto> {
     env: Vec<std::path::PathBuf>,
     /// Whether this session's first message went out with the skills.
     primed: bool,
+    /// The chat kept by a rewind, which the new session hears with its first message.
+    carry: Option<String>,
 }
 
 impl<P: Proto> Cli<P> {
@@ -110,6 +117,7 @@ impl<P: Proto> Cli<P> {
             rx: None,
             env: vec![],
             primed: false,
+            carry: None,
         }
     }
 
@@ -160,12 +168,22 @@ impl<P: Proto> Engine for Cli<P> {
         // a resumed one heard it when it began
         let sk = super::skills(&self.env);
         let fresh = self.tid.is_none() && !self.last;
+        let mut pre = vec![];
+        if !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/') {
+            pre.push(super::skill_text(&sk));
+        }
+        if !p.text.starts_with('/')
+            && let Some(c) = self.carry.take()
+        {
+            pre.push(c);
+        }
         let text;
-        let p = if !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/') {
-            text = format!("{}\n\n---\n\n{}", super::skill_text(&sk), p.text);
-            &Prompt { text: &text, ..*p }
-        } else {
+        let p = if pre.is_empty() {
             p
+        } else {
+            pre.push(p.text.to_string());
+            text = pre.join("\n\n---\n\n");
+            &Prompt { text: &text, ..*p }
         };
         self.primed = true;
         let (mut cmd, inp) = self.build(p);
@@ -284,10 +302,12 @@ impl<P: Proto> Engine for Cli<P> {
         self.tid = None;
         self.last = false;
         self.primed = false;
+        self.carry = None;
     }
 
     fn resume(&mut self, id: &str) {
         self.tid = Some(id.to_string());
+        self.carry = None;
     }
 
     fn session(&self) -> Option<String> {
@@ -306,9 +326,20 @@ impl<P: Proto> Engine for Cli<P> {
         self.p.limits()
     }
 
-    fn rewind(&mut self, back: usize) -> Result<(), String> {
+    fn rewind(&mut self, back: usize, kept: &str) -> Result<(), String> {
         self.kill();
         if back == 0 {
+            return Ok(());
+        }
+        if self.p.replays() {
+            self.tid = None;
+            self.last = false;
+            self.primed = false;
+            self.carry = (!kept.trim().is_empty()).then(|| {
+                format!(
+                    "This conversation continues an earlier one. What was said so far:\n\n{kept}"
+                )
+            });
             return Ok(());
         }
         let Some(sid) = self.tid.clone() else {
@@ -363,6 +394,52 @@ mod tests {
         };
         assert!(c.send(&p).unwrap_err().contains("not found"));
         c.p.0.borrow().last().cloned().unwrap_or_default()
+    }
+
+    /// Like [`Fake`], for a CLI that cannot cut its sessions.
+    struct Replayer(RefCell<Vec<String>>);
+
+    impl Proto for Replayer {
+        const NAME: &'static str = "replayer";
+
+        fn cfg_model(&self) -> String {
+            "replayer".into()
+        }
+
+        fn build(&self, r: &Req) -> (Command, Option<String>) {
+            self.0.borrow_mut().push(r.p.text.to_string());
+            (Command::new("noname-test-no-such-program"), None)
+        }
+
+        fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
+            vec![]
+        }
+
+        fn replays(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_rewind_without_session_cutting_starts_over_with_the_kept_chat() {
+        let mut c = Cli::new(
+            Replayer(RefCell::new(vec![])),
+            vec!["-r".into(), "old".into()],
+        );
+        c.rewind(1, "User: one\n\nAssistant: yes").unwrap();
+        assert_eq!(c.session(), None);
+        let p = Prompt {
+            text: "two",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        assert!(c.send(&p).is_err());
+        let first = c.p.0.borrow().last().cloned().unwrap_or_default();
+        assert!(first.contains("User: one\n\nAssistant: yes") && first.ends_with("\n\ntwo"));
+        assert!(c.send(&p).is_err());
+        assert_eq!(c.p.0.borrow().last().map(String::as_str), Some("two"));
     }
 
     #[test]
