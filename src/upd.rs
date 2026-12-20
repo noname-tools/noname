@@ -195,9 +195,9 @@ fn quiet(c: &mut Command) -> &mut Command {
 fn ok(c: &mut Command) -> bool {
     match quiet(c).spawn() {
         Ok(mut ch) => {
-            crate::live::track_child(&ch);
+            crate::engine::claude::track_child(&ch);
             let r = ch.wait().is_ok_and(|s| s.success());
-            crate::live::untrack_pid(ch.id() as i32);
+            crate::engine::claude::untrack_pid(ch.id() as i32);
             r
         }
         Err(_) => false,

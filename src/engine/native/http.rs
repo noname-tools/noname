@@ -74,12 +74,12 @@ fn spawn(cfg: String) -> Result<Child, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::live::guard_pub(&mut cmd);
+    crate::engine::claude::guard_pub(&mut cmd);
     let mut ch = cmd
         .spawn()
         // lint-allow(flattened-error): the message is shown in the chat, which takes text
         .map_err(|e| format!("curl failed to start: {e}"))?;
-    crate::live::track_child(&ch);
+    crate::engine::claude::track_child(&ch);
     let mut si = ch.stdin.take().ok_or("curl has no stdin")?;
     si.write_all(cfg.as_bytes())
         // lint-allow(flattened-error): the message is shown in the chat, which takes text
@@ -88,7 +88,7 @@ fn spawn(cfg: String) -> Result<Child, String> {
 }
 
 fn finish(ch: &mut Child) -> Result<(), String> {
-    crate::live::untrack_pid(ch.id() as i32);
+    crate::engine::claude::untrack_pid(ch.id() as i32);
     // lint-allow(flattened-error): the message is shown in the chat, which takes text
     let st = ch.wait().map_err(|e| format!("curl: {e}"))?;
     if st.success() {
@@ -128,8 +128,8 @@ pub(crate) fn stream(
     if stop.load(Ordering::Relaxed)
         && let Some(mut c) = run.lock().ok().and_then(|mut r| r.take())
     {
-        crate::live::untrack_pid(c.id() as i32);
-        crate::live::reap_pub(&mut c);
+        crate::engine::claude::untrack_pid(c.id() as i32);
+        crate::engine::claude::reap_pub(&mut c);
     }
     for l in BufReader::new(out).lines() {
         // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file

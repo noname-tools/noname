@@ -286,7 +286,7 @@ pub(crate) fn status_lines(
 /// The CLAUDE.md files Claude reads for this folder, shortened with `~` and relative paths.
 fn memory_files(cwd: &str) -> Vec<String> {
     let home = crate::sys::home();
-    memory_files_in(cwd, &home, &crate::live::claude_dir())
+    memory_files_in(cwd, &home, &crate::engine::claude::claude_dir())
 }
 
 fn memory_files_in(cwd: &str, home: &str, cfg: &str) -> Vec<String> {
@@ -826,7 +826,7 @@ pub(crate) fn counted(
 }
 
 /// Claude Code's cache cut back to the days up to `cut`. Its later days miss the sessions /clear moved away,
-/// so `live` recounts them from the logs. Totals lose what the dropped days added; each model's
+/// so `engine::claude` recounts them from the logs. Totals lose what the dropped days added; each model's
 /// in / out / cache split shrinks by the share of its tokens on those days.
 // shortcut: hourCounts keep the dropped days (the cache has no hours per day), so start hours count a few twice
 pub(crate) fn trim(st: &Value, cut: i64) -> Value {
@@ -897,7 +897,7 @@ pub(crate) fn trim(st: &Value, cut: i64) -> Value {
     o
 }
 
-/// Claude Code's cache plus what `live` found after its last count, as one stats object that is counted up to `today`.
+/// Claude Code's cache plus what `engine::claude` found after its last count, as one stats object that is counted up to `today`.
 pub(crate) fn merge(st: &Value, lv: &Value, today: i64) -> Value {
     let none = !lv["dailyActivity"]
         .as_array()

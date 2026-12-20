@@ -9,7 +9,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 use super::{Engine, Ev, Prompt, Reply, spawn_err};
-use crate::live;
+use crate::engine::claude;
 
 /// The session state a CLI run needs to build its command line.
 pub(crate) struct Req<'a> {
@@ -125,8 +125,8 @@ impl<P: Proto> Cli<P> {
 
     fn kill(&mut self) {
         if let Some(mut ch) = self.ch.take() {
-            live::untrack_pid(ch.id() as i32);
-            live::reap_pub(&mut ch);
+            claude::untrack_pid(ch.id() as i32);
+            claude::reap_pub(&mut ch);
         }
         self.rx = None;
     }
@@ -135,7 +135,7 @@ impl<P: Proto> Cli<P> {
 impl<P: Proto> Drop for Cli<P> {
     fn drop(&mut self) {
         if let Some(c) = &mut self.ch {
-            live::reap_pub(c);
+            claude::reap_pub(c);
         }
     }
 }
@@ -180,9 +180,9 @@ impl<P: Proto> Engine for Cli<P> {
         } else {
             Stdio::null()
         });
-        live::guard_pub(&mut cmd);
+        claude::guard_pub(&mut cmd);
         let mut ch = cmd.spawn().map_err(|e| spawn_err(P::NAME, &e))?;
-        live::track_child(&ch);
+        claude::track_child(&ch);
         if let (Some(mut si), Some(p)) = (ch.stdin.take(), inp) {
             thread::spawn(move || {
                 // lint-allow(drop-call-result): a child that closed stdin early explains itself on its output
@@ -254,7 +254,7 @@ impl<P: Proto> Engine for Cli<P> {
     fn ingest(&mut self, e: Value) -> Vec<Ev> {
         if e["type"] == "_eof" {
             if let Some(mut ch) = self.ch.take() {
-                live::untrack_pid(ch.id() as i32);
+                claude::untrack_pid(ch.id() as i32);
                 let _ = ch.wait();
             }
             self.rx = None;

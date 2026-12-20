@@ -1,8 +1,9 @@
-//! Engines other than Claude: each one implements [`Engine`] and reports what happens as
-//! [`Ev`]s, which [`App::apply`] turns into chat blocks in one place. The Claude engine
-//! (`live`) speaks Claude Code's control protocol and stays separate.
+//! The engines: each one implements [`Engine`] and reports what happens as [`Ev`]s, which
+//! [`App::apply`] turns into chat blocks in one place. Claude ([`claude`]) speaks Claude Code's
+//! control protocol; the parts of it that need the whole `App` arrive as [`Ev::Claude`].
 
 pub(crate) mod agy;
+pub(crate) mod claude;
 mod cli;
 pub(crate) mod codex;
 pub(crate) mod native;
@@ -127,7 +128,7 @@ pub(crate) enum Ev {
     /// Updates the background task `id` at the given tick.
     TaskEdit { id: String, f: TaskFill },
     /// A raw event from Claude, handled by Claude's own code in `App`.
-    Claude(crate::live::ClaudeEv),
+    Claude(crate::engine::claude::ClaudeEv),
     /// Index of the running model in the model list.
     ModelIx(usize),
     /// What a turn cost: seconds, new and cached tokens, dollars where known.
@@ -153,7 +154,7 @@ pub(crate) enum Reply {
     Claude,
 }
 
-/// An engine noname drives besides Claude.
+/// An engine noname drives: Claude, the native engine, or another CLI.
 pub(crate) trait Engine {
     /// Short name shown in messages, such as `codex`.
     fn name(&self) -> &'static str;
@@ -206,11 +207,11 @@ pub(crate) trait Engine {
     /// Environment folders whose `.claude/skills` this session may use.
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>);
     /// The Claude state, when this engine is Claude.
-    fn claude(&mut self) -> Option<&mut crate::live::Lv> {
+    fn claude(&mut self) -> Option<&mut crate::engine::claude::Lv> {
         None
     }
     /// The Claude state, when this engine is Claude.
-    fn claude_ref(&self) -> Option<&crate::live::Lv> {
+    fn claude_ref(&self) -> Option<&crate::engine::claude::Lv> {
         None
     }
     /// Makes the session forget its last `back` user messages and everything after them, so
@@ -371,7 +372,7 @@ impl App {
 
     /// Whether Claude drives this session.
     pub(crate) fn claude(&self) -> bool {
-        crate::live::clr(&self.en).is_some()
+        crate::engine::claude::clr(&self.en).is_some()
     }
 
     /// Name of the engine driving this session ("claude" when it is Claude).

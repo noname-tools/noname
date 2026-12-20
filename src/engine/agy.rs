@@ -339,7 +339,7 @@ fn tool(s: &Value, key: String, done: bool) -> Ev {
         Value::Null => String::new(),
         o => o.to_string(),
     };
-    let out = crate::live::strip_pub(&if st == St::Err { emsg } else { out });
+    let out = crate::engine::claude::strip_pub(&if st == St::Err { emsg } else { out });
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     let low = out.to_lowercase();
     let sum = match (k, st) {

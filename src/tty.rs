@@ -191,7 +191,7 @@ pub(crate) fn relay(c: &mut Command, cmd: &str) -> io::Result<String> {
     };
     drop(s);
     let pid = ch.id() as i32;
-    crate::live::track_pid(pid);
+    crate::engine::claude::track_pid(pid);
     let ps = Arc::new(Mutex::new(vt100::Parser::new(w.ws_row, w.ws_col, 0)));
     let stop = Arc::new(AtomicBool::new(false));
     let (p2, s2) = (ps.clone(), stop.clone());
@@ -268,7 +268,7 @@ pub(crate) fn relay(c: &mut Command, cmd: &str) -> io::Result<String> {
         crate::sys::term(pid);
         wait(&mut ch, Duration::from_secs(1));
     }
-    crate::live::reap_pub(&mut ch);
+    crate::engine::claude::reap_pub(&mut ch);
     // let the reader pass on what Claude Code wrote while it shut down (its terminal resets)
     let t = Instant::now();
     while !th.is_finished() && t.elapsed() < Duration::from_millis(500) {

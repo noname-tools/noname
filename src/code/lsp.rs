@@ -275,7 +275,7 @@ impl Lsp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = crate::sys::guard(&mut c).spawn()?;
-        crate::live::track_child(&child);
+        crate::engine::claude::track_child(&child);
         let inp = child
             .stdin
             .take()
@@ -611,7 +611,7 @@ impl Drop for Lsp {
         // lint-allow(drop-call-result): the server is killed right after, so a failed goodbye changes nothing
         let _ = self.write(&json!({"jsonrpc": "2.0", "id": 0, "method": "shutdown"}));
         let _ = self.child.kill();
-        crate::live::untrack_pid(i32::try_from(self.child.id()).unwrap_or(0));
+        crate::engine::claude::untrack_pid(i32::try_from(self.child.id()).unwrap_or(0));
     }
 }
 

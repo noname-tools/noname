@@ -9,7 +9,6 @@ pub mod code;
 mod engine;
 pub mod free;
 pub mod img;
-mod live;
 mod md;
 mod phone;
 mod proj;
@@ -49,6 +48,7 @@ use ratatui::crossterm::terminal::{
 use ratatui::prelude::*;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use engine::claude;
 pub use md::*;
 pub use ratatui::crossterm::event::{KeyCode as K, KeyEvent as Ke, KeyModifiers as M};
 pub use text::*;
@@ -1803,8 +1803,8 @@ impl App {
                 sweep::Mode::Delete => "delete".into(),
             },
             Setting::MoveFolder => sweep::folder(),
-            Setting::CodeMode => on(live::defcode()),
-            Setting::Profile => live::defprofile().unwrap_or_else(|| "default".into()),
+            Setting::CodeMode => on(claude::defcode()),
+            Setting::Profile => claude::defprofile().unwrap_or_else(|| "default".into()),
             Setting::CheckUpdates => {
                 if self.ups.is_empty() {
                     format!("{}  {}", upd::short(), upd::DATE)
@@ -1891,9 +1891,9 @@ impl App {
                 self.setinp(format!("/clear-folder {}", sweep::folder()));
             }
             Setting::CodeMode => {
-                let v = !live::defcode();
-                live::setdefcode(v);
-                live::setcodemode(v);
+                let v = !claude::defcode();
+                claude::setdefcode(v);
+                claude::setcodemode(v);
                 self.toast(format!("code mode at start  {}", on(v)));
             }
             Setting::Profile => self.cycprof(/* up = */ true),
@@ -1904,11 +1904,14 @@ impl App {
     /// Steps the profile noname starts with through the default and every `~/.claude-<name>` folder.
     pub fn cycprof(&mut self, up: bool) {
         let mut v: Vec<Option<String>> = vec![None];
-        v.extend(live::profiles().into_iter().map(Some));
+        v.extend(claude::profiles().into_iter().map(Some));
         let n = v.len();
-        let i = v.iter().position(|x| *x == live::defprofile()).unwrap_or(0);
+        let i = v
+            .iter()
+            .position(|x| *x == claude::defprofile())
+            .unwrap_or(0);
         let j = if up { (i + 1) % n } else { (i + n - 1) % n };
-        live::setdefprofile(v[j].as_deref());
+        claude::setdefprofile(v[j].as_deref());
         self.toast(format!(
             "profile at start  {}  (next start)",
             v[j].as_deref().unwrap_or("default")
@@ -3796,7 +3799,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     }
     sys::on_close(bye);
     #[cfg(unix)]
-    sys::on_hard(live::killnow);
+    sys::on_hard(claude::killnow);
     sys::title_keep();
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3893,16 +3896,16 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
         }
     }
     if let Some(v) = val {
-        let Ok(n) = live::profname(&v) else {
+        let Ok(n) = claude::profname(&v) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("bad profile name {v:?}: use letters, digits, - and _"),
             ));
         };
         if let Some(n) = &n {
-            std::fs::create_dir_all(live::profdir(n))?;
+            std::fs::create_dir_all(claude::profdir(n))?;
         }
-        live::setprofile(n);
+        claude::setprofile(n);
     }
     Ok(o)
 }
@@ -3911,7 +3914,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     let args: Vec<String> = std::env::args().skip(1).collect();
     let eng = engine_name(&args, std::env::var("NONAME_ENGINE").ok());
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
-        live::setcodemode(/* on = */ true);
+        claude::setcodemode(/* on = */ true);
     }
     // engine flags go first, so `noname --codex design` still finds the environment
     let args = profarg(strip_engine_flags(args))?;
@@ -4077,7 +4080,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         }
         if let Some(c) = a.ext.take() {
             let args = a.lhandoff();
-            let r = handoff(|| live::interactive(&c, &args));
+            let r = handoff(|| claude::interactive(&c, &args));
             a.lback(&c, r);
             term.clear()?;
             pv = None;
@@ -4403,7 +4406,7 @@ static SID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn bye() {
     // the children go first and on their own thread: giving back a terminal that was just closed
     // can block in the write, and the two second exit timer would end noname before they are killed
-    let k = std::thread::spawn(live::killall);
+    let k = std::thread::spawn(claude::killall);
     // hold stdout until the process exits, so the drawing loop cannot paint over the shell
     let o = io::stdout();
     let _g = o.lock();

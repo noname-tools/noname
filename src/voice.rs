@@ -323,7 +323,7 @@ impl Rec {
             .spawn()
             // lint-allow(flattened-error): the error type is a String shown to the user
             .map_err(|e| format!("could not record: {e}"))?;
-        crate::live::track_child(&ch);
+        crate::engine::claude::track_child(&ch);
         Ok(Rec {
             t: Instant::now(),
             ch,
@@ -358,7 +358,7 @@ impl Rec {
             // SAFETY: kill only sends a signal to the pid of our own child, which is not reaped yet.
             unsafe { libc::kill(self.ch.id() as i32, libc::SIGINT) };
             let _ = self.ch.wait();
-            crate::live::untrack_pid(self.ch.id() as i32);
+            crate::engine::claude::untrack_pid(self.ch.id() as i32);
         }
         #[cfg(windows)]
         {
@@ -383,7 +383,7 @@ impl Drop for Rec {
         if matches!(self.ch.try_wait(), Ok(None)) {
             let _ = self.ch.kill();
             let _ = self.ch.wait();
-            crate::live::untrack_pid(self.ch.id() as i32);
+            crate::engine::claude::untrack_pid(self.ch.id() as i32);
             rm(&wav());
         }
         #[cfg(windows)]

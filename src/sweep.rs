@@ -113,7 +113,7 @@ fn save(k: &str, v: &str) {
 
 /// Claude's own folder for the active profile (`~/.claude-<name>`, `CLAUDE_CONFIG_DIR` or `~/.claude`).
 fn base() -> PathBuf {
-    PathBuf::from(crate::live::claude_dir())
+    PathBuf::from(crate::engine::claude::claude_dir())
 }
 
 /// A session id as Claude writes it (hex and dashes). Anything else is refused, so an odd id can

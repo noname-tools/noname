@@ -146,7 +146,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
     for k in STRIP {
         c.env_remove(k);
     }
-    crate::live::tokenv_pub(&mut c);
+    crate::engine::claude::tokenv_pub(&mut c);
     c.arg("--settings")
         .arg(st.to_string())
         .args(args)
@@ -169,7 +169,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
     }
     let ch = c.spawn()?;
     drop(s);
-    crate::live::track_pid(ch.id() as i32);
+    crate::engine::claude::track_pid(ch.id() as i32);
     let ps = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
     let p2 = ps.clone();
     let mut f = File::from(m.try_clone()?);
@@ -283,7 +283,10 @@ impl Run {
         }
         a.extend(["--".into(), task.into()]);
         let (ch, m, ps) = pty(&a, cwd, &sig)?;
-        let tr = PathBuf::from(format!("{}/{id}.jsonl", crate::live::pdir_pub(cwd)));
+        let tr = PathBuf::from(format!(
+            "{}/{id}.jsonl",
+            crate::engine::claude::pdir_pub(cwd)
+        ));
         Ok(Run {
             ch,
             _m: m,
@@ -448,7 +451,7 @@ impl Run {
                     "The code agent stopped at a permission prompt. Use auto or bypass permission mode for code agents.\n\n{}",
                     self.tail()
                 )),
-                _ if crate::live::exited(&mut self.ch) && !self.sig.exists() => {
+                _ if crate::engine::claude::exited(&mut self.ch) && !self.sig.exists() => {
                     f(format!("The code agent exited early.\n\n{}", self.tail()))
                 }
                 _ if self.seen.elapsed() >= IDLE => f(format!(
@@ -594,7 +597,10 @@ impl Sess {
         } else {
             Some((save(&dir, &mut nimg, imgs)?, first.to_string()))
         };
-        let tr = PathBuf::from(format!("{}/{id}.jsonl", crate::live::pdir_pub(cwd)));
+        let tr = PathBuf::from(format!(
+            "{}/{id}.jsonl",
+            crate::engine::claude::pdir_pub(cwd)
+        ));
         // lint-allow(result-to-default): a transcript that does not exist yet starts reading at 0
         let pos = std::fs::metadata(&tr).map(|m| m.len()).unwrap_or(0);
         let (ch, m, ps) = pty(&a, cwd, &sig)?;
@@ -769,7 +775,7 @@ impl Sess {
                     let o = tagged(c, "local-command-stdout")
                         .or_else(|| tagged(c, "local-command-stderr"));
                     if let Some(o) = o {
-                        let o = crate::live::strip_pub(&o).trim().to_string();
+                        let o = crate::engine::claude::strip_pub(&o).trim().to_string();
                         if !o.is_empty() {
                             out.push(Se::Out(o));
                         }
@@ -868,7 +874,7 @@ impl Sess {
                 out.push(Se::Ask(self.tail(14)));
                 None
             }
-            _ if crate::live::exited(&mut self.ch) => {
+            _ if crate::engine::claude::exited(&mut self.ch) => {
                 Some(format!("The code mode session exited.\n\n{}", self.tail(12)))
             }
             _ => None,
@@ -885,7 +891,7 @@ impl Sess {
 #[cfg(unix)]
 impl Drop for Sess {
     fn drop(&mut self) {
-        crate::live::reap_pub(&mut self.ch);
+        crate::engine::claude::reap_pub(&mut self.ch);
         // lint-allow(drop-call-result): cleanup in drop has nowhere to report, the folder is in the temp dir
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -894,7 +900,7 @@ impl Drop for Sess {
 impl Drop for Run {
     fn drop(&mut self) {
         #[cfg(unix)]
-        crate::live::reap_pub(&mut self.ch);
+        crate::engine::claude::reap_pub(&mut self.ch);
         // lint-allow(drop-call-result): cleanup in drop has nowhere to report, the folder is in the temp dir
         let _ = std::fs::remove_dir_all(&self.dir);
     }

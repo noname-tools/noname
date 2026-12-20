@@ -246,12 +246,12 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::live::guard_pub(&mut cmd);
+    crate::engine::claude::guard_pub(&mut cmd);
     let mut ch = match cmd.spawn() {
         Ok(ch) => ch,
         Err(e) => return Out::err(format!("shell failed to start: {e}")),
     };
-    crate::live::track_child(&ch);
+    crate::engine::claude::track_child(&ch);
     let pipe = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -278,11 +278,11 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
             Ok(Some(st)) => break Some(st),
             Ok(None) if stop.load(Ordering::Relaxed) => {
                 stopped = true;
-                crate::live::reap_pub(&mut ch);
+                crate::engine::claude::reap_pub(&mut ch);
                 break None;
             }
             Ok(None) if t0.elapsed() > Duration::from_secs(secs) => {
-                crate::live::reap_pub(&mut ch);
+                crate::engine::claude::reap_pub(&mut ch);
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -293,7 +293,7 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     // would hold the output pipes open and the reads below would never end
     #[cfg(unix)]
     crate::sys::kill(ch.id() as i32);
-    crate::live::untrack_pid(ch.id() as i32);
+    crate::engine::claude::untrack_pid(ch.id() as i32);
     let mut out = o.join().unwrap_or_default();
     let er = e.join().unwrap_or_default();
     if !er.is_empty() {
@@ -302,7 +302,7 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
         }
         out.push_str(&er);
     }
-    let out = crate::live::strip_pub(&out);
+    let out = crate::engine::claude::strip_pub(&out);
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     let (ok, sum, note) = match st.and_then(|s| s.code()) {
         Some(0) => (

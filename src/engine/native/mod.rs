@@ -725,8 +725,8 @@ impl Engine for Native {
         if let Some(c) = &self.ctl {
             c.stop.store(true, Ordering::Relaxed);
             if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
-                crate::live::untrack_pid(ch.id() as i32);
-                crate::live::reap_pub(&mut ch);
+                crate::engine::claude::untrack_pid(ch.id() as i32);
+                crate::engine::claude::reap_pub(&mut ch);
             }
         }
         // what the turn did so far stays, so the model knows about files it already changed

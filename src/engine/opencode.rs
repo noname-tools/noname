@@ -251,7 +251,7 @@ pub(crate) fn run_cli(args: Vec<String>) {
             }
             Err(e) => format!("opencode {}: {e}", args.join(" ")),
         };
-        let t = clean(&args, &crate::live::strip_pub(&t));
+        let t = clean(&args, &crate::engine::claude::strip_pub(&t));
         OC_OUT.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     });
 }
@@ -370,7 +370,7 @@ fn tool(p: &Value) -> Option<Ev> {
         "completed" => St::Ok,
         _ => St::Run,
     };
-    let out = crate::live::strip_pub(&if st == St::Err {
+    let out = crate::engine::claude::strip_pub(&if st == St::Err {
         sv(s, "error")
     } else {
         sv(s, "output")

@@ -8,8 +8,8 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use super::*;
 use crate::engine::{Engine, Ev, Prompt, Reply, one};
+use crate::*;
 
 pub(crate) struct Lv {
     inp: ChildStdin,
@@ -63,8 +63,10 @@ pub(crate) fn clr(en: &Option<Box<dyn Engine>>) -> Option<&Lv> {
     en.as_ref().and_then(|e| e.claude_ref())
 }
 
-/// Claude in the engine slot. Its turns still run through `App`'s `l*` methods, which reach
-/// this state through [`cl`]; the methods here are what the other engines' paths ask of it.
+/// Claude in the engine slot. Prompts, stopping, answers and commands come in through this
+/// trait like for every engine; events that need the whole `App` (settings panels, permission
+/// dialogs, Code Mode) come back as [`Ev::Claude`] and run in the `App` methods below, which
+/// reach this state through [`cl`].
 impl Engine for Lv {
     fn name(&self) -> &'static str {
         "claude"
@@ -3132,7 +3134,8 @@ impl App {
         }
     }
 
-    /// The part of the Claude event handler not yet moved into [`translate`].
+    /// Handles the Claude events [`translate`] leaves to `App`: they read or change more of it
+    /// than chat blocks.
     fn lev(&mut self, e: Value) {
         let ty = e["type"].as_str().unwrap_or("").to_string();
         match ty.as_str() {
