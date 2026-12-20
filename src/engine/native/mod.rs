@@ -65,6 +65,41 @@ pub(crate) struct Native {
 
 /// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
 /// `noname/sessions` under `XDG_DATA_HOME` or `~/.local/share`.
+/// The text of a user message's `content`, a string or a list of parts with images.
+fn user_text(c: &Value) -> String {
+    match c {
+        Value::Array(ps) => {
+            let t: Vec<&str> = ps.iter().filter_map(|p| p["text"].as_str()).collect();
+            if t.is_empty() {
+                "[image]".into()
+            } else {
+                t.join(" ")
+            }
+        }
+        _ => c.as_str().unwrap_or("").trim().to_string(),
+    }
+}
+
+/// Where to cut `hist` so its last `back` user messages and everything after them go.
+fn cut(hist: &[Value], back: usize) -> Result<usize, String> {
+    let users: Vec<usize> = hist
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user")
+        .map(|(i, _)| i)
+        .collect();
+    users
+        .len()
+        .checked_sub(back)
+        .and_then(|k| users.get(k).copied())
+        .ok_or_else(|| {
+            format!(
+                "the session has {} messages, the chat {back} to drop",
+                users.len()
+            )
+        })
+}
+
 fn sdir() -> PathBuf {
     #[cfg(windows)]
     if let Ok(a) = std::env::var("LOCALAPPDATA") {
@@ -716,7 +751,8 @@ impl Engine for Native {
                 for m in &msgs {
                     let t = m["content"].as_str().unwrap_or("").trim();
                     match m["role"].as_str() {
-                        Some("user") if !t.is_empty() => self.note(Ev::User(t.to_string())),
+                        // every user message gets a chat block, so a rewind counts the same messages
+                        Some("user") => self.note(Ev::User(user_text(&m["content"]))),
                         Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
                         _ => {}
                     }
@@ -730,6 +766,17 @@ impl Engine for Native {
 
     fn session(&self) -> Option<String> {
         (!self.sid.is_empty()).then(|| self.sid.clone())
+    }
+
+    fn rewind(&mut self, back: usize) -> Result<(), String> {
+        self.stop();
+        if back == 0 {
+            return Ok(());
+        }
+        let cut = cut(&self.hist, back)?;
+        self.hist.truncate(cut);
+        self.save();
+        Ok(())
     }
 
     fn answer(&mut self, c: char) {
@@ -850,6 +897,22 @@ impl Engine for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rewind_cuts_before_the_first_dropped_user_message() {
+        let h = vec![
+            json!({"role": "user", "content": "one"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+            json!({"role": "tool", "content": "out"}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "two"}]}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        assert_eq!(cut(&h, 1), Ok(4));
+        assert_eq!(cut(&h, 2), Ok(0));
+        assert!(cut(&h, 3).is_err());
+        assert_eq!(user_text(&h[4]["content"]), "two");
+    }
 
     #[test]
     fn dates_are_civil() {

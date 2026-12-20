@@ -1,8 +1,12 @@
-//! The Codex engine: one `codex exec --json` per message.
+//! The Codex engine: one `codex exec --json` per message. Rewinding forks the session through
+//! `codex app-server`, which `codex exec` has no flag for.
 
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::cli::{Proto, Req};
 use super::{Call, Ev, one, sv, tail};
@@ -58,6 +62,121 @@ impl Proto for Codex {
 
     fn limits(&self) -> bool {
         true
+    }
+
+    fn rewind(&mut self, sid: &str, back: usize) -> Result<Option<String>, String> {
+        let mut rpc = Rpc::start()?;
+        rpc.call(
+            "initialize",
+            json!({"clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")}}),
+        )?;
+        rpc.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+        let mut turns = vec![];
+        let mut cur = Value::Null;
+        loop {
+            let r = rpc.call(
+                "thread/turns/list",
+                json!({"threadId": sid, "sortDirection": "asc", "cursor": cur}),
+            )?;
+            turns.extend(r["data"].as_array().cloned().unwrap_or_default());
+            cur = r["nextCursor"].clone();
+            if cur.is_null() {
+                break;
+            }
+        }
+        let Some(last) = kept(&turns, back)? else {
+            return Ok(None);
+        };
+        let r = rpc.call(
+            "thread/fork",
+            json!({"threadId": sid, "lastTurnId": last, "excludeTurns": true}),
+        )?;
+        r["thread"]["id"]
+            .as_str()
+            .map(|id| Some(id.to_string()))
+            .ok_or_else(|| "codex did not name the rewound session".to_string())
+    }
+}
+
+/// The id of the last turn to keep when `back` turns are dropped from `turns` (oldest first),
+/// or `None` when none is left.
+fn kept(turns: &[Value], back: usize) -> Result<Option<String>, String> {
+    if back > turns.len() {
+        return Err(format!(
+            "the session has {} turns, the chat {back} to drop",
+            turns.len()
+        ));
+    }
+    Ok(turns[..turns.len() - back].last().map(|t| sv(t, "id")))
+}
+
+/// A short lived `codex app-server`, spoken to with JSON-RPC over stdio.
+struct Rpc {
+    ch: Child,
+    inp: ChildStdin,
+    rx: Receiver<Value>,
+    id: u64,
+}
+
+impl Rpc {
+    fn start() -> Result<Rpc, String> {
+        let mut cmd = Command::new(crate::sys::bin("codex"));
+        cmd.arg("app-server")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        crate::live::guard_pub(&mut cmd);
+        let mut ch = cmd.spawn().map_err(|e| super::spawn_err("codex", &e))?;
+        crate::live::track_child(&ch);
+        let (Some(inp), Some(out)) = (ch.stdin.take(), ch.stdout.take()) else {
+            crate::live::reap_pub(&mut ch);
+            return Err("codex app-server has no pipes".into());
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&l)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Rpc { ch, inp, rx, id: 0 })
+    }
+
+    fn send(&mut self, v: &Value) -> Result<(), String> {
+        match writeln!(self.inp, "{v}").and_then(|()| self.inp.flush()) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!("codex app-server: {e}")),
+        }
+    }
+
+    /// Sends request `m` and waits for its result.
+    fn call(&mut self, m: &str, params: Value) -> Result<Value, String> {
+        self.id += 1;
+        let id = self.id;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": m, "params": params}))?;
+        loop {
+            let v = self
+                .rx
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|_| format!("codex app-server did not answer {m}"))?;
+            if v["id"] != id {
+                continue;
+            }
+            if let Some(e) = v.get("error") {
+                return Err(format!("codex: {}", one(&sv(e, "message"), 200)));
+            }
+            return Ok(v["result"].clone());
+        }
+    }
+}
+
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        crate::live::untrack_pid(self.ch.id() as i32);
+        crate::live::reap_pub(&mut self.ch);
     }
 }
 
@@ -240,6 +359,15 @@ mod tests {
     use super::super::Prompt;
     use super::super::cli::Cli;
     use super::*;
+
+    #[test]
+    fn a_rewind_keeps_the_turns_before_the_dropped_ones() {
+        let t: Vec<Value> = ["a", "b", "c"].iter().map(|i| json!({"id": i})).collect();
+        assert_eq!(kept(&t, 0), Ok(Some("c".into())));
+        assert_eq!(kept(&t, 1), Ok(Some("b".into())));
+        assert_eq!(kept(&t, 3), Ok(None));
+        assert!(kept(&t, 4).is_err());
+    }
 
     fn args(c: &Cli<Codex>, x: &str) -> (Vec<String>, Option<String>) {
         let p = Prompt {

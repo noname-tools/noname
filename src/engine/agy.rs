@@ -404,6 +404,16 @@ mod tests {
         App::with_engine(Box::new(cli(vec![]))).unwrap()
     }
 
+    #[test]
+    fn a_rewind_the_engine_cannot_do_leaves_the_chat_alone() {
+        let mut a = app();
+        a.apply(Ev::User("one".into()));
+        a.apply(Ev::User("two".into()));
+        let i = a.users()[1];
+        a.rewind(i, 1);
+        assert_eq!(a.users().len(), 2);
+    }
+
     fn sid(a: &App) -> Option<String> {
         a.en.as_ref().unwrap().session()
     }

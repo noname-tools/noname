@@ -2886,6 +2886,21 @@ impl App {
             self.lrewind(i, mode);
             return;
         }
+        let back = self.bs[i.min(self.bs.len())..]
+            .iter()
+            .filter(|b| matches!(b, B::U(..)))
+            .count();
+        let r = self.en.as_mut().map(|e| {
+            if mode == 2 {
+                Err(format!("{} cannot rewind files", e.name()))
+            } else {
+                e.rewind(back)
+            }
+        });
+        if let Some(Err(m)) = r {
+            self.toast(format!("rewind failed: {m}"));
+            return;
+        }
         if mode != 2 {
             if let Some(B::U(t, _)) = self.bs.get(i) {
                 self.inp = t.clone();
@@ -2895,7 +2910,11 @@ impl App {
             self.q.clear();
             self.busy = false;
         }
-        self.toast("rewound");
+        self.toast(if self.en.is_some() && mode == 0 {
+            "rewound the conversation, files stay as they are"
+        } else {
+            "rewound"
+        });
     }
 
     /// Handles one key press, and records an undo step when the input text changes.

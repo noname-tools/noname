@@ -61,6 +61,11 @@ pub(crate) trait Proto {
     fn limits(&self) -> bool {
         false
     }
+    /// Copies session `sid` without its last `back` turns and returns the copy's id, or `None`
+    /// when nothing is left, so the next message starts a new session.
+    fn rewind(&mut self, _sid: &str, _back: usize) -> Result<Option<String>, String> {
+        Err(format!("{} cannot rewind its session", Self::NAME))
+    }
 }
 
 /// An engine that runs CLI `P` once per message.
@@ -298,6 +303,22 @@ impl<P: Proto> Engine for Cli<P> {
 
     fn limits(&self) -> bool {
         self.p.limits()
+    }
+
+    fn rewind(&mut self, back: usize) -> Result<(), String> {
+        self.kill();
+        if back == 0 {
+            return Ok(());
+        }
+        let Some(sid) = self.tid.clone() else {
+            return Err(format!("{} has not named its session yet", P::NAME));
+        };
+        self.tid = self.p.rewind(&sid, back)?;
+        self.last = false;
+        if self.tid.is_none() {
+            self.primed = false;
+        }
+        Ok(())
     }
 
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {

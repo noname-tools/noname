@@ -118,6 +118,15 @@ pub(crate) trait Engine {
     fn answer(&mut self, _c: char) {}
     /// Environment folders whose `.claude/skills` this session may use.
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>);
+    /// Makes the session forget its last `back` user messages and everything after them, so
+    /// the next message continues from there. Files stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when the engine cannot rewind its session.
+    fn rewind(&mut self, _back: usize) -> Result<(), String> {
+        Err(format!("{} cannot rewind its session", self.name()))
+    }
 }
 
 /// Skills under the environment folders `dirs` as (name, description, path of SKILL.md).
