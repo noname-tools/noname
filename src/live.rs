@@ -9,7 +9,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::engine::one;
+use crate::engine::{Ev, one};
 
 pub(crate) struct Lv {
     inp: ChildStdin,
@@ -964,6 +964,115 @@ fn gsum(m: &Value, ls: &[&str]) -> String {
 
 fn sv(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+/// Turns one Claude Code stream event into engine events, or hands it back when the old
+/// handler in [`App`] still owns it.
+fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
+    if e.get("parent_tool_use_id").is_some_and(Value::is_string) {
+        return Err(e);
+    }
+    let ev = match (
+        e["type"].as_str().unwrap_or(""),
+        e["subtype"].as_str().unwrap_or(""),
+    ) {
+        ("system", "bridge_state") => match e["state"].as_str().unwrap_or("") {
+            "connected" => Ev::Toast("remote control  connected".into()),
+            "reconnecting" => Ev::Toast("remote control  reconnecting…".into()),
+            "failed" | "disconnected" | "ended" | "off" | "policy_disabled" => {
+                l.rc = false;
+                Ev::Toast(format!("remote control  {}", sv(&e, "state")))
+            }
+            _ => return Ok(vec![]),
+        },
+        ("system", "compact_boundary") => Ev::Sys("conversation compacted".into()),
+        ("system", "local_command_output") => {
+            let c = strip(&sv(&e, "content"));
+            if c.trim().is_empty() {
+                return Ok(vec![]);
+            }
+            Ev::Reply(c.trim().to_string())
+        }
+        ("system", "api_retry" | "api_error") => {
+            let (at, mx) = (
+                e["attempt"]
+                    .as_u64()
+                    .or(e["retry_attempt"].as_u64())
+                    .unwrap_or(0),
+                e["max_retries"].as_u64().unwrap_or(0),
+            );
+            let ms = e["retry_delay_ms"]
+                .as_u64()
+                .or(e["retry_in_ms"].as_u64())
+                .unwrap_or(0);
+            let st = e["error_status"].as_u64().or(e["error"]["status"].as_u64());
+            let why = match st {
+                Some(429) => "rate limited".to_string(),
+                Some(529) => "overloaded".to_string(),
+                Some(s) => format!("error {s}"),
+                None => "connection error".to_string(),
+            };
+            Ev::Retry {
+                why: format!("{why}  ·  attempt {at}/{mx}"),
+                ms,
+            }
+        }
+        ("system", "model_fallback") => {
+            let c = sv(&e, "content");
+            let f = sv(&e, "fallback_model");
+            Ev::Sys(if c.is_empty() {
+                format!(
+                    "switched to {} ({})",
+                    mnm(&f),
+                    sv(&e, "trigger").replace('_', " ")
+                )
+            } else {
+                one(&c, 200)
+            })
+        }
+        ("system", "notification") => {
+            let t = sv(&e, "text");
+            if t.is_empty() {
+                return Ok(vec![]);
+            }
+            Ev::Toast(one(&t, 60))
+        }
+        ("system", "permission_denied") => {
+            let r = sv(&e, "decision_reason_type");
+            let t = mk(&sv(&e, "tool_name"), &Value::Null);
+            Ev::Sys(format!(
+                "{} denied{}",
+                t.nm,
+                if r.is_empty() {
+                    String::new()
+                } else {
+                    format!(" by {r}")
+                }
+            ))
+        }
+        ("system", "session_title_changed") => Ev::Title(one(&sv(&e, "title"), 80)),
+        ("prompt_suggestion", _) => {
+            let x = sv(&e, "suggestion");
+            if x.trim().is_empty() {
+                return Ok(vec![]);
+            }
+            Ev::Suggest(x.trim().to_string())
+        }
+        ("rate_limit_event", _) => {
+            let i = &e["rate_limit_info"];
+            let Some(u) = i["utilization"].as_f64() else {
+                return Ok(vec![]);
+            };
+            let u = Some((u * 100.0) as f32);
+            match i["rateLimitType"].as_str().unwrap_or("") {
+                "five_hour" => Ev::Limits { h5: u, d7: None },
+                "seven_day" => Ev::Limits { h5: None, d7: u },
+                _ => return Ok(vec![]),
+            }
+        }
+        _ => return Err(e),
+    };
+    Ok(vec![ev])
 }
 
 fn mk(name: &str, i: &Value) -> Tool {
@@ -2713,6 +2822,22 @@ impl App {
     }
 
     fn ev(&mut self, e: Value) {
+        let r = match &mut self.lv {
+            Some(l) => translate(l, e),
+            None => Err(e),
+        };
+        match r {
+            Ok(evs) => {
+                for x in evs {
+                    self.apply(x);
+                }
+            }
+            Err(e) => self.lev(e),
+        }
+    }
+
+    /// The part of the Claude event handler not yet moved into [`translate`].
+    fn lev(&mut self, e: Value) {
         let ty = e["type"].as_str().unwrap_or("").to_string();
         if let Some(p) = e.get("parent_tool_use_id").and_then(|v| v.as_str()) {
             let mut p = p.to_string();
@@ -2746,17 +2871,6 @@ impl App {
         }
         match ty.as_str() {
             "system" => match e["subtype"].as_str().unwrap_or("") {
-                "bridge_state" => match e["state"].as_str().unwrap_or("") {
-                    "connected" => self.toast("remote control  connected"),
-                    "reconnecting" => self.toast("remote control  reconnecting…"),
-                    "failed" | "disconnected" | "ended" | "off" | "policy_disabled" => {
-                        if let Some(l) = &mut self.lv {
-                            l.rc = false;
-                        }
-                        self.toast(format!("remote control  {}", sv(&e, "state")));
-                    }
-                    _ => {}
-                },
                 "init" => {
                     let sid = sv(&e, "session_id");
                     let cwd = sv(&e, "cwd");
@@ -2804,70 +2918,6 @@ impl App {
                         self.mode = i;
                     }
                 }
-                "compact_boundary" => self.bs.push(B::Sys("conversation compacted".into())),
-                "local_command_output" => {
-                    let c = strip(&sv(&e, "content"));
-                    if !c.trim().is_empty() {
-                        self.bs.push(B::T(c.trim().to_string()));
-                    }
-                }
-                "api_retry" | "api_error" => {
-                    let (at, mx) = (
-                        e["attempt"]
-                            .as_u64()
-                            .or(e["retry_attempt"].as_u64())
-                            .unwrap_or(0),
-                        e["max_retries"].as_u64().unwrap_or(0),
-                    );
-                    let ms = e["retry_delay_ms"]
-                        .as_u64()
-                        .or(e["retry_in_ms"].as_u64())
-                        .unwrap_or(0);
-                    let st = e["error_status"].as_u64().or(e["error"]["status"].as_u64());
-                    let why = match st {
-                        Some(429) => "rate limited".to_string(),
-                        Some(529) => "overloaded".to_string(),
-                        Some(s) => format!("error {s}"),
-                        None => "connection error".to_string(),
-                    };
-                    self.retry = Some((
-                        format!("{why}  ·  attempt {at}/{mx}"),
-                        self.t + ms * 30 / 1000,
-                    ));
-                }
-                "model_fallback" => {
-                    let c = sv(&e, "content");
-                    let f = sv(&e, "fallback_model");
-                    self.bs.push(B::Sys(if c.is_empty() {
-                        format!(
-                            "switched to {} ({})",
-                            mnm(&f),
-                            sv(&e, "trigger").replace('_', " ")
-                        )
-                    } else {
-                        one(&c, 200)
-                    }));
-                }
-                "notification" => {
-                    let t = sv(&e, "text");
-                    if !t.is_empty() {
-                        self.toast(one(&t, 60));
-                    }
-                }
-                "permission_denied" => {
-                    let r = sv(&e, "decision_reason_type");
-                    let t = mk(&sv(&e, "tool_name"), &Value::Null);
-                    self.bs.push(B::Sys(format!(
-                        "{} denied{}",
-                        t.nm,
-                        if r.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" by {r}")
-                        }
-                    )));
-                }
-                "session_title_changed" => self.stitle = one(&sv(&e, "title"), 80),
                 "hook_started" => {
                     let id = sv(&e, "hook_id");
                     let now = self.t;
@@ -3398,22 +3448,6 @@ impl App {
                     }
                     if let Some(u) = rl["seven_day"]["utilization"].as_f64() {
                         self.d7 = u as f32;
-                    }
-                }
-            }
-            "prompt_suggestion" => {
-                let x = sv(&e, "suggestion");
-                if !x.trim().is_empty() && self.inp.is_empty() {
-                    self.sug = Some(x.trim().to_string());
-                }
-            }
-            "rate_limit_event" => {
-                let i = &e["rate_limit_info"];
-                if let Some(u) = i["utilization"].as_f64() {
-                    match i["rateLimitType"].as_str().unwrap_or("") {
-                        "five_hour" => self.h5 = (u * 100.0) as f32,
-                        "seven_day" => self.d7 = (u * 100.0) as f32,
-                        _ => {}
                     }
                 }
             }

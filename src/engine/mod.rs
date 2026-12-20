@@ -70,6 +70,16 @@ pub(crate) enum Ev {
     Recap { tok: u64, secs: Option<f32> },
     /// The turn is over.
     Done,
+    /// A short note at the bottom of the screen.
+    Toast(String),
+    /// A suggestion for the next message, shown while the input is empty.
+    Suggest(String),
+    /// Usage of the 5-hour and the weekly limit in percent, where the engine reports one.
+    Limits { h5: Option<f32>, d7: Option<f32> },
+    /// The session's title.
+    Title(String),
+    /// The engine retries a failed request: why, and in how many milliseconds.
+    Retry { why: String, ms: u64 },
 }
 
 /// What an engine did with a slash command.
@@ -506,6 +516,22 @@ impl App {
                 self.bs
                     .push(B::Rc(format!("{secs:.1}s  ·  {} tok", tokens(tok)), now));
             }
+            Ev::Toast(t) => self.toast(t),
+            Ev::Suggest(x) => {
+                if self.inp.is_empty() {
+                    self.sug = Some(x);
+                }
+            }
+            Ev::Limits { h5, d7 } => {
+                if let Some(u) = h5 {
+                    self.h5 = u;
+                }
+                if let Some(u) = d7 {
+                    self.d7 = u;
+                }
+            }
+            Ev::Title(t) => self.stitle = t,
+            Ev::Retry { why, ms } => self.retry = Some((why, self.t + ms * 30 / 1000)),
             Ev::Done => {
                 self.busy = false;
                 self.sb = None;
