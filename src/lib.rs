@@ -635,6 +635,10 @@ pub struct App {
     /// Current effort level as text.
     pub effs: String,
     lv: Option<live::Lv>,
+    /// Index in `bs` where the running turn's output begins.
+    tb: usize,
+    /// Weekly limit usage when the turn began, or below 0 before the first turn.
+    w0: f32,
     /// The engine when it is not Claude.
     en: Option<Box<dyn engine::Engine>>,
     /// Chat block of each key the engine reported, for updating it in place.
@@ -1002,6 +1006,8 @@ impl App {
             mname: MODELS[0].into(),
             effs: EFF[2].into(),
             lv: None,
+            tb: 0,
+            w0: -1.0,
             en: None,
             keys: engine::Keys::new(),
             bgw: None,

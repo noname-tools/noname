@@ -28,18 +28,32 @@ pub(crate) struct Lv {
     args: Vec<String>,
     brx: Option<Receiver<Value>>,
     bch: Option<Child>,
-    tb: usize,
     uid: HashMap<usize, String>,
     rwp: Option<(usize, bool)>,
     rc: bool,
     c0: f64,
-    w0: f32,
     pub cmds: Vec<(String, String)>,
     cms: Vec<Cmr>,
     #[cfg(unix)]
     cs: Option<crate::cm::Sess>,
     #[cfg_attr(windows, allow(dead_code))]
     cre: bool,
+}
+
+impl Lv {
+    /// Writes one line to Claude's stdin.
+    fn send(&mut self, v: &Value) {
+        let _ = writeln!(self.inp, "{v}");
+        // lint-allow(drop-call-result): a dead claude is noticed through its closed output, not here
+        let _ = self.inp.flush();
+    }
+
+    /// Sends control request `req`, with an id that starts with `tag`.
+    fn ctrl(&mut self, tag: &str, req: Value) {
+        self.rid += 1;
+        let id = format!("{tag}-{}", self.rid);
+        self.send(&json!({"type": "control_request", "request_id": id, "request": req}));
+    }
 }
 
 struct Cmr {
@@ -1051,6 +1065,33 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
             ))
         }
         ("system", "session_title_changed") => Ev::Title(one(&sv(&e, "title"), 80)),
+        ("result", _) => {
+            l.ctrl("get", json!({"subtype": "get_settings"}));
+            let tot = e["total_cost_usd"].as_f64().unwrap_or(0.0);
+            let u = &e["usage"];
+            // cache reads repeat the whole context on every call, so they are shown apart
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            let usd = (!e["total_cost_usd"].is_null()).then(|| (tot - l.c0).max(0.0));
+            if tot > 0.0 {
+                l.c0 = tot;
+            }
+            l.ctrl("ctx", json!({"subtype": "get_context_usage"}));
+            l.ctrl("use", json!({"subtype": "get_usage"}));
+            return Ok(vec![
+                Ev::End {
+                    text: sv(&e, "result"),
+                    error: e["is_error"] == true,
+                    why: rerr(&e),
+                },
+                Ev::Cost {
+                    secs: e["duration_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0,
+                    tok: n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens"),
+                    cached: n("cache_read_input_tokens"),
+                    usd,
+                },
+                Ev::Done,
+            ]);
+        }
         ("prompt_suggestion", _) => {
             let x = sv(&e, "suggestion");
             if x.trim().is_empty() {
@@ -1362,12 +1403,10 @@ impl App {
             args,
             brx: None,
             bch: None,
-            tb: 0,
             uid: HashMap::new(),
             rwp: None,
             rc: false,
             c0: 0.0,
-            w0: -1.0,
             cmds: vec![],
             cms: vec![],
             #[cfg(unix)]
@@ -1530,9 +1569,7 @@ impl App {
 
     fn send(&mut self, v: Value) {
         if let Some(l) = &mut self.lv {
-            let _ = writeln!(l.inp, "{v}");
-            // lint-allow(drop-call-result): a dead claude is noticed through its closed output, not here
-            let _ = l.inp.flush();
+            l.send(&v);
         }
     }
 
@@ -1607,10 +1644,9 @@ impl App {
     }
 
     fn ctrl(&mut self, tag: &str, req: Value) {
-        let Some(l) = &mut self.lv else { return };
-        l.rid += 1;
-        let id = format!("{tag}-{}", l.rid);
-        self.send(json!({"type": "control_request", "request_id": id, "request": req}));
+        if let Some(l) = &mut self.lv {
+            l.ctrl(tag, req);
+        }
     }
 
     pub(crate) fn lsubmit(&mut self, s: String) {
@@ -1626,11 +1662,8 @@ impl App {
             self.t0 = self.t;
         }
         self.bs.push(B::U(s.clone(), self.clock()));
-        let w = self.d7;
-        if let Some(l) = &mut self.lv {
-            l.tb = self.bs.len();
-            l.w0 = w;
-        }
+        self.tb = self.bs.len();
+        self.w0 = self.d7;
         self.busy = true;
         self.sb = None;
         let c = match self.content(&s) {
@@ -1775,11 +1808,8 @@ impl App {
                     self.t0 = self.t;
                 }
                 self.bs.push(B::Sys(format!("/{r}")));
-                let w = self.d7;
-                if let Some(l) = &mut self.lv {
-                    l.tb = self.bs.len();
-                    l.w0 = w;
-                }
+                self.tb = self.bs.len();
+                self.w0 = self.d7;
                 self.busy = true;
                 self.send(json!({"type": "user", "message": {"role": "user", "content": format!("/{r}")}}));
             }
@@ -2371,10 +2401,9 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let n = self.bs.len();
+        self.tb = self.bs.len();
+        self.w0 = w;
         let Some(l) = &mut self.lv else { return };
-        l.tb = n;
-        l.w0 = w;
         if l.cre && l.cs.as_ref().is_some_and(|c| !c.busy) {
             l.cs = None;
         }
@@ -3076,7 +3105,7 @@ impl App {
                 self.se(&e["event"])
             }
             "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
-                let tb = self.lv.as_ref().map(|l| l.tb).unwrap_or(0);
+                let tb = self.tb;
                 let c = self
                     .bs
                     .iter()
@@ -3451,64 +3480,6 @@ impl App {
                     }
                 }
             }
-            "result" => {
-                self.busy = false;
-                self.sb = None;
-                self.syncset();
-                let tb = self.lv.as_ref().map(|l| l.tb).unwrap_or(0);
-                let txt = sv(&e, "result");
-                let quiet = !self
-                    .bs
-                    .iter()
-                    .skip(tb)
-                    .any(|b| matches!(b, B::T(_) | B::Tl(_)));
-                if self.ext.is_some() {
-                    // the "isn't available" notice: the command runs in interactive Claude Code instead
-                } else if (quiet || e["is_error"] == true) && !txt.trim().is_empty() {
-                    self.bs.push(B::T(txt));
-                } else if txt.trim().is_empty()
-                    && let Some(x) = rerr(&e)
-                {
-                    self.bs.push(B::Sys(x));
-                }
-                for b in self.bs.iter_mut() {
-                    if let B::Tl(t) = b
-                        && t.st == St::Run
-                    {
-                        t.st = St::Ok;
-                        t.t1 = self.t;
-                    }
-                }
-                let tot = e["total_cost_usd"].as_f64().unwrap_or(0.0);
-                let u = &e["usage"];
-                // cache reads repeat the whole context on every call, so they are shown apart
-                let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                let cached = n("cache_read_input_tokens");
-                let tok = n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
-                let secs = e["duration_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0;
-                let (c0, w0) = self.lv.as_ref().map(|l| (l.c0, l.w0)).unwrap_or((0.0, 0.0));
-                let dw = if w0 >= 0.0 { self.d7 - w0 } else { 0.0 };
-                if tok + cached > 0 {
-                    let usd = if e["total_cost_usd"].is_null() {
-                        -1.0
-                    } else {
-                        (tot - c0).max(0.0)
-                    };
-                    let mut r = rcfmt(secs, tok, cached, usd, dw);
-                    let ne = self.tedits();
-                    if ne > 0 {
-                        r += &format!("  ·  {ne} edit{}", if ne == 1 { "" } else { "s" });
-                    }
-                    self.bs.push(B::Rc(r, self.t.max(1)));
-                }
-                if let Some(l) = &mut self.lv
-                    && tot > 0.0
-                {
-                    l.c0 = tot;
-                }
-                self.ctrl("ctx", json!({"subtype": "get_context_usage"}));
-                self.ctrl("use", json!({"subtype": "get_usage"}));
-            }
             "_eof" => {
                 self.busy = false;
                 if let Some(l) = &mut self.lv {
@@ -3612,8 +3583,8 @@ impl App {
             .push(B::Sys(format!("resumed  {}", &sid[..8.min(sid.len())])));
         self.bs.extend(keep);
         let n = self.bs.len();
+        self.tb = n;
         if let Some(l) = &mut self.lv {
-            l.tb = n;
             l.lb = n;
         }
     }
@@ -3701,18 +3672,18 @@ impl App {
             args: base,
             brx: None,
             bch: None,
-            tb: 0,
             uid,
             rwp: None,
             rc: false,
             c0: 0.0,
-            w0: -1.0,
             cmds,
             cms: vec![],
             #[cfg(unix)]
             cs: None,
             cre: false,
         });
+        self.tb = 0;
+        self.w0 = -1.0;
         self.bs.truncate(i);
         self.ask = None;
         self.qa = None;
@@ -4156,18 +4127,17 @@ mod queue_tests {
             args: vec![],
             brx: None,
             bch: None,
-            tb: 0,
             uid: HashMap::new(),
             rwp: None,
             rc: false,
             c0: 0.0,
-            w0: 0.0,
             cmds: vec![],
             cms: vec![],
             #[cfg(unix)]
             cs: None,
             cre: false,
         });
+        a.w0 = 0.0;
         (a, cat)
     }
 

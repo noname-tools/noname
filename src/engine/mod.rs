@@ -80,6 +80,20 @@ pub(crate) enum Ev {
     Title(String),
     /// The engine retries a failed request: why, and in how many milliseconds.
     Retry { why: String, ms: u64 },
+    /// The final text of a turn, shown when the turn showed nothing else or failed; `why` is
+    /// shown instead when there is no text.
+    End {
+        text: String,
+        error: bool,
+        why: Option<String>,
+    },
+    /// What a turn cost: seconds, new and cached tokens, dollars where known.
+    Cost {
+        secs: f32,
+        tok: u64,
+        cached: u64,
+        usd: Option<f64>,
+    },
 }
 
 /// What an engine did with a slash command.
@@ -531,6 +545,42 @@ impl App {
                 }
             }
             Ev::Title(t) => self.stitle = t,
+            Ev::End { text, error, why } => {
+                let quiet = !self
+                    .bs
+                    .iter()
+                    .skip(self.tb)
+                    .any(|b| matches!(b, B::T(_) | B::Tl(_)));
+                if self.ext.is_some() {
+                    // the "isn't available" notice: the command runs in interactive Claude Code instead
+                } else if (quiet || error) && !text.trim().is_empty() {
+                    self.bs.push(B::T(text));
+                } else if text.trim().is_empty()
+                    && let Some(x) = why
+                {
+                    self.bs.push(B::Sys(x));
+                }
+            }
+            Ev::Cost {
+                secs,
+                tok,
+                cached,
+                usd,
+            } => {
+                if tok + cached > 0 {
+                    let dw = if self.w0 >= 0.0 {
+                        self.d7 - self.w0
+                    } else {
+                        0.0
+                    };
+                    let mut r = crate::rcfmt(secs, tok, cached, usd.unwrap_or(-1.0), dw);
+                    let ne = self.tedits();
+                    if ne > 0 {
+                        r += &format!("  ·  {ne} edit{}", if ne == 1 { "" } else { "s" });
+                    }
+                    self.bs.push(B::Rc(r, now));
+                }
+            }
             Ev::Retry { why, ms } => self.retry = Some((why, self.t + ms * 30 / 1000)),
             Ev::Done => {
                 self.busy = false;
