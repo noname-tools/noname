@@ -193,7 +193,7 @@ impl Engine for Lv {
     }
 
     fn command(&mut self, _c: &str, _arg: &str) -> Reply {
-        Reply::Unknown
+        Reply::Claude
     }
 
     fn commands(&self) -> Vec<(String, String)> {

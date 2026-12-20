@@ -149,6 +149,8 @@ pub(crate) enum Reply {
     Send(String),
     /// The next message runs on this model.
     Model(String),
+    /// Claude's own command code in `App` runs the whole command line.
+    Claude,
 }
 
 /// An engine noname drives besides Claude.
@@ -499,8 +501,13 @@ impl App {
 
     pub(crate) fn ecmd(&mut self, r: &str) {
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
-        match c {
-            "clear" | "new" => {
+        let rep = match &mut self.en {
+            Some(e) => e.command(c, arg.trim()),
+            None => Reply::Unknown,
+        };
+        match (c, rep) {
+            (_, Reply::Claude) => self.lcmd(r),
+            ("clear" | "new", _) => {
                 if let Some(e) = &mut self.en {
                     e.stop();
                     e.reset();
@@ -513,31 +520,21 @@ impl App {
                 self.todo.clear();
                 self.tc = self.t;
             }
-            "resume" if !arg.trim().is_empty() => {
+            ("resume", _) if !arg.trim().is_empty() => {
                 if let Some(e) = &mut self.en {
                     e.resume(arg.trim());
                     self.mname = e.model();
                 }
                 self.toast("next message resumes that session");
             }
-            "quit" | "exit" => self.quit = true,
-            _ => {
-                let rep = match &mut self.en {
-                    Some(e) => e.command(c, arg.trim()),
-                    None => Reply::Unknown,
-                };
-                match rep {
-                    Reply::Toast(t) => self.toast(t),
-                    Reply::Send(s) => self.esubmit(s),
-                    Reply::Model(m) => {
-                        self.toast(format!("next message runs on {m}"));
-                        self.mname = m;
-                    }
-                    Reply::Unknown => {
-                        self.toast(format!("/{c} is not available with {}", self.eng()))
-                    }
-                }
+            ("quit" | "exit", _) => self.quit = true,
+            (_, Reply::Toast(t)) => self.toast(t),
+            (_, Reply::Send(s)) => self.esubmit(s),
+            (_, Reply::Model(m)) => {
+                self.toast(format!("next message runs on {m}"));
+                self.mname = m;
             }
+            (_, Reply::Unknown) => self.toast(format!("/{c} is not available with {}", self.eng())),
         }
     }
 

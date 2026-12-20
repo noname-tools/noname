@@ -2021,11 +2021,7 @@ impl App {
             self.projcmd(a0.trim());
             return;
         }
-        if (c0 == "model" || c0 == "effort")
-            && a0.trim().is_empty()
-            && !self.is_engine()
-            && !self.claude()
-        {
+        if (c0 == "model" || c0 == "effort") && a0.trim().is_empty() && self.en.is_none() {
             if c0 == "model" {
                 self.modelpicker()
             } else {
@@ -2091,11 +2087,7 @@ impl App {
             self.copylast(a0.trim() == "code");
             return;
         }
-        if self.claude() {
-            self.lcmd(r);
-            return;
-        }
-        if self.is_engine() {
+        if self.en.is_some() {
             self.ecmd(r);
             return;
         }
