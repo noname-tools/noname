@@ -786,7 +786,7 @@ pub struct App {
 /// State of a list picker.
 #[derive(Clone, Default)]
 pub struct Pk {
-    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider).
+    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider), 8 the same picker saving the engine to start with.
     pub kind: u8,
     /// Title of the picker.
     pub title: String,
@@ -1784,6 +1784,9 @@ impl App {
                 None => upd::track().name().into(),
             },
             Setting::Theme => pal::all()[pal::cur()].name.into(),
+            Setting::DefaultEngine => {
+                engine::reg::default_pick().map_or("claude".into(), |k| engine::reg::pick_label(&k))
+            }
             Setting::DefaultPermission => MODES[defmode().unwrap_or(0)].into(),
             Setting::DefaultEffort => defeff().unwrap_or("claude").into(),
             Setting::Background => self.bgw.unwrap_or("off").into(),
@@ -1830,6 +1833,10 @@ impl App {
     /// Steps settings row `r` back one value (left arrow). Only rows with an ordered list of values react.
     fn nback(&mut self, r: Setting) {
         match r {
+            Setting::DefaultEngine => {
+                engine::reg::set_default_pick(None);
+                self.toast("default engine  claude");
+            }
             Setting::DefaultEffort => self.cycleff(/* up = */ false),
             Setting::Profile => self.cycprof(/* up = */ false),
             Setting::Layout(j) => {
@@ -1851,6 +1858,14 @@ impl App {
                 match upd::set_track(t) {
                     Ok(()) => self.toast(format!("updates  {}", t.name())),
                     Err(e) => self.toast(format!("updates not saved: {e}")),
+                }
+            }
+            Setting::DefaultEngine => {
+                self.ns = None;
+                self.allmodels();
+                if let Some(p) = &mut self.pk {
+                    p.kind = 8;
+                    p.title = "default engine".into();
                 }
             }
             Setting::Theme => {
@@ -2512,7 +2527,8 @@ impl App {
             }
             return;
         }
-        if p.kind == 7 {
+        if p.kind == 7 || p.kind == 8 {
+            let save = p.kind == 8;
             let nt = p.groups.len().max(1);
             match k.code {
                 KeyCode::Esc => self.pk = None,
@@ -2531,7 +2547,12 @@ impl App {
                 KeyCode::Enter if n > 0 => {
                     let key = p.items[p.sel].2.clone();
                     self.pk = None;
-                    self.switch(&key);
+                    if save {
+                        engine::reg::set_default_pick(Some(&key));
+                        self.toast(format!("starts with  {}", engine::reg::pick_label(&key)));
+                    } else {
+                        self.switch(&key);
+                    }
                 }
                 _ => {}
             }
@@ -3953,12 +3974,16 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
 }
 
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let eng = engine_name(&args, std::env::var("NONAME_ENGINE").ok());
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
         claude::setcodemode(/* on = */ true);
     }
-    // engine flags go first, so `noname --codex design` still finds the environment
+    if let Some(f) = gone_flag(&args) {
+        return Err(io::Error::other(format!(
+            "{f} is gone: start noname and pick the engine with /model, or set one under /noname -> default engine"
+        )));
+    }
+    let (eng, emodel) = engine_pick(&mut args);
     let args = profarg(strip_engine_flags(args))?;
     // `noname code` stays the code view; an env named code needs `--env code`
     let (asked, mut args) = take_env(args, |w| {
@@ -4000,11 +4025,19 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     } else if std::env::var("NONAME_MOCK").is_ok() {
         App::new()
     } else if let Some(n) = eng {
+        let mut args = args;
+        if !emodel.is_empty() && !args.iter().any(|x| x == "-m" || x == "--model") {
+            args.extend(["-m".to_string(), emodel]);
+        }
         let mut e = engine::by_name(&n, args)
             .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
         e.set_env(envdir.into_iter().collect());
         App::with_engine(e)?
     } else {
+        let mut args = args;
+        if !emodel.is_empty() && !args.iter().any(|x| x == "--model") {
+            args.extend(["--model".to_string(), emodel]);
+        }
         App::live(args)?
     };
     let mut lt = String::new();
@@ -4578,6 +4611,8 @@ pub enum Setting {
     Updates,
     /// Color theme, opens the theme picker.
     Theme,
+    /// Engine and model at start, opens the model picker.
+    DefaultEngine,
     /// Permission mode at start, opens its picker.
     DefaultPermission,
     /// Effort level at start.
@@ -4614,6 +4649,7 @@ impl Setting {
         match self {
             Setting::Updates => "updates",
             Setting::Theme => "theme",
+            Setting::DefaultEngine => "default engine",
             Setting::DefaultPermission => "default permission",
             Setting::DefaultEffort => "default effort",
             Setting::Background => "background",
@@ -4633,9 +4669,10 @@ impl Setting {
 }
 
 /// The rows of the `/noname` settings menu, top to bottom. The menu selection is an index into this list.
-pub const SETTINGS: [Setting; 23] = [
+pub const SETTINGS: [Setting; 24] = [
     Setting::Updates,
     Setting::Theme,
+    Setting::DefaultEngine,
     Setting::DefaultPermission,
     Setting::DefaultEffort,
     Setting::Background,
@@ -4789,7 +4826,7 @@ pub fn setlay(i: usize, v: usize) {
 }
 
 /// Reads a text file; `None` when it is missing (the normal case) and, after a message on stderr, when it cannot be read.
-fn readopt(p: impl AsRef<std::path::Path>) -> Option<String> {
+pub(crate) fn readopt(p: impl AsRef<std::path::Path>) -> Option<String> {
     let p = p.as_ref();
     match std::fs::read_to_string(p) {
         Ok(s) => Some(s),
@@ -4802,7 +4839,7 @@ fn readopt(p: impl AsRef<std::path::Path>) -> Option<String> {
 }
 
 /// Removes a file; a file that is already gone is fine, any other failure is reported on stderr.
-fn rmfile(p: impl AsRef<std::path::Path>) {
+pub(crate) fn rmfile(p: impl AsRef<std::path::Path>) {
     let p = p.as_ref();
     if let Err(e) = std::fs::remove_file(p)
         && e.kind() != io::ErrorKind::NotFound
@@ -4813,7 +4850,7 @@ fn rmfile(p: impl AsRef<std::path::Path>) {
 
 static CFGERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn wcfg(f: &str, b: impl AsRef<[u8]>) {
+pub(crate) fn wcfg(f: &str, b: impl AsRef<[u8]>) {
     let r = match std::path::Path::new(f).parent() {
         Some(d) => std::fs::create_dir_all(d).and_then(|()| sys::save(f, b)),
         None => sys::save(f, b),
@@ -4956,63 +4993,58 @@ fn take_env(
     Ok((env, out))
 }
 
-/// `args` without noname's own engine flags, which the engine CLIs would not understand.
-fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
-    let mut skip = false;
-    args.into_iter()
-        .filter(|x| {
-            if std::mem::take(&mut skip) {
-                return false;
-            }
-            if x == "--acp" {
-                skip = true;
-                return false;
-            }
-            if x.starts_with("--acp=") {
-                return false;
-            }
-            !matches!(
-                x.as_str(),
-                "--native"
-                    | "--codex"
-                    | "--opencode"
-                    | "--agy"
-                    | "--antigravity"
-                    | "--codemode"
-                    | "--code-mode"
+/// The engine flag of an older noname that `args` still carries, if any.
+fn gone_flag(args: &[String]) -> Option<String> {
+    args.iter()
+        .map(|x| x.split_once('=').map_or(x.as_str(), |(f, _)| f))
+        .find(|x| {
+            matches!(
+                *x,
+                "--native" | "--codex" | "--opencode" | "--agy" | "--antigravity" | "--acp"
             )
         })
+        .map(String::from)
+}
+
+/// `args` without noname's own flags, which the engine CLIs would not understand.
+fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|x| !matches!(x.as_str(), "--codemode" | "--code-mode"))
         .collect()
 }
 
-/// The engine asked for with `--native`, `--codex`, `--opencode`, `--agy` (`--antigravity`) or
-/// `--acp AGENT` (`acp:AGENT`), else by `NONAME_ENGINE`; `None` means Claude. In that order, the
-/// first one wins.
-fn engine_name(args: &[String], env: Option<String>) -> Option<String> {
-    let has = |f: &[&str]| args.iter().any(|x| f.contains(&x.as_str()));
-    let env = env.unwrap_or_default();
-    let acp = args
+/// Splits a `-r` value that names its engine, as `codex:ID` or `acp:gemini:ID`.
+fn resumed_engine(v: &str) -> Option<(String, String)> {
+    let (e, id) = v.rsplit_once(':')?;
+    let known = e == "native"
+        || e == "claude"
+        || engine::reg::CLIS.contains(&e)
+        || e.strip_prefix("acp:")
+            .is_some_and(|n| engine::reg::acp_cmd(n).is_some())
+        || engine::reg::get(e).is_some();
+    (known && !id.is_empty()).then(|| (e.to_string(), id.to_string()))
+}
+
+/// The engine this run starts with, and the model to start it on: the one a `-r ENGINE:ID`
+/// resumes, else the saved default. `None` means Claude. The `-r` value loses its engine part,
+/// which only noname understands.
+fn engine_pick(args: &mut [String]) -> (Option<String>, String) {
+    let at = args
         .iter()
-        .position(|x| x == "--acp")
-        .and_then(|i| args.get(i + 1).cloned())
-        .or_else(|| {
-            args.iter()
-                .find_map(|x| x.strip_prefix("--acp=").map(String::from))
-        })
-        .or_else(|| env.strip_prefix("acp:").map(String::from));
-    if let Some(a) = acp {
-        Some(format!("acp:{a}"))
-    } else if has(&["--native"]) || env == "native" {
-        Some("native".into())
-    } else if has(&["--opencode"]) || env == "opencode" {
-        Some("opencode".into())
-    } else if has(&["--agy", "--antigravity"]) || env == "agy" || env == "antigravity" {
-        Some("agy".into())
-    } else if has(&["--codex"]) || env == "codex" {
-        Some("codex".into())
-    } else {
-        None
+        .position(|x| x == "-r" || x == "--resume")
+        .map(|i| i + 1)
+        .filter(|i| *i < args.len());
+    if let Some(i) = at
+        && let Some((e, id)) = resumed_engine(&args[i])
+    {
+        args[i] = id;
+        return (Some(e).filter(|e| e != "claude"), String::new());
     }
+    let Some(k) = engine::reg::default_pick() else {
+        return (None, String::new());
+    };
+    let (e, m) = k.split_once('\t').unwrap_or((k.as_str(), ""));
+    (Some(e.to_string()).filter(|e| e != "claude"), m.to_string())
 }
 
 /// The environment to start in: the asked one, else `fallback` (NONAME_ENV).
@@ -5289,6 +5321,7 @@ mod settings_tests {
             [
                 "updates",
                 "theme",
+                "default engine",
                 "default permission",
                 "default effort",
                 "background",
@@ -6060,9 +6093,17 @@ mod fix_tests {
     }
 
     #[test]
-    fn an_environment_follows_an_engine_flag() {
+    fn the_engine_flags_of_an_older_noname_are_named() {
         let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let a = strip_engine_flags(v(&["--codex", "design", "-m", "x"]));
+        assert_eq!(gone_flag(&v(&["-m", "x"])), None);
+        assert_eq!(gone_flag(&v(&["--codex"])).as_deref(), Some("--codex"));
+        assert_eq!(gone_flag(&v(&["--acp=goose"])).as_deref(), Some("--acp"));
+    }
+
+    #[test]
+    fn an_environment_follows_the_code_mode_flag() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = strip_engine_flags(v(&["--codemode", "design", "-m", "x"]));
         let (e, r) = take_env(a, |w| w == "design").expect("valid");
         assert_eq!((e.as_deref(), r), (Some("design"), v(&["-m", "x"])));
     }

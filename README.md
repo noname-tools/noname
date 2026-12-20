@@ -88,18 +88,21 @@ Language servers (rust-analyzer, gopls, pyright, ...) start once you trust the f
 
 ## Other models
 
-```sh
-noname --native -m ollama/qwen3              # local model
-noname --native -m openrouter/some/model     # any hosted model
-noname --codex                               # also --opencode, --agy
-noname --acp gemini                          # any agent that speaks ACP
+noname starts on Claude. Press `/model` to run the chat on something else: a tab per engine (←/→), its models (↑↓), enter switches. The chat so far goes along with the next message. To start there every time, pick it under `/noname` → **default engine**.
+
+Out of the box noname offers Claude Code, Codex, opencode and Antigravity, any agent that speaks the Agent Client Protocol (copilot, gemini, qwen, goose, cline, junie, auggie, devin, vibe, opencode), and its own agent on any HTTP API (ollama, lmstudio, openrouter, openai, anthropic, gemini, groq, deepseek, mistral). Keys come from the usual variables like `OPENAI_API_KEY`. Sign in to a CLI or agent itself first.
+
+noname's own agent reads, edits and runs commands, and asks first like Claude Code does. Codex, opencode and agy cannot ask, so allow commands in their own config or use auto mode.
+
+### Add your own engine
+
+One file in `~/.config/noname/engines/`, named like the tab it should get. An agent that speaks ACP:
+
+```ini
+acp = my-agent --acp
 ```
 
-`--acp` drives agents through the Agent Client Protocol. Known names: copilot, gemini, qwen, goose, cline, junie, auggie, devin, vibe and opencode. Anything else is taken as the command that starts the agent, like `--acp "my-agent --acp"`. Sign in to the agent itself first.
-
-`--native` is noname's own agent. It reads, edits and runs commands, and asks first like Claude Code does. Built-in providers are ollama, lmstudio, openrouter, openai, anthropic, gemini, groq, deepseek and mistral. Keys come from the usual variables like `OPENAI_API_KEY`. In a session, `/model provider/model` switches the model. `/model` alone opens a picker with a tab per engine or provider (←/→) and its models (↑↓). Switching to another engine mid-chat hands it the chat so far with the next message.
-
-To add your own provider, put a file in `~/.config/noname/providers/`:
+An HTTP API:
 
 ```ini
 url   = https://llm.example.com/v1
@@ -108,7 +111,9 @@ api   = openai            # or anthropic
 model = big-model
 ```
 
-Agent profiles are Markdown files in `~/.config/noname/agents/`, started with `noname --native --agent <name>`:
+Keys noname does not know are ignored, so a file keeps working when noname learns new ones. A file named like an engine noname ships with extends it, which is how you change its default model. The older `~/.config/noname/providers/` folder still counts.
+
+Agent profiles are Markdown files in `~/.config/noname/agents/`, started with `noname --agent <name>`:
 
 ```markdown
 ---
@@ -117,8 +122,6 @@ tools: read, grep, glob
 ---
 Review the code you are pointed at. Do not change files.
 ```
-
-Codex, opencode and agy cannot ask for permission, so allow commands in their own config or use auto mode.
 
 ## Customize
 
@@ -132,7 +135,7 @@ accent = #e0362b
 base   = #0a0a0a
 ```
 
-**Environment variables:** `NONAME_THEME`, `NONAME_COLOR` (`truecolor`, `256`, `16`), `NONAME_ENGINE`, `NONAME_MODEL`, `NONAME_NO_UPDATE`.
+**Environment variables:** `NONAME_THEME`, `NONAME_COLOR` (`truecolor`, `256`, `16`), `NONAME_MODEL`, `NONAME_NO_UPDATE`.
 
 On Windows the config folder is `%APPDATA%\noname\` instead of `~/.config/noname/`.
 

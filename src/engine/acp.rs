@@ -107,7 +107,7 @@ impl Acp {
 
     fn start(&mut self) -> Result<(), String> {
         let Some(bin) = self.cmd.first() else {
-            return Err("--acp needs an agent name or a command".into());
+            return Err("the engine needs an agent name or a command".into());
         };
         let mut cmd = Command::new(crate::sys::bin(bin));
         cmd.args(&self.cmd[1..])

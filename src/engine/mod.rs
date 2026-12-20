@@ -403,19 +403,17 @@ impl App {
         self.en.as_ref().map_or("claude", |e| e.name())
     }
 
-    /// The `noname` arguments that resume this session, such as `-r ID` or `--codex -r ID`;
+    /// The `noname` arguments that resume this session, such as `-r ID` or `-r codex:ID`;
     /// empty while there is no session yet.
     pub(crate) fn resume_args(&self) -> String {
-        let (flag, sid) = match &self.en {
-            Some(e) if !self.claude() => {
-                (format!("--{} ", e.name()), e.session().unwrap_or_default())
-            }
+        let (eng, sid) = match &self.en {
+            Some(e) if !self.claude() => (format!("{}:", e.id()), e.session().unwrap_or_default()),
             _ => (String::new(), self.session_id()),
         };
         if sid.is_empty() {
             String::new()
         } else {
-            format!("{flag}-r {sid}")
+            format!("-r {eng}{sid}")
         }
     }
 
@@ -992,30 +990,27 @@ mod tests {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         assert_eq!(a.resume_args(), "");
         a.ecmd("resume abc");
-        assert_eq!(a.resume_args(), "--codex -r abc");
+        assert_eq!(a.resume_args(), "-r codex:abc");
     }
 
     #[test]
-    fn engine_flags_pick_the_engine() {
-        let f = |a: &[&str], e: Option<&str>| {
-            let a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
-            crate::engine_name(&a, e.map(String::from))
-        };
-        let some = |x: &str| Some(x.to_string());
-        assert_eq!(f(&[], None), None);
-        assert_eq!(f(&["--codex"], None), some("codex"));
-        assert_eq!(f(&["--codex", "--opencode"], None), some("opencode"));
-        assert_eq!(f(&["--antigravity"], None), some("agy"));
-        assert_eq!(f(&[], Some("agy")), some("agy"));
-        assert_eq!(f(&[], Some("claude")), None);
-        assert_eq!(f(&["--codex", "--acp", "gemini"], None), some("acp:gemini"));
-        assert_eq!(f(&["--acp=goose acp"], None), some("acp:goose acp"));
-        assert_eq!(f(&[], Some("acp:qwen")), some("acp:qwen"));
-        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    fn a_resume_value_can_name_its_engine() {
+        let f = |v: &str| crate::resumed_engine(v);
+        assert_eq!(f("abc"), None);
+        assert_eq!(f("codex:abc"), Some(("codex".into(), "abc".into())));
         assert_eq!(
-            crate::strip_engine_flags(v(&["--acp", "gemini", "-m", "x", "--acp=y"])),
-            v(&["-m", "x"])
+            f("acp:gemini:abc"),
+            Some(("acp:gemini".into(), "abc".into()))
         );
+        assert_eq!(f("nosuch:abc"), None);
+        assert_eq!(f("codex:"), None);
+    }
+
+    #[test]
+    fn a_resume_value_hands_its_engine_to_the_run() {
+        let mut a: Vec<String> = ["-r", "codex:abc"].iter().map(|x| x.to_string()).collect();
+        assert_eq!(crate::engine_pick(&mut a).0.as_deref(), Some("codex"));
+        assert_eq!(a, ["-r", "abc"]);
     }
 
     #[test]

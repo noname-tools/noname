@@ -859,7 +859,7 @@ impl Engine for Native {
             "skills" => {
                 let s = skills(&self.skills);
                 let t = if s.is_empty() {
-                    "no environment skills (start with `noname --native <env>`)".to_string()
+                    "no environment skills (start with `noname <env>`)".to_string()
                 } else {
                     s.iter()
                         .map(|(n, d, _)| format!("- **{n}**: {d}"))

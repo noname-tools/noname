@@ -187,6 +187,42 @@ pub(crate) fn avail(k: &Kind) -> bool {
     }
 }
 
+/// The engine and model `/noname` starts with, as the picker's `ENGINE\tMODEL` key, or `None`
+/// while none is saved and noname starts Claude.
+pub(crate) fn default_pick() -> Option<String> {
+    let t = crate::readopt(crate::sys::cfgfile("model"))?;
+    let (e, m) = t
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((t.trim(), ""));
+    (!e.is_empty()).then(|| format!("{e}\t{}", m.trim()))
+}
+
+/// Saves the engine and model to start with, `None` to go back to Claude.
+pub(crate) fn set_default_pick(key: Option<&str>) {
+    let f = crate::sys::cfgfile("model");
+    match key {
+        None => crate::rmfile(&f),
+        Some(k) => {
+            let (e, m) = k.split_once('\t').unwrap_or((k, ""));
+            crate::wcfg(&f, format!("{e} {m}").trim());
+        }
+    }
+}
+
+/// How a picker key reads in the settings menu.
+pub(crate) fn pick_label(key: &str) -> String {
+    let (e, m) = key.split_once('\t').unwrap_or((key, ""));
+    let e = e
+        .strip_prefix("acp:")
+        .map_or(e.to_string(), |n| format!("{n} over acp"));
+    if m.is_empty() {
+        e
+    } else {
+        format!("{e}  ·  {m}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +239,13 @@ mod tests {
             Some(Kind::Cli(c)) => Some(c),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_pick_reads_as_engine_and_model() {
+        assert_eq!(pick_label("claude\thaiku"), "claude  ·  haiku");
+        assert_eq!(pick_label("codex\t"), "codex");
+        assert_eq!(pick_label("acp:gemini\t"), "gemini over acp");
     }
 
     #[test]
