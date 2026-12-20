@@ -242,8 +242,12 @@ impl Acp {
         }
     }
 
-    /// Sends the queued prompt once the session is ready.
+    /// Sends the queued prompt once the session is ready. A stopped prompt has to answer first:
+    /// agents refuse a new prompt while the old one still runs.
     fn flush(&mut self) {
+        if self.wait.values().any(|w| *w != Want::Other) {
+            return;
+        }
         let (Some(sid), Some(mut blocks)) = (self.sid.clone(), self.queued.take()) else {
             return;
         };
@@ -280,10 +284,12 @@ impl Acp {
         let Some(w) = self.wait.remove(&id) else {
             return vec![];
         };
+        if w == Want::Prompt && self.prompt != Some(id) {
+            // the answer to a prompt the user stopped
+            self.flush();
+            return vec![];
+        }
         if let Some(e) = v.get("error") {
-            if w == Want::Prompt && self.prompt != Some(id) {
-                return vec![];
-            }
             if w == Want::Other {
                 return vec![];
             }
@@ -328,10 +334,6 @@ impl Acp {
                 vec![]
             }
             Want::Prompt => {
-                if self.prompt != Some(id) {
-                    // the answer to a prompt the user stopped
-                    return vec![];
-                }
                 self.prompt = None;
                 let mut v = vec![];
                 match sv(r, "stopReason").as_str() {
@@ -641,9 +643,7 @@ impl Engine for Acp {
             return Ok(());
         }
         self.queued = Some(blocks);
-        if self.sid.is_some() && !self.wait.values().any(|w| *w != Want::Other) {
-            self.flush();
-        }
+        self.flush();
         Ok(())
     }
 
@@ -692,8 +692,6 @@ impl Engine for Acp {
                 &json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": s}}),
             );
         }
-        // the stopped prompt's late answer is ignored, so the next prompt need not wait for it
-        self.wait.retain(|_, w| *w != Want::Prompt);
         self.queued = None;
         true
     }
@@ -930,7 +928,19 @@ mod tests {
         a.inp = "next".into();
         a.submit();
         assert!(a.busy);
+        let prompts = |s: &Sink| {
+            s.sent()
+                .iter()
+                .filter(|v| v["method"] == "session/prompt")
+                .count()
+        };
+        assert_eq!(
+            prompts(&s),
+            1,
+            "the next prompt waits for the stopped one to answer"
+        );
         a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "cancelled"}}));
+        assert_eq!(prompts(&s), 2);
         assert!(a.busy, "the stopped turn's answer must not end the new one");
         a.feed(json!({"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}}));
         assert!(!a.busy);
