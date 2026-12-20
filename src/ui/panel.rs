@@ -426,10 +426,10 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 }
             }
         } else {
-            if p.kind == 7 {
+            if p.kind == 7 || p.kind == 8 {
                 // the tabs that fit, starting a little left of the open one
-                let mut bar = vec![Span::styled("model  ", st(L2()).bold())];
-                let mut used = 7;
+                let mut bar = vec![Span::styled(format!("{}  ", p.title), st(L2()).bold())];
+                let mut used = p.title.chars().count() + 2;
                 let lo = p.tab.saturating_sub(2);
                 if lo > 0 {
                     bar.push(Span::styled("‹ ", st(FA())));
@@ -491,9 +491,10 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                     Span::styled(rt.clone(), st(if on { MU() } else { rc })),
                 ]));
             }
-            if p.kind == 7 {
+            if p.kind == 7 || p.kind == 8 {
+                let what = if p.kind == 8 { "start with" } else { "switch" };
                 extra.push(Line::from(Span::styled(
-                    "  ←/→ provider  ·  ↑↓ model  ·  enter switch  ·  esc close",
+                    format!("  ←/→ provider  ·  ↑↓ model  ·  enter {what}  ·  esc close"),
                     st(FA()),
                 )));
             }

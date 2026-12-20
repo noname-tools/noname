@@ -113,7 +113,7 @@ model = big-model
 
 Keys noname does not know are ignored, so a file keeps working when noname learns new ones. A file named like an engine noname ships with extends it, which is how you change its default model. The older `~/.config/noname/providers/` folder still counts.
 
-Agent profiles are Markdown files in `~/.config/noname/agents/`, started with `noname --agent <name>`:
+Agent profiles are Markdown files in `~/.config/noname/agents/`. With noname's own engine as the default, `noname --agent <name>` starts one:
 
 ```markdown
 ---
