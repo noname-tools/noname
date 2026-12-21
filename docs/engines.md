@@ -174,8 +174,7 @@ ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`.
 | default | you are asked |
 | accept edits | edits, deletes and moves are allowed, the rest asks |
 | plan | edits and commands are refused, the rest asks |
-| auto | you are asked, ACP has no auto mode |
-| bypass | everything is allowed |
+| auto, bypass | everything is allowed |
 
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise you get a new one.
