@@ -1,9 +1,9 @@
 //! The default engine: a long-lived `claude` process spoken to over stream-json on stdin and stdout.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 use serde_json::{Value, json};
@@ -718,11 +718,9 @@ const PM: [&str; 5] = [
 ];
 
 fn rd(r: impl io::Read + Send + 'static) -> Receiver<Value> {
-    let (tx, rx) = channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
     thread::spawn(move || {
-        for l in BufReader::new(r).lines() {
-            // lint-allow(swallowed-error): a read error ends the stream like EOF, and the receiver sees the channel close
-            let Ok(l) = l else { break };
+        for l in crate::sys::lines(r) {
             if let Ok(v) = serde_json::from_str::<Value>(&l)
                 && tx.send(v).is_err()
             {
@@ -4121,7 +4119,7 @@ mod queue_tests {
             .expect("cat runs");
         let inp = cat.stdin.take().expect("piped");
         let ch = Command::new("sleep").arg("30").spawn().expect("sleep runs");
-        let (_tx, rx) = channel();
+        let (_tx, rx) = std::sync::mpsc::channel();
         let mut a = App::new();
         a.en = Some(Box::new(Lv {
             inp,

@@ -3,7 +3,7 @@
 //! list or on disk. The body goes through a file only the user can read, because curl caps a
 //! config line at a few megabytes and a long session with images is bigger.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -131,9 +131,7 @@ pub(crate) fn stream(
         crate::engine::claude::untrack_pid(c.id() as i32);
         crate::engine::claude::reap_pub(&mut c);
     }
-    for l in BufReader::new(out).lines() {
-        // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
-        let Ok(l) = l else { break };
+    for l in crate::sys::lines(out) {
         line(&l);
     }
     let ch = run.lock().ok().and_then(|mut r| r.take());

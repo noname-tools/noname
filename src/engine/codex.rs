@@ -1,9 +1,9 @@
 //! The Codex engine: one `codex exec --json` per message. Rewinding forks the session through
 //! `codex app-server`, which `codex exec` has no flag for.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -183,9 +183,9 @@ impl Rpc {
             crate::engine::claude::reap_pub(&mut ch);
             return Err("codex app-server has no pipes".into());
         };
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
         std::thread::spawn(move || {
-            for l in BufReader::new(out).lines().map_while(Result::ok) {
+            for l in crate::sys::lines(out) {
                 if let Ok(v) = serde_json::from_str::<Value>(&l)
                     && tx.send(v).is_err()
                 {
