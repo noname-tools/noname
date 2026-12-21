@@ -1054,6 +1054,8 @@ impl App {
     pub(crate) fn seteffort(&mut self, v: &str) {
         self.effs = v.to_string();
         if let Some(l) = cl(&mut self.en) {
+            // /clear and resume restart claude with these args, so they must carry the new effort
+            l.args = with_opt(&l.args, "--effort", v);
             l.cre = true;
         }
         if self.claude() {
@@ -4158,6 +4160,17 @@ mod queue_tests {
         }));
         a.w0 = 0.0;
         (a, cat)
+    }
+
+    #[test]
+    fn effort_survives_a_restart() {
+        let (mut a, _c) = fake();
+        if let Some(l) = cl(&mut a.en) {
+            l.args = vec!["--effort".into(), "low".into(), "-c".into()];
+        }
+        a.seteffort("high");
+        let args = clr(&a.en).map(|l| fresh(&l.args)).unwrap_or_default();
+        assert_eq!(args, ["--effort", "high"]);
     }
 
     #[test]
