@@ -61,7 +61,7 @@ impl Proto for Codex {
     }
 
     fn limits(&self) -> bool {
-        true
+        false
     }
 
     fn rewind(&mut self, sid: &str, back: usize) -> Result<Option<String>, String> {
