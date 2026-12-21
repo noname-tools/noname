@@ -452,7 +452,7 @@ pub enum St {
 }
 
 /// One output line of a tool call.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Ln {
     /// Plain output text.
     P(String),

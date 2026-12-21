@@ -1,6 +1,7 @@
-//! The chat body: turns the app's blocks into wrapped, styled lines and groups runs of read-only tools.
+//! The chat body: turns the app's blocks into wrapped, styled lines and groups runs of similar tool calls.
 
 use crate::*;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn hid(a: &App, i: usize, b: &B) -> bool {
     match b {
@@ -15,6 +16,27 @@ pub(crate) fn gok(b: &B) -> bool {
     matches!(b, B::Tl(t) if matches!(t.k, Tk::Read | Tk::Grep | Tk::Web | Tk::Oth) && t.st != St::Err && t.nm != "askuserquestion")
 }
 
+/// Commands in a row from which on they show as one line.
+const BASHRUN: usize = 3;
+
+fn bok(b: &B) -> bool {
+    matches!(b, B::Tl(t) if t.k == Tk::Bash && t.st != St::Err)
+}
+
+/// Whether `x` and `y` are failed calls that look the same. A bare `Exit code 1` says too little
+/// to tell two commands apart, so with a single line of output the command has to match as well.
+fn same_err(x: &B, y: &B) -> bool {
+    let (B::Tl(x), B::Tl(y)) = (x, y) else {
+        return false;
+    };
+    x.st == St::Err
+        && y.st == St::Err
+        && x.nm == y.nm
+        && x.sum == y.sum
+        && x.body == y.body
+        && (x.a == y.a || x.body.len() > 1)
+}
+
 pub(crate) fn groups(a: &App) -> Vec<Option<(usize, Vec<usize>)>> {
     let n = a.bs.len();
     let mut g: Vec<Option<(usize, Vec<usize>)>> = (0..n).map(|_| None).collect();
@@ -23,21 +45,20 @@ pub(crate) fn groups(a: &App) -> Vec<Option<(usize, Vec<usize>)>> {
     }
     let mut i = 0;
     while i < n {
-        if !gok(&a.bs[i]) {
-            i += 1;
-            continue;
-        }
+        let b0 = &a.bs[i];
+        let min = if bok(b0) { BASHRUN } else { 2 };
         let mut m = vec![i];
         let mut j = i + 1;
         while j < n {
-            if gok(&a.bs[j]) {
+            let b = &a.bs[j];
+            if (gok(b0) && gok(b)) || (bok(b0) && bok(b)) || same_err(b0, b) {
                 m.push(j);
-            } else if !hid(a, j, &a.bs[j]) {
+            } else if !hid(a, j, b) {
                 break;
             }
             j += 1;
         }
-        if m.len() >= 2 {
+        if m.len() >= min {
             for &x in &m {
                 g[x] = Some((i, vec![]));
             }
@@ -157,10 +178,18 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
         if hid(a, i, b) {
             continue;
         }
+        let mut rep = 1;
         if let Some((s0, ix)) = &gs[i] {
             if *s0 != i {
                 continue;
             }
+            if matches!(b, B::Tl(t) if t.st == St::Err) {
+                rep = ix.len();
+            }
+        }
+        if let Some((_, ix)) = &gs[i]
+            && rep == 1
+        {
             if !v.is_empty() && (pk != 4 || v.len() > tl0 + 1) {
                 v.push(Line::default());
             }
@@ -278,13 +307,28 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
                 l.push(pad(1));
                 l.push(Span::styled(format!("{:<6} ", t.nm), st(MU())));
-                l.extend(decode(&t.a, ea, a.t, sd, st(FG()), &gd()));
+                let times = format!("  x{rep}");
+                let mut arg = t.a.clone();
+                if rep > 1 {
+                    let mx = w.saturating_sub(sw(&l) + t.sum.width() + times.width() + 1);
+                    if arg.width() > mx {
+                        while !arg.is_empty() && arg.width() >= mx {
+                            arg.pop();
+                        }
+                        arg.push('~');
+                    }
+                }
+                l.extend(decode(&arg, ea, a.t, sd, st(FG()), &gd()));
                 let r = if t.st == St::Run {
                     let mut r = noise(6, a.t, sd + 1, &gd());
                     r.push(Span::styled(format!("  {:.1}s", a.secs(t)), st(FA())));
                     r
                 } else if t.st == St::Err {
-                    vec![Span::styled(t.sum.clone(), st(RD()))]
+                    let mut r = vec![Span::styled(t.sum.clone(), st(RD()))];
+                    if rep > 1 {
+                        r.push(Span::styled(times, st(RD()).bold()));
+                    }
+                    r
                 } else if t.k == Tk::Edit {
                     let (ad, de) = t.sum.split_once(' ').unwrap_or((&t.sum, ""));
                     let mut r = decode(ad, ef, a.t, sd, st(GR()), &gd());
@@ -313,13 +357,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 };
                 let line = lr(l, r, w);
                 if matches!(t.k, Tk::Read | Tk::Edit) && !t.a.is_empty() {
-                    link(
-                        v.len(),
-                        11,
-                        unicode_width::UnicodeWidthStr::width(t.a.as_str())
-                            .min(w.saturating_sub(12)),
-                        &t.a,
-                    );
+                    link(v.len(), 11, arg.width().min(w.saturating_sub(12)), &t.a);
                 }
                 if t.st == St::Err {
                     let el = a.t.saturating_sub(t.t1);
@@ -649,5 +687,114 @@ pub(crate) fn sync_text(bt: &mut Vec<String>, bl: &[Line]) {
         } else {
             bt.push(l.spans.iter().map(|sp| sp.content.as_ref()).collect());
         }
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    fn call(k: Tk, cmd: &str, st: St, out: &[&str]) -> B {
+        B::Tl(noname::Tool {
+            k,
+            nm: k.nm().into(),
+            a: cmd.into(),
+            sum: out.first().copied().unwrap_or("ok").into(),
+            body: out.iter().map(|l| Ln::P(l.to_string())).collect(),
+            st,
+            t0: 0,
+            t1: 0,
+        })
+    }
+
+    fn shown(bs: Vec<B>, open: bool) -> Vec<String> {
+        let mut a = App::new();
+        a.bs = bs;
+        a.open = open;
+        a.t = 10_000;
+        body(&a, 80)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn count(v: &[String], s: &str) -> usize {
+        v.iter().filter(|l| l.contains(s)).count()
+    }
+
+    #[test]
+    fn three_commands_in_a_row_become_one_line() {
+        let run = |n: usize| -> Vec<B> {
+            (0..n)
+                .map(|i| call(Tk::Bash, &format!("echo {i}"), St::Ok, &["out"]))
+                .collect()
+        };
+        let v = shown(run(3), false);
+        assert_eq!(count(&v, "Ran 3 commands"), 1, "{v:?}");
+        assert_eq!(count(&v, "echo"), 0, "{v:?}");
+        let v = shown(run(2), false);
+        assert_eq!(count(&v, "echo"), 2, "{v:?}");
+        let v = shown(run(3), true);
+        assert_eq!(count(&v, "echo"), 3, "{v:?}");
+    }
+
+    #[test]
+    fn a_running_command_shows_below_its_group() {
+        let v = shown(
+            vec![
+                call(Tk::Bash, "one", St::Ok, &[]),
+                call(Tk::Bash, "two", St::Ok, &[]),
+                call(Tk::Bash, "sleep 9", St::Run, &[]),
+            ],
+            false,
+        );
+        assert_eq!(count(&v, "Running 3 commands"), 1, "{v:?}");
+        assert_eq!(count(&v, "sleep 9"), 1, "{v:?}");
+    }
+
+    #[test]
+    fn commands_and_reads_stay_apart() {
+        let v = shown(
+            vec![
+                call(Tk::Read, "a.rs", St::Ok, &[]),
+                call(Tk::Read, "b.rs", St::Ok, &[]),
+                call(Tk::Bash, "make", St::Ok, &[]),
+            ],
+            false,
+        );
+        assert_eq!(count(&v, "Read 2 files"), 1, "{v:?}");
+        assert_eq!(count(&v, "make"), 1, "{v:?}");
+    }
+
+    #[test]
+    fn the_same_error_shows_once_with_a_count() {
+        let out = ["Exit code 1", "sed: unknown option"];
+        let fails = || -> Vec<B> {
+            (0..15)
+                .map(|i| {
+                    let cmd = format!("sed -i {} f{i}", "x".repeat(100));
+                    call(Tk::Bash, &cmd, St::Err, &out)
+                })
+                .collect()
+        };
+        let v = shown(fails(), false);
+        assert_eq!(count(&v, "sed: unknown option"), 1, "{v:?}");
+        assert_eq!(count(&v, "x15"), 1, "{v:?}");
+        assert!(v.iter().all(|l| l.width() <= 80), "{v:?}");
+        assert_eq!(count(&shown(fails(), true), "sed: unknown option"), 15);
+
+        let mut bs = fails();
+        bs.push(call(Tk::Bash, "ls", St::Err, &["Exit code 2", "ls: no"]));
+        let v = shown(bs, false);
+        assert_eq!(count(&v, "ls: no"), 1, "{v:?}");
+        assert_eq!(count(&v, "x15"), 1, "{v:?}");
+    }
+
+    #[test]
+    fn bare_exit_codes_of_different_commands_stay_apart() {
+        let fail = |c: &str| call(Tk::Bash, c, St::Err, &["Exit code 1"]);
+        let v = shown(vec![fail("grep a f"), fail("test -e g")], false);
+        assert_eq!(count(&v, "Exit code 1  x"), 0, "{v:?}");
+        assert_eq!(count(&v, "grep a f") + count(&v, "test -e g"), 2, "{v:?}");
     }
 }
