@@ -88,7 +88,7 @@ Open `/noname` and look at the **check for updates** row. It shows your version 
 |---|---|
 | `via brew`, `via scoop`, `via your package manager` on the **updates** row | A package manager owns this install. Update with it, see [install.md](install.md#updates). |
 | **updates** is `off` | Automatic updates are off. Switch the row to `stable` or `nightly`. |
-| updates stay `off` and cannot be turned on | `NONAME_NO_UPDATE` is set in your environment. Any value counts. |
+| updates stay `off` and cannot be turned on | `NONAME_NO_UPDATE` is set in your environment. Unset it or set it to `0`. |
 | `installed, restart to use` | The update is done. Quit noname and start it again. |
 | `needs curl` or `needs tar` | Install that tool. |
 | `could not reach github` | No connection to GitHub right now. noname tries again later. |
