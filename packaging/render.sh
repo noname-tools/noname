@@ -13,8 +13,10 @@ out="$(cd "$out" && pwd)"
 cp -r "$here/aur" "$here/homebrew" "$here/scoop" "$out/"
 
 src="SKIP"
-if curl -fsSL "$repo/archive/refs/tags/v$ver.tar.gz" -o /tmp/noname-src.tar.gz 2>/dev/null; then
-  src="$(sha256sum /tmp/noname-src.tar.gz | cut -d' ' -f1)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+if curl -fsSL "$repo/archive/refs/tags/v$ver.tar.gz" -o "$tmp/src.tar.gz" 2>/dev/null; then
+  src="$(sha256sum "$tmp/src.tar.gz" | cut -d' ' -f1)"
 fi
 
 args=(-e "s|@VERSION@|$ver|g" -e "s|@SHA_SRC@|$src|g")
