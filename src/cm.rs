@@ -271,9 +271,7 @@ impl Run {
     #[cfg(unix)]
     pub(crate) fn start(task: &str, model: Option<&str>, mode: &str, cwd: &str) -> io::Result<Run> {
         let id = uuid();
-        let dir =
-            std::env::temp_dir().join(format!("noname-cm-{}-{}", std::process::id(), &id[..8]));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::sys::tmpdir("cm")?;
         let sig = dir.join("stop");
         let mut a: Vec<String> = vec![
             "--session-id".into(),
@@ -585,9 +583,7 @@ impl Sess {
     ) -> io::Result<Sess> {
         let resume = resume.filter(|x| crate::sweep::valid(x));
         let id = resume.map(str::to_string).unwrap_or_else(uuid);
-        let dir =
-            std::env::temp_dir().join(format!("noname-cs-{}-{}", std::process::id(), &id[..8]));
-        std::fs::create_dir_all(&dir)?;
+        let dir = crate::sys::tmpdir("cs")?;
         let sig = dir.join("stop");
         // lint-allow(drop-call-result): usually absent, and a stale stop file at worst ends the first turn early
         let _ = std::fs::remove_file(&sig);

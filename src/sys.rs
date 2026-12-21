@@ -36,6 +36,32 @@ pub(crate) fn private_dir(d: &std::path::Path) -> std::io::Result<()> {
     b.create(d)
 }
 
+/// Makes a new, empty temp folder with an unpredictable name that only the owner can enter (Unix).
+pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..8 {
+        let r = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let d = std::env::temp_dir().join(format!("noname-{tag}-{}-{r:016x}", std::process::id()));
+        let b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let b = {
+            let mut b = b;
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b
+        };
+        match b.create(&d) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            r => return r.map(|()| d),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free temp folder name",
+    ))
+}
+
 pub(crate) fn save(p: impl AsRef<std::path::Path>, b: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let p = p.as_ref();
@@ -1551,6 +1577,23 @@ mod tests {
         let log = d.join("p/panic.log");
         log_panic_to(&log, "boom");
         assert_eq!(m(&log), 0o600);
+    }
+
+    #[test]
+    fn temp_folders_are_unique_and_private() {
+        let a = tmpdir("t").unwrap();
+        let b = tmpdir("t").unwrap();
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        std::fs::remove_dir(&a).unwrap();
+        std::fs::remove_dir(&b).unwrap();
     }
 
     #[test]

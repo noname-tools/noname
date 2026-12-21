@@ -286,7 +286,7 @@ impl Rec {
     pub(crate) fn start() -> Result<Rec, String> {
         let w = wav();
         // lint-allow(flattened-error): the error type is a String shown to the user
-        std::fs::create_dir_all(dir()).map_err(|e| format!("no voice folder: {e}"))?;
+        sys::private_dir(&dir()).map_err(|e| format!("no voice folder: {e}"))?;
         sweep();
         rm(&w);
         let ws = w.to_string_lossy().to_string();

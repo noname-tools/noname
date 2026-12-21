@@ -284,7 +284,10 @@ fn uris(b: &[u8]) -> Vec<PathBuf> {
 /// Reads the macOS clipboard (through `osascript`) and returns an image, image files, text or nothing.
 #[cfg(target_os = "macos")]
 pub fn clip() -> Clip {
-    let tmp = std::env::temp_dir().join(format!("noname-clip-{}.png", std::process::id()));
+    let Ok(dir) = crate::sys::tmpdir("clip") else {
+        return Clip::Empty;
+    };
+    let tmp = dir.join("clip.png");
     let p = tmp.to_string_lossy().replace('"', "");
     let sc = format!(
         "try\nset d to (the clipboard as «class PNGf»)\non error\nreturn \"none\"\nend try\nset f to open for access (POSIX file \"{p}\") with write permission\nset eof f to 0\nwrite d to f\nclose access f\nreturn \"ok\""
@@ -293,9 +296,10 @@ pub fn clip() -> Clip {
         && String::from_utf8_lossy(&o).trim() == "ok"
         && let Ok(b) = std::fs::read(&tmp)
     {
-        gone(&tmp, std::fs::remove_file(&tmp));
+        gone(&dir, std::fs::remove_dir_all(&dir));
         return Clip::Img(b);
     }
+    gone(&dir, std::fs::remove_dir_all(&dir));
     match out(&mut Command::new("pbpaste")) {
         Some(b) => text(b),
         None => Clip::Empty,
@@ -398,12 +402,22 @@ mod wclip {
 
 #[cfg(windows)]
 fn clip_win(txt: bool) -> Clip {
+    let Ok(dir) = crate::sys::tmpdir("clip") else {
+        return Clip::Empty;
+    };
+    let c = clip_win_in(txt, &dir);
+    gone(&dir, std::fs::remove_dir_all(&dir));
+    c
+}
+
+#[cfg(windows)]
+fn clip_win_in(txt: bool, dir: &Path) -> Clip {
     match wclip::probe(txt) {
         Some(wclip::Has::Nothing) => return Clip::Empty,
         Some(wclip::Has::Text(t)) => return text(t.into_bytes()),
         _ => {}
     }
-    let tmp = std::env::temp_dir().join(format!("noname-clip-{}.png", std::process::id()));
+    let tmp = dir.join("clip.png");
     let p = tmp.to_string_lossy().replace('\'', "''");
     let sc = format!(
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $i=[System.Windows.Forms.Clipboard]::GetImage(); if($i){{$i.Save('{p}',[System.Drawing.Imaging.ImageFormat]::Png); 'ok'}} else {{ $f=[System.Windows.Forms.Clipboard]::GetFileDropList(); if($f.Count){{$f}} {t} }}",
@@ -421,7 +435,6 @@ fn clip_win(txt: bool) -> Clip {
         if s == "ok"
             && let Ok(b) = std::fs::read(&tmp)
         {
-            gone(&tmp, std::fs::remove_file(&tmp));
             return Clip::Img(b);
         }
         if txt {
