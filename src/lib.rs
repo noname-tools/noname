@@ -5507,10 +5507,11 @@ fn restore() -> io::Result<()> {
 fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
     if let Some((x, n)) = s.split_once('+') {
         setup(v, a, x);
-        for _ in 0..n
-            .parse::<u32>()
-            .expect("the step count after + is a number")
-        {
+        let k = n.parse::<u32>().unwrap_or_else(|e| {
+            eprintln!("noname: bad step count {n:?}: {e}");
+            0
+        });
+        for _ in 0..k {
             a.step()
         }
         return;
@@ -6379,6 +6380,17 @@ mod fix_tests {
         typ(&mut a, "[pasted #1 x]");
         assert_eq!(a.expand(&a.inp), "[pasted #1 x]");
         assert_eq!(a.tokl(), None);
+    }
+
+    #[test]
+    fn dump_setup_ignores_a_bad_step_count() {
+        let mut a = App::new();
+        struct Blank;
+        impl V for Blank {
+            fn draw(&mut self, _f: &mut Frame, _a: &App) {}
+        }
+        setup(&mut Blank, &mut a, "empty+abc");
+        assert!(a.bs.is_empty());
     }
 
     #[test]
