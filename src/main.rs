@@ -297,6 +297,24 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_a_bare_slash_runs_nothing() {
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        };
+        let mut a = App::new();
+        a.inp = "/".into();
+        a.cur = 1;
+        assert!(!menu(&a).is_empty());
+        assert!(v.key(&Ke::new(K::Enter, M::NONE), &mut a));
+        assert_eq!(a.inp, "/");
+        assert!(a.ext.is_none() && !a.busy);
+        assert!(!menu(&a).is_empty());
+    }
+
+    #[test]
     fn line_numbers_split_off() {
         assert_eq!(noname::sys::split_line("a/b.rs:12"), ("a/b.rs", "12"));
         assert_eq!(noname::sys::split_line("a/b.rs:12:4"), ("a/b.rs", "12"));

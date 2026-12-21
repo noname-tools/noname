@@ -48,6 +48,9 @@ impl V for V1 {
                     a.ms = 0;
                     return true;
                 }
+                // A bare `/` has not picked anything yet: Enter keeps the menu open
+                // unless the user moved the selection (`a.ms > 0`) onto an entry.
+                K::Enter if k.modifiers.is_empty() && a.inp == "/" && a.ms == 0 => return true,
                 K::Enter if k.modifiers.is_empty() => {
                     a.inp = format!("/{}", m[sel].0);
                     a.cur = a.inp.chars().count();
