@@ -70,3 +70,14 @@ assets = [
     { source = "README.md", dest = "/usr/share/doc/noname/README.md", mode = "644", doc = true },
     { source = "LICENSE", dest = "/usr/share/licenses/noname/LICENSE", mode = "644", doc = true },
 ]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/noname-{ target }{ archive-suffix }"
+bin-dir = "noname{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
