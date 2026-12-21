@@ -175,6 +175,27 @@ pub(crate) fn acp_cmd(name: &str) -> Option<String> {
         .map(|(_, c)| (*c).to_string())
 }
 
+/// `args` with the `model` of the engine file `name` added, unless a model is already asked for.
+pub(crate) fn with_model(src: Option<&str>, mut args: Vec<String>) -> Vec<String> {
+    if args.iter().any(|a| a == "-m" || a == "--model") {
+        return args;
+    }
+    if let Some(m) = src
+        .map(prov::kv)
+        .and_then(|m| m.get("model").cloned())
+        .filter(|m| !m.is_empty())
+    {
+        args.extend(["-m".to_string(), m]);
+    }
+    args
+}
+
+/// The text of the engine file `name`, if there is one.
+pub(crate) fn file_text(name: &str) -> Option<String> {
+    // lint-allow(swallowed-error): an unreadable engine file counts as no file, like a missing one
+    std::fs::read_to_string(std::path::Path::new(&dir()).join(name)).ok()
+}
+
 /// Whether the engine can run here: its CLI is installed, or its API has a URL and a key.
 pub(crate) fn avail(k: &Kind) -> bool {
     match k {
@@ -289,6 +310,16 @@ mod tests {
         assert_eq!(p.model, "llama9");
         assert!(p.url.contains("11434"));
         assert_eq!(cli_of("codex", "model = x\n").as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn a_cli_file_adds_its_model_unless_one_is_asked_for() {
+        let a = with_model(Some("model = x\n"), vec![]);
+        assert_eq!(a, ["-m", "x"]);
+        let a = with_model(Some("model = x\n"), vec!["--model".into(), "y".into()]);
+        assert_eq!(a, ["--model", "y"]);
+        assert!(with_model(Some("# nothing\n"), vec![]).is_empty());
+        assert!(with_model(None, vec![]).is_empty());
     }
 
     #[test]
