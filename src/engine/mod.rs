@@ -488,9 +488,12 @@ impl App {
             .map(|(m, b)| (m, b.to_vec()))
             .collect();
         let mut text = self.expand(&s);
-        if !s.starts_with('/')
-            && let Some(c) = self.carry.take()
-        {
+        let carry = if s.starts_with('/') {
+            None
+        } else {
+            self.carry.take()
+        };
+        if let Some(c) = &carry {
             text = format!("{c}\n\n---\n\n{text}");
         }
         let effort = self.effs.clone();
@@ -501,11 +504,16 @@ impl App {
             t: self.t,
             effort: &effort,
         };
-        let Some(e) = &mut self.en else { return };
+        let Some(e) = &mut self.en else {
+            self.carry = carry;
+            return;
+        };
         if !queues {
             self.keys.clear();
         }
         if let Err(m) = e.send(&p) {
+            // the chat that goes along was not delivered, so the next message takes it
+            self.carry = carry;
             self.busy = was;
             self.bs.push(B::Sys(m));
         }
@@ -722,6 +730,7 @@ impl App {
                 self.sb = None;
                 self.bs.clear();
                 self.todo.clear();
+                self.carry = None;
                 self.tc = self.t;
             }
             ("resume" | "continue", _) if arg.trim().is_empty() => self.eresume(),
@@ -1113,12 +1122,77 @@ mod tests {
         assert_eq!(a.users().len(), 1);
         let c = a.carry.clone().unwrap_or_default();
         assert!(c.contains("User: hi") && c.contains("Assistant: hello"));
+        let seen = std::rc::Rc::default();
+        let fake = Fake {
+            runs: true,
+            seen: std::rc::Rc::clone(&seen),
+        };
+        a.en = Some(Box::new(cli::Cli::new(fake, vec![])));
         a.inp = "next".into();
         a.submit();
         assert!(a.carry.is_none());
+        assert!(seen.borrow()[0].contains("User: hi") && seen.borrow()[0].ends_with("next"));
+        a.estop();
         assert!(
             matches!(a.bs.iter().rfind(|b| matches!(b, B::U(..))), Some(B::U(t, _)) if t == "next")
         );
+    }
+
+    /// A CLI engine that runs this test binary without tests (`runs`) or a program that is
+    /// never installed; it remembers the prompts it was asked to send.
+    struct Fake {
+        runs: bool,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl cli::Proto for Fake {
+        const NAME: &'static str = "fake";
+
+        fn cfg_model(&self) -> String {
+            "fake".into()
+        }
+
+        fn build(&self, r: &cli::Req) -> (std::process::Command, Option<String>) {
+            self.seen.borrow_mut().push(r.p.text.to_string());
+            if !self.runs {
+                return (
+                    std::process::Command::new("noname-test-no-such-program"),
+                    None,
+                );
+            }
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "noname-no-such-test"]);
+            (c, None)
+        }
+
+        fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn a_message_that_fails_to_start_keeps_the_chat_for_the_next() {
+        let fake = Fake {
+            runs: false,
+            seen: Default::default(),
+        };
+        let mut a = App::with_engine(Box::new(cli::Cli::new(fake, vec![]))).unwrap();
+        a.carry = Some("User: hi".into());
+        a.inp = "next".into();
+        a.submit();
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(m) if m.contains("not found")))
+        );
+        assert_eq!(a.carry.as_deref(), Some("User: hi"));
+    }
+
+    #[test]
+    fn clear_drops_the_chat_kept_from_an_engine_switch() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.carry = Some("User: hi".into());
+        a.ecmd("clear");
+        assert!(a.carry.is_none());
     }
 
     #[test]
