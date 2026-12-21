@@ -12,6 +12,9 @@ pub(crate) struct Ask {
     pub(crate) name: String,
     /// Arguments as the JSON text the model wrote.
     pub(crate) args: String,
+    /// Provider data that must go back with the call, like Gemini's thought signature
+    /// (`extra_content`); null when there is none.
+    pub(crate) extra: Value,
 }
 
 /// What one model call produced.
@@ -205,6 +208,9 @@ impl Step {
             if let Some(x) = c["function"]["arguments"].as_str() {
                 a.args.push_str(x);
             }
+            if let Some(x) = c.get("extra_content") {
+                a.extra = x.clone();
+            }
         }
         let th = d["reasoning_content"]
             .as_str()
@@ -238,6 +244,7 @@ impl Step {
                         id: b["id"].as_str().unwrap_or("").into(),
                         name: b["name"].as_str().unwrap_or("").into(),
                         args: String::new(),
+                        extra: Value::Null,
                     });
                 }
                 None
@@ -296,7 +303,13 @@ impl Step {
             let c: Vec<Value> = self
                 .calls
                 .iter()
-                .map(|a| json!({"id": a.id, "type": "function", "function": {"name": a.name, "arguments": if a.args.is_empty() { "{}" } else { a.args.as_str() }}}))
+                .map(|a| {
+                    let mut c = json!({"id": a.id, "type": "function", "function": {"name": a.name, "arguments": if a.args.is_empty() { "{}" } else { a.args.as_str() }}});
+                    if !a.extra.is_null() {
+                        c["extra_content"] = a.extra.clone();
+                    }
+                    c
+                })
                 .collect();
             m.insert("tool_calls".into(), Value::Array(c));
         }
@@ -327,6 +340,35 @@ mod tests {
         assert_eq!(
             s.message()["tool_calls"][0]["function"]["arguments"],
             r#"{"path":"a"}"#
+        );
+    }
+
+    #[test]
+    fn gemini_thought_signatures_go_back_with_the_tool_call() {
+        let mut s = Step::default();
+        s.line(
+            Api::Openai,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{}"},"extra_content":{"google":{"thought_signature":"sig"}}}]}}]}"#,
+        );
+        let m = s.message();
+        assert_eq!(
+            m["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig"
+        );
+        let b = body(Api::Openai, "m", &[m], &json!([]));
+        assert_eq!(
+            b["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig"
+        );
+        let mut plain = Step::default();
+        plain.line(
+            Api::Openai,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"read"}}]}}]}"#,
+        );
+        assert!(
+            plain.message()["tool_calls"][0]
+                .get("extra_content")
+                .is_none()
         );
     }
 
