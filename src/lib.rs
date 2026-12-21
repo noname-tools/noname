@@ -4051,6 +4051,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     // `noname code` stays the code view; an env named code needs `--env code`
     let (asked, mut args) = take_env(args, |w| {
         w != "code"
+            && plain_name(w)
             && std::path::Path::new(&sys::cfgfile(&format!("envs/{w}")))
                 .join(".claude")
                 .is_dir()
@@ -4060,11 +4061,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     let mut envdir = None;
     if let Some(e) = env {
         // only plain names, so the value can never walk out of the envs folder
-        if e.is_empty()
-            || !e
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !plain_name(&e) {
             return Err(io::Error::other(format!(
                 "environment {e:?}: use letters, digits, - or _"
             )));
@@ -5000,6 +4997,13 @@ pub fn defmode() -> Option<usize> {
 /// Path of the file that stores the chosen animated background.
 pub fn bgfile() -> String {
     sys::cfgfile("background")
+}
+
+/// Whether `e` is a plain environment name (letters, digits, `-`, `_`) that cannot walk out of the envs folder.
+fn plain_name(e: &str) -> bool {
+    !e.is_empty()
+        && e.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// The largest image file, in bytes, that is read from a pasted path.
@@ -6408,6 +6412,14 @@ mod fix_tests {
         }
         setup(&mut Blank, &mut a, "empty+abc");
         assert!(a.bs.is_empty());
+    }
+
+    #[test]
+    fn env_names_are_plain() {
+        assert!(plain_name("work-2_a"));
+        for n in ["", "..", "a/b", "../x", "a b"] {
+            assert!(!plain_name(n), "{n}");
+        }
     }
 
     #[test]
