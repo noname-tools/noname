@@ -198,13 +198,17 @@ impl<P: Proto> Engine for Cli<P> {
         let sk = super::skills(&self.env);
         let fresh = self.tid.is_none() && !self.last;
         let mut pre = vec![];
-        if !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/') {
+        let hint = !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/');
+        if hint {
             pre.push(super::skill_text(&sk));
         }
-        if !p.text.starts_with('/')
-            && let Some(c) = self.carry.take()
-        {
-            pre.push(c);
+        let carry = if p.text.starts_with('/') {
+            None
+        } else {
+            self.carry.take()
+        };
+        if let Some(c) = &carry {
+            pre.push(c.clone());
         }
         let text;
         let p = if pre.is_empty() {
@@ -214,7 +218,6 @@ impl<P: Proto> Engine for Cli<P> {
             text = pre.join("\n\n---\n\n");
             &Prompt { text: &text, ..*p }
         };
-        self.primed = true;
         let (mut cmd, inp) = self.build(p);
         cmd.stdin(if inp.is_some() {
             Stdio::piped()
@@ -228,7 +231,15 @@ impl<P: Proto> Engine for Cli<P> {
             Stdio::null()
         });
         claude::guard_pub(&mut cmd);
-        let mut ch = cmd.spawn().map_err(|e| spawn_err(P::NAME, &e))?;
+        let mut ch = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                // nothing went out, so the next message still takes the kept chat
+                self.carry = carry;
+                return Err(spawn_err(P::NAME, &e));
+            }
+        };
+        self.primed |= hint;
         claude::track_child(&ch);
         if let (Some(mut si), Some(p)) = (ch.stdin.take(), inp) {
             thread::spawn(move || {
@@ -437,8 +448,10 @@ mod tests {
         assert!(openlog(d.join("no/such/dir/log").to_str().unwrap()).is_err());
     }
 
-    /// A CLI that is never installed; it remembers the prompts it was asked to send.
-    struct Fake(RefCell<Vec<String>>);
+    /// This test binary run with `args` (no test matches `--exact noname-no-such-test`), or a
+    /// CLI that is never installed when `args` is empty; it remembers the prompts it was asked
+    /// to send.
+    struct Fake(RefCell<Vec<String>>, Vec<&'static str>);
 
     impl Proto for Fake {
         const NAME: &'static str = "fake";
@@ -449,7 +462,12 @@ mod tests {
 
         fn build(&self, r: &Req) -> (Command, Option<String>) {
             self.0.borrow_mut().push(r.p.text.to_string());
-            (Command::new("noname-test-no-such-program"), None)
+            if self.1.is_empty() {
+                return (Command::new("noname-test-no-such-program"), None);
+            }
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(&self.1);
+            (c, None)
         }
 
         fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
@@ -457,15 +475,24 @@ mod tests {
         }
     }
 
-    fn send(c: &mut Cli<Fake>, text: &str) -> String {
-        let p = Prompt {
+    const RUNS: [&str; 2] = ["--exact", "noname-no-such-test"];
+
+    fn prompt(text: &str) -> Prompt<'_> {
+        Prompt {
             text,
             imgs: &[],
             mode: 0,
             t: 0,
             effort: "",
-        };
-        assert!(c.send(&p).unwrap_err().contains("not found"));
+        }
+    }
+
+    /// Sends `text` and returns the prompt the CLI was given.
+    fn send(c: &mut Cli<Fake>, text: &str) -> String {
+        match c.send(&prompt(text)) {
+            Ok(()) => c.kill(),
+            Err(e) => assert!(e.contains("not found")),
+        }
         c.p.0.borrow().last().cloned().unwrap_or_default()
     }
 
@@ -511,8 +538,18 @@ mod tests {
         assert!(c.send(&p).is_err());
         let first = c.p.0.borrow().last().cloned().unwrap_or_default();
         assert!(first.contains("User: one\n\nAssistant: yes") && first.ends_with("\n\ntwo"));
+        // nothing went out, so the next message still takes the kept chat
         assert!(c.send(&p).is_err());
-        assert_eq!(c.p.0.borrow().last().map(String::as_str), Some("two"));
+        assert_eq!(c.p.0.borrow().last(), Some(&first));
+    }
+
+    #[test]
+    fn the_kept_chat_goes_out_once() {
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
+        c.carry = Some("User: one".into());
+        assert_eq!(send(&mut c, "/review"), "/review");
+        assert!(send(&mut c, "two").starts_with("User: one"));
+        assert_eq!(send(&mut c, "three"), "three");
     }
 
     #[test]
@@ -526,14 +563,24 @@ mod tests {
             "name: xray\ndescription: See through.\n",
         )
         .unwrap();
-        let mut c = Cli::new(Fake(RefCell::new(vec![])), vec![]);
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
         c.set_env(vec![d.clone()]);
+        // a slash command goes out alone and leaves the skills for the first real message
+        assert_eq!(send(&mut c, "/review"), "/review");
         let first = send(&mut c, "hi");
         assert!(first.contains("- xray: See through.") && first.ends_with("\n\nhi"));
         assert_eq!(send(&mut c, "again"), "again");
         c.reset();
         assert!(send(&mut c, "new").contains("xray"));
-        let mut r = Cli::new(Fake(RefCell::new(vec![])), vec!["-r".into(), "abc".into()]);
+        // a message that did not start leaves the skills for the next one
+        let mut f = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
+        f.set_env(vec![d.clone()]);
+        assert!(send(&mut f, "hi").contains("xray"));
+        assert!(send(&mut f, "again").contains("xray"));
+        let mut r = Cli::new(
+            Fake(RefCell::new(vec![]), vec![]),
+            vec!["-r".into(), "abc".into()],
+        );
         r.set_env(vec![d.clone()]);
         assert_eq!(send(&mut r, "resumed"), "resumed");
     }
@@ -541,7 +588,7 @@ mod tests {
     #[test]
     fn flags_are_read_and_the_rest_passes_through() {
         let c = Cli::new(
-            Fake(RefCell::new(vec![])),
+            Fake(RefCell::new(vec![]), vec![]),
             ["-c", "--model", "m1", "--effort", "high"]
                 .map(String::from)
                 .to_vec(),
