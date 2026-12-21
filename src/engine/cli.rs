@@ -81,6 +81,14 @@ pub(crate) trait Proto {
     }
 }
 
+/// Sets the `-m` model flag in `args`.
+fn set_model(args: &mut Vec<String>, m: &str) {
+    match args.iter().position(|a| a == "-m") {
+        Some(i) if i + 1 < args.len() => args[i + 1] = m.to_string(),
+        _ => args.extend(["-m".to_string(), m.to_string()]),
+    }
+}
+
 /// An engine that runs CLI `P` once per message.
 pub(crate) struct Cli<P: Proto> {
     pub(crate) p: P,
@@ -323,7 +331,13 @@ impl<P: Proto> Engine for Cli<P> {
     }
 
     fn command(&mut self, c: &str, arg: &str) -> Reply {
-        self.p.command(c, arg, &mut self.args)
+        match self.p.command(c, arg, &mut self.args) {
+            Reply::Unknown if c == "model" && !arg.is_empty() => {
+                set_model(&mut self.args, arg);
+                Reply::Model(arg.to_string())
+            }
+            r => r,
+        }
     }
 
     fn commands(&self) -> Vec<(String, String)> {

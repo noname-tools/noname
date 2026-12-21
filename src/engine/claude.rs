@@ -1985,7 +1985,7 @@ impl App {
                 "folder that /clear moves session files to (see /noname)",
             ),
         ] {
-            if self.claude() || matches!(c, "model" | "effort" | "tasks" | "project") {
+            if self.claude() || matches!(c, "model" | "project") {
                 v.retain(|x| x.0 != c);
                 v.push((c.into(), d.into()));
             }

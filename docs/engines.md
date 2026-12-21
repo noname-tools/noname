@@ -118,7 +118,7 @@ Codex cannot ask, so the mode picks its sandbox:
 | plan | `-s read-only` |
 | bypass | `--dangerously-bypass-approvals-and-sandbox` |
 
-- **Models:** Codex uses the model from its own config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model` to pick another one.
+- **Models:** Codex uses the model from its own config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model`, or type `/model NAME` to run the next messages on another one.
 - **Resume:** `noname -r codex:ID`, or `/resume` to pick from the Codex sessions of this folder.
 - **Rewind:** noname asks `codex app-server` to fork the session without the dropped turns.
 - **Commands:** none of its own.
