@@ -241,7 +241,10 @@ impl Acp {
         if self.wait.values().any(|w| *w != Want::Other) {
             return;
         }
-        let (Some(sid), Some(mut blocks)) = (self.sid.clone(), self.queued.take()) else {
+        let Some(sid) = self.sid.clone() else {
+            return;
+        };
+        let Some(mut blocks) = self.queued.take() else {
             return;
         };
         if !self.can_img {
@@ -289,6 +292,8 @@ impl Acp {
             let mut m = sv(e, "message");
             if w == Want::Init || w == Want::New {
                 m = format!("{m}; sign in to {} first if it needs that", self.name);
+                // without a session the agent is no use: the next message starts it again
+                self.kill();
             }
             return self.fail(&m);
         }
@@ -981,6 +986,30 @@ mod tests {
         assert!(
             a.bs.iter()
                 .any(|b| matches!(b, B::T(t) if t.contains("Authentication required")))
+        );
+    }
+
+    #[test]
+    fn a_failed_session_restarts_the_agent_on_the_next_message() {
+        let s = Sink::default();
+        let mut e = Acp::new("/nonexistent/noname-test-agent", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        e.ingest(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
+        let evs = e.ingest(
+            json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "nope"}}),
+        );
+        assert!(matches!(evs.last(), Some(Ev::Done)));
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        assert!(
+            e.send(&p).is_err(),
+            "the message must start the agent again, not vanish"
         );
     }
 
