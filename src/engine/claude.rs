@@ -2133,7 +2133,6 @@ impl App {
                 Ok(f) => self.toast(format!("move folder  {f}")),
                 Err(e) => self.toast(format!("move folder  {e}")),
             },
-            "model" if arg.is_empty() => self.modelpicker(),
             "model" if self.pickmodel(arg.trim()).is_some() => {
                 // switch right here, so the name on screen changes at once instead of at the next turn
                 let v = self.pickmodel(arg.trim()).unwrap_or_default();
