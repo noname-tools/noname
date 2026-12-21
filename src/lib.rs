@@ -5053,13 +5053,19 @@ fn engine_pick(args: &mut [String]) -> (Option<String>, String) {
         && let Some((e, id)) = resumed_engine(&args[i])
     {
         args[i] = id;
-        return (Some(e).filter(|e| e != "claude"), String::new());
+        return (
+            Some(engine::reg::canon(&e)).filter(|e| e != "claude"),
+            String::new(),
+        );
     }
     let Some(k) = engine::reg::default_pick() else {
         return (None, String::new());
     };
     let (e, m) = k.split_once('\t').unwrap_or((k.as_str(), ""));
-    (Some(e.to_string()).filter(|e| e != "claude"), m.to_string())
+    (
+        Some(engine::reg::canon(e)).filter(|e| e != "claude"),
+        m.to_string(),
+    )
 }
 
 /// The environment to start in: the asked one, else `fallback` (NONAME_ENV).
