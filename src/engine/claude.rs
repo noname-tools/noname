@@ -1677,7 +1677,7 @@ fn mk(name: &str, i: &Value) -> Tool {
     };
     Tool {
         k,
-        nm,
+        nm: one(&nm, 40),
         a,
         sum,
         body,
@@ -4380,6 +4380,13 @@ mod queue_tests {
 
     /// Replays recorded Claude Code streams and compares the result with the stored snapshot;
     /// `NONAME_SNAP=1` rewrites the snapshots.
+    #[test]
+    fn tool_names_are_cut_short() {
+        let n = format!("mcp__{}__x", "a".repeat(500));
+        assert!(mk(&n, &json!({})).nm.chars().count() <= 41);
+        assert_eq!(mk("Bash", &json!({})).nm, "bash");
+    }
+
     #[test]
     fn recorded_claude_streams_replay_the_same() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude");
