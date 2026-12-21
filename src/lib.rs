@@ -4663,6 +4663,10 @@ fn tidy(ls: Vec<String>) -> String {
 }
 
 fn copy(t: &str) -> bool {
+    // lint-allow(cfg-test-in-production): the skipped part is only the write to the real terminal and clipboard, which a test run must never do; callers handle both results
+    if cfg!(test) {
+        return false;
+    }
     let t = t.replace(PSEN, "");
     let _ = write!(io::stdout(), "\x1b]52;c;{}\x07", img::b64(t.as_bytes()));
     // lint-allow(drop-call-result): the OSC 52 copy is best effort and setclip below reports whether the copy worked
@@ -6740,6 +6744,11 @@ mod audit_fix_tests {
             "https://a.example/v1#x"
         );
         assert_eq!(pal::parse("t", "desc = calm # mine").desc, "calm");
+    }
+
+    #[test]
+    fn tests_never_copy_to_the_system_clipboard() {
+        assert!(!copy("abc"));
     }
 
     #[test]
