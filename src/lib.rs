@@ -1472,7 +1472,7 @@ impl App {
             self.setbg(Some(k));
             return;
         }
-        if let Some(r) = s.strip_prefix('/') {
+        if let Some(r) = s.strip_prefix('/').filter(|_| !is_path(&s)) {
             self.cmd(r);
             return;
         }
@@ -4950,6 +4950,16 @@ pub fn modeidx(s: &str) -> Option<usize> {
     }
 }
 
+/// Whether `s` starts with a file path rather than a slash command.
+/// Command names never contain `/` or `.` (`plugin:skill` and `-` are fine).
+fn is_path(s: &str) -> bool {
+    s.starts_with('/')
+        && s[1..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.contains(['/', '.', '~']))
+}
+
 static RCLICK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// Whether right-click paste is on.
@@ -6724,6 +6734,28 @@ mod audit_fix_tests {
         }
         assert!(!pal::is_theme(std::path::Path::new("a.themes")));
         assert!(!pal::is_theme(std::path::Path::new("theme")));
+    }
+
+    #[test]
+    fn a_leading_path_is_not_a_command() {
+        for s in [
+            "/etc/hosts",
+            "/tmp/x.log why does this fail",
+            "/a.txt was steht da",
+            "/home/u/notes.txt",
+        ] {
+            assert!(is_path(s), "{s}");
+        }
+        for s in [
+            "/",
+            "/help",
+            "/effort high",
+            "/plugin:skill arg",
+            "/my-cmd x",
+            "/code",
+        ] {
+            assert!(!is_path(s), "{s}");
+        }
     }
 
     #[test]
