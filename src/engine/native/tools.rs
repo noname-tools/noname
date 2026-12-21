@@ -442,6 +442,29 @@ fn glob(a: &Value) -> Out {
     }
 }
 
+/// Plain substring search in `path`, a folder or one file, for when there is no ripgrep.
+fn search(pat: &str, path: &Path, g: &str) -> String {
+    let mut fs = vec![];
+    if path.is_file() {
+        fs.push(path.to_path_buf());
+    } else {
+        walk(path, &mut fs);
+    }
+    let mut s = String::new();
+    for f in fs {
+        let r = rel(&f);
+        if !g.is_empty() && !gmatch(g, &base(&r)) && !gmatch(g, &r) {
+            continue;
+        }
+        if let Ok(t) = std::fs::read_to_string(&f) {
+            for (i, l) in t.lines().enumerate().filter(|(_, l)| l.contains(pat)) {
+                s.push_str(&format!("{r}:{}:{}\n", i + 1, one(l, 300)));
+            }
+        }
+    }
+    s
+}
+
 fn grep(a: &Value) -> Out {
     let pat = sv(a, "pattern");
     let path = {
@@ -470,22 +493,7 @@ fn grep(a: &Value) -> Out {
             Err(e) => return Out::err(format!("rg: {e}")),
         }
     } else {
-        // without ripgrep: plain substring search
-        let mut fs = vec![];
-        walk(Path::new(&path), &mut fs);
-        let mut s = String::new();
-        for f in fs {
-            let r = rel(&f);
-            if !g.is_empty() && !gmatch(&g, &base(&r)) && !gmatch(&g, &r) {
-                continue;
-            }
-            if let Ok(t) = std::fs::read_to_string(&f) {
-                for (i, l) in t.lines().enumerate().filter(|(_, l)| l.contains(&pat)) {
-                    s.push_str(&format!("{r}:{}:{}\n", i + 1, one(l, 300)));
-                }
-            }
-        }
-        s
+        search(&pat, Path::new(&path), &g)
     };
     let n = text.lines().count();
     let text: String = text.lines().take(300).collect::<Vec<_>>().join("\n");
@@ -583,6 +591,16 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(o.ok && o.text.starts_with("a\u{fffd}b"), "{}", o.text);
+    }
+
+    #[test]
+    fn the_search_without_ripgrep_takes_a_file_path() {
+        let d = crate::scratch::Scratch::new("grepfile");
+        let f = d.join("a.rs");
+        std::fs::write(&f, "fn main() {}\nlet x = 1;\n").unwrap();
+        let s = search("let x", &f, "");
+        assert!(s.ends_with("a.rs:2:let x = 1;\n"), "{s}");
+        assert!(search("let x", d.path(), "").contains(":2:let x"));
     }
 
     #[test]
