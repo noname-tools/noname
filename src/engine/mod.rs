@@ -588,6 +588,7 @@ impl App {
                 "claude" => self.setmodel(model),
                 "native" => self.ecmd(&format!("model {model}")),
                 "opencode" if !model.is_empty() => self.ecmd(&format!("models {model}")),
+                "codex" if !model.is_empty() => self.ecmd(&format!("model {model}")),
                 _ => self.toast(format!("already on {eng}")),
             }
             return;
@@ -1036,6 +1037,27 @@ mod tests {
         assert_eq!(a.bs.len(), 1);
         a.keys.insert("i9".into(), 99);
         a.feed(json!({"type": "item.updated", "item": msg("i9", "d")}));
+    }
+
+    #[test]
+    fn menu_lists_only_commands_the_engine_supports() {
+        let names = |a: &App| a.cmds().into_iter().map(|c| c.0).collect::<Vec<_>>();
+        let a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        let v = names(&a);
+        assert!(v.contains(&"model".to_string()) && v.contains(&"resume".to_string()));
+        assert!(!v.contains(&"effort".to_string()) && !v.contains(&"tasks".to_string()));
+        let a = App::with_engine(by_name("native", vec![]).unwrap()).unwrap();
+        assert!(!names(&a).contains(&"resume".to_string()));
+    }
+
+    #[test]
+    fn model_with_a_name_switches_codex() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.ecmd("model gpt-x");
+        assert_eq!(a.mname, "gpt-x");
+        assert_eq!(a.en.as_ref().unwrap().model(), "gpt-x");
+        a.ecmd("model gpt-y");
+        assert_eq!(a.en.as_ref().unwrap().model(), "gpt-y");
     }
 
     #[test]
