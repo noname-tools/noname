@@ -295,10 +295,10 @@ fn init() -> Value {
 }
 
 /// Slash commands that `claude -p` answers with "isn't available in this environment"
-/// (measured with Claude Code 2.1.337); more are learned at run time from `unavailable_headless`.
+/// (measured with Claude Code 2.1.353); more are learned at run time from `unavailable_headless`.
 static TTY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-const TTY0: [(&str, &str); 18] = [
+const TTY0: [(&str, &str); 31] = [
     ("login", "sign in or switch Anthropic accounts"),
     ("logout", "sign out from your Anthropic account"),
     ("add-dir", "add a working directory"),
@@ -319,7 +319,23 @@ const TTY0: [(&str, &str); 18] = [
     ("sandbox", "configure the bash sandbox"),
     ("statusline", "set up Claude Code's status line"),
     ("terminal-setup", "set up terminal key bindings"),
-    ("vim", "toggle vim editing in Claude Code"),
+    ("bug", "report a bug or share the session"),
+    ("chrome", "open Claude in Chrome settings"),
+    ("desktop", "continue the session in Claude Desktop"),
+    ("feedback", "send feedback to Anthropic"),
+    ("install-github-app", "set up Claude GitHub Actions"),
+    ("mobile", "show the QR code for the Claude mobile app"),
+    ("passes", "share a free week of Claude Code"),
+    (
+        "remote-env",
+        "choose the default environment for cloud agents",
+    ),
+    ("skills", "list available skills"),
+    ("stickers", "check sticker availability"),
+    ("teleport", "resume a cloud session here"),
+    ("tui", "set the terminal UI renderer"),
+    ("upgrade", "upgrade your plan"),
+    ("web-setup", "set up cloud sessions with GitHub"),
 ];
 
 /// Whether the slash command `c` only works in interactive Claude Code.
@@ -4492,6 +4508,8 @@ mod queue_tests {
         a.ev(json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "/frobnicate isn't available in this environment."}]}, "local_command_outcome": {"kind": "unavailable_headless"}}));
         assert_eq!(a.ext.as_deref(), Some("frobnicate now"));
         assert!(needs_tty("frobnicate"));
+        assert!(!needs_tty("vim"));
+        assert!(needs_tty("skills") && needs_tty("release-notes"));
         assert!(a.cmds().iter().any(|c| c.0 == "frobnicate"));
         a.ev(json!({"type": "result", "subtype": "success", "result": "/frobnicate isn't available in this environment.", "total_cost_usd": 0.0, "duration_ms": 0, "usage": {}}));
         assert!(
