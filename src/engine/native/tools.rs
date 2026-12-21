@@ -202,13 +202,18 @@ fn write(a: &Value) -> Out {
 
 fn edit(a: &Value) -> Out {
     let p = sv(a, "path");
-    let (old, new) = (sv(a, "old"), sv(a, "new"));
+    let (mut old, mut new) = (sv(a, "old"), sv(a, "new"));
     let t = match std::fs::read_to_string(&p) {
         Ok(t) => t,
         Err(e) => return Out::err(format!("{p}: {e}")),
     };
     if old.is_empty() {
         return Out::err("old is empty");
+    }
+    // read shows lines without their \r, so the model writes plain line ends for a CRLF file
+    if old.contains('\n') && !old.contains('\r') && t.contains("\r\n") && !t.contains(&old) {
+        old = old.replace('\n', "\r\n");
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     let n = t.matches(&old).count();
     let all = a["all"].as_bool().unwrap_or(false);
@@ -526,6 +531,20 @@ mod tests {
         let o = read(&json!({"path": fp, "offset": 2, "limit": 1}));
         assert_eq!(o.text, "     2\t2\n");
         assert_eq!(o.sum, "3 lines");
+    }
+
+    #[test]
+    fn edit_matches_plain_line_ends_in_a_crlf_file() {
+        let d = crate::scratch::Scratch::new("crlf");
+        let f = d.join("a.txt");
+        let fp = f.to_string_lossy().to_string();
+        std::fs::write(&f, "one\r\ntwo\r\nthree\r\n").unwrap();
+        let o = edit(&json!({"path": fp, "old": "one\ntwo", "new": "1\n2\n2b"}));
+        assert!(o.ok, "{}", o.text);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "1\r\n2\r\n2b\r\nthree\r\n"
+        );
     }
 
     #[cfg(unix)]
