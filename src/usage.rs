@@ -1028,6 +1028,13 @@ fn heat_rows(act: &[(i64, u64)], today: i64) -> Vec<(char, String)> {
     v
 }
 
+fn cache_path() -> String {
+    let d = crate::engine::claude::claude_dir();
+    let d = crate::sys::tilde(&d, &crate::sys::home()).unwrap_or(d);
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    format!("{d}{sep}stats-cache.json")
+}
+
 /// The Stats tab from Claude Code's own `stats-cache.json` plus the days after its last count (see `merge`).
 /// `view` 0 is the Overview (year heat map and totals), 1 the Models; `range` is an index into `RANGES`.
 /// `today` is days since 1970; `name` turns a model id into its display name.
@@ -1042,7 +1049,7 @@ pub(crate) fn stats_lines(
     if !st.is_object() {
         v.push((
             'm',
-            "no stats yet: Claude Code writes them to ~/.claude/stats-cache.json".into(),
+            format!("no stats yet: Claude Code writes them to {}", cache_path()),
         ));
         return v;
     }
@@ -1394,11 +1401,9 @@ mod tests {
         let m = t(0, 1);
         assert!(has(&m, "• CLAUDE-OPUS-5-5  (99.8%)"), "{m:?}");
         assert!(has(&m, "In: 1.0k · Out: 2.0k"), "{m:?}");
-        assert!(
-            stats_lines(&Value::Null, 0, |m| m.into(), 0, 0)[0]
-                .1
-                .contains("no stats")
-        );
+        let none = &stats_lines(&Value::Null, 0, |m| m.into(), 0, 0)[0].1;
+        assert!(none.contains("no stats") && none.ends_with(&cache_path()));
+        assert!(cache_path().ends_with("stats-cache.json"));
         // a cache last counted 3 days ago: the streak counts back from that day, not from yesterday
         let mut old = st.clone();
         old["lastComputedDate"] = json!("2026-11-18");
