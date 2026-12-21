@@ -357,7 +357,7 @@ impl Acp {
         let kind = sv(&t, "kind");
         let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
         let auto = match self.mode {
-            4 => Some('y'),
+            3 | 4 => Some('y'),
             1 if edit => Some('y'),
             2 if edit || kind == "execute" => Some('n'),
             _ => None,
@@ -899,6 +899,18 @@ mod tests {
         assert_eq!(
             answered(&s),
             json!({"outcome": "selected", "optionId": "no"})
+        );
+    }
+
+    #[test]
+    fn auto_mode_allows_without_asking() {
+        let (mut a, s) = agent(3);
+        ready(&mut a);
+        perm(&mut a, "execute");
+        assert!(a.ask.is_none());
+        assert_eq!(
+            answered(&s),
+            json!({"outcome": "selected", "optionId": "once"})
         );
     }
 
