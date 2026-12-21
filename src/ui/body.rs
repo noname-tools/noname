@@ -530,7 +530,13 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                         Line::from(x)
                     };
                     v.push(row(vec![]));
-                    v.push(row(vec![Span::styled(k.cmd.clone(), st(WH()).bold())]));
+                    let cs: Vec<char> = askline(&k.cmd).chars().collect();
+                    for ch in cs.chunks(iw.saturating_sub(4).max(8)).take(12) {
+                        v.push(row(vec![Span::styled(
+                            ch.iter().collect::<String>(),
+                            st(WH()).bold(),
+                        )]));
+                    }
                     v.push(row(vec![]));
                     v.push(row(vec![
                         Span::styled("[y]", st(GR()).bold()),
@@ -556,7 +562,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                             pad(2),
                             Span::styled("! ", st(PK()).bold()),
                             Span::styled(format!("{:<6}", "ask"), st(MU())),
-                            Span::styled(k.cmd.clone(), st(FG())),
+                            Span::styled(askline(&k.cmd), st(FG())),
                         ],
                         vec![Span::styled(t, st(col))],
                         w,
