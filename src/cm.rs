@@ -573,6 +573,7 @@ impl Sess {
         first: &str,
         imgs: &[(&str, &[u8])],
     ) -> io::Result<Sess> {
+        let resume = resume.filter(|x| crate::sweep::valid(x));
         let id = resume.map(str::to_string).unwrap_or_else(uuid);
         let dir =
             std::env::temp_dir().join(format!("noname-cs-{}-{}", std::process::id(), &id[..8]));
