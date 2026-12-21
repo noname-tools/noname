@@ -462,7 +462,7 @@ fn build(r: &Req) -> (Command, Option<String>) {
         }
         // opencode run cannot ask: without --auto every permission request is rejected
         1 => {
-            cmd.arg("--auto");
+            cmd.args(["--auto", "--standalone"]);
             if std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none() {
                 cmd.env(
                     "OPENCODE_CONFIG_CONTENT",
@@ -710,11 +710,12 @@ mod tests {
             };
             let (cmd, _) = c.build(&p);
             let auto = cmd.get_args().any(|a| a == "--auto");
+            let own_server = cmd.get_args().any(|a| a == "--standalone");
             let denied = cmd.get_envs().any(|(k, v)| {
                 k == "OPENCODE_CONFIG_CONTENT"
                     && v.is_some_and(|v| v.to_string_lossy().contains("bash"))
             });
-            (auto, denied)
+            (auto, denied && own_server)
         };
         assert_eq!(run(1), (true, true));
         assert_eq!(run(3), (true, false));
