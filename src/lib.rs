@@ -1471,6 +1471,10 @@ impl App {
         self.q.extend(sc);
     }
 
+    fn saves(&self) -> bool {
+        self.en.is_some() || self.solo
+    }
+
     /// Selects the animated background `k` (`None` turns it off) and saves the choice.
     /// Says so in the chat if the background is not installed.
     pub fn setbg(&mut self, k: Option<&'static str>) {
@@ -1484,7 +1488,7 @@ impl App {
             None => self.toast("background  off"),
         }
         self.bgw = k;
-        if self.en.is_some() {
+        if self.saves() {
             let f = bgfile();
             wcfg(&f, k.unwrap_or("off"));
         }
@@ -1967,7 +1971,7 @@ impl App {
 
     /// Sets the default permission mode to index `i` of `MODES`, saves it and applies it to the session.
     pub fn setdefmode(&mut self, i: usize) {
-        if self.en.is_some() {
+        if self.saves() {
             let f = modefile();
             wcfg(&f, MODES[i]);
         }
@@ -2027,11 +2031,11 @@ impl App {
         });
     }
 
-    /// Activates theme `i` and saves the choice when a real engine is running.
+    /// Activates theme `i` and saves the choice outside the mock UI.
     pub fn settheme(&mut self, i: usize) {
         pal::set(i);
         self.toast(format!("theme  {}", pal::all()[pal::cur()].name));
-        if self.en.is_some() {
+        if self.saves() {
             pal::save();
         }
     }
@@ -6518,5 +6522,18 @@ mod fix_tests {
                 a.answer('y');
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_saved_in_the_code_view_but_not_in_the_mock() {
+        let mut a = App::new();
+        assert!(!a.saves());
+        a.solo = true;
+        assert!(a.saves());
     }
 }
