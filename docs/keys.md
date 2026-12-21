@@ -109,7 +109,7 @@ When you clear the input with `esc` or `ctrl+c`, the text goes into your history
 | Key | What it does |
 |---|---|
 | `up` / `down` | move the highlight |
-| `enter` | run the highlighted command |
+| `enter` | run the command you typed in full, or the one you moved the highlight to; a partly typed name is only filled in, so press `enter` again to run it |
 | `tab` or `right` | put the highlighted command in the input, with a space, so you can add arguments |
 | `esc` | close the menu; the input stays as it is |
 

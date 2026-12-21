@@ -506,6 +506,47 @@ pub(crate) fn profdir(n: &str) -> String {
     }
 }
 
+/// Today as a day number in local time, and the local UTC offset in seconds.
+fn stats_day() -> (i64, i64) {
+    let tz = crate::sys::utc_offset();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    ((now + tz).div_euclid(86_400), tz)
+}
+
+/// Claude Code's stats cache plus the days after its last count, read from the session logs.
+/// Slow with many logs or a sleeping disk, so the settings panel runs it on a thread.
+fn stats_scan() -> Value {
+    let dir = claude_dir();
+    let (today, tz) = stats_day();
+    let st: Value = std::fs::read_to_string(format!("{dir}/stats-cache.json"))
+        .ok()
+        .and_then(|x| serde_json::from_str(&x).ok())
+        // lint-allow(result-to-default): a missing or unreadable stats cache is recomputed from the sessions
+        .unwrap_or(Value::Null);
+    // sessions /clear moved away are read too; the cache misses them from the day of the first move on
+    let (first, moved) = crate::usage::moved(&crate::sweep::folder());
+    let mut roots = vec![std::path::PathBuf::from(format!("{dir}/projects"))];
+    match first {
+        Some(f) => {
+            roots.extend(moved.iter().cloned());
+            let keep = std::path::PathBuf::from(crate::sys::cfgfile("stats-counted.json"));
+            crate::usage::counted(&st, &roots, &moved, f, &keep, today, tz)
+        }
+        None => {
+            let after = st["lastComputedDate"]
+                .as_str()
+                .and_then(crate::usage::day_of)
+                .unwrap_or(today - 1)
+                .min(today - 1);
+            let lv = crate::usage::live(&roots, after, today, tz);
+            crate::usage::merge(&st, &lv, today)
+        }
+    }
+}
+
 /// Claude Code's config folder for this run: the active profile's, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
 pub(crate) fn claude_dir() -> String {
     if let Some(n) = profile() {
@@ -2214,47 +2255,14 @@ impl App {
         };
         let status = crate::usage::status_lines(&self.cinfo, &self.cset, &self.cmcp, &here);
         let config = crate::usage::config_lines(&self.cset);
-        let dir = claude_dir();
-        let tz = crate::sys::utc_offset();
-        let today = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
-            + tz)
-            .div_euclid(86_400);
-        // Claude Code's cache plus the days after its last count, read once per opening of the panel
-        if self.pk.as_ref().is_some_and(|k| k.st.is_null()) {
-            let st: Value = std::fs::read_to_string(format!("{dir}/stats-cache.json"))
-                .ok()
-                .and_then(|x| serde_json::from_str(&x).ok())
-                // lint-allow(result-to-default): a missing or unreadable stats cache is recomputed from the sessions
-                .unwrap_or(Value::Null);
-            // sessions /clear moved away are read too; the cache misses them from the day of the first move on
-            let (first, moved) = crate::usage::moved(&crate::sweep::folder());
-            let mut roots = vec![std::path::PathBuf::from(format!("{dir}/projects"))];
-            let all = match first {
-                Some(f) => {
-                    roots.extend(moved.iter().cloned());
-                    let keep = std::path::PathBuf::from(crate::sys::cfgfile("stats-counted.json"));
-                    crate::usage::counted(&st, &roots, &moved, f, &keep, today, tz)
-                }
-                None => {
-                    let after = st["lastComputedDate"]
-                        .as_str()
-                        .and_then(crate::usage::day_of)
-                        .unwrap_or(today - 1)
-                        .min(today - 1);
-                    let lv = crate::usage::live(&roots, after, today, tz);
-                    crate::usage::merge(&st, &lv, today)
-                }
-            };
-            if let Some(k) = &mut self.pk {
-                k.st = all;
-            }
-        }
+        let (today, _) = stats_day();
         let (range, view) = self.pk.as_ref().map_or((0, 0), |k| (k.range, k.view));
         let stats = self.pk.as_ref().map_or(vec![], |k| {
-            crate::usage::stats_lines(&k.st, today, mnm, range, view)
+            if k.st.is_null() && self.sts.is_some() {
+                vec![('m', "loading…".into())]
+            } else {
+                crate::usage::stats_lines(&k.st, today, mnm, range, view)
+            }
         });
         if let Some(k) = &mut self.pk {
             k.pages[0] = status;
@@ -2329,6 +2337,15 @@ impl App {
                     pages,
                     ..Default::default()
                 });
+                // read once per opening of the panel; a scan still running from the last opening is reused
+                if self.sts.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        // a failed send means this window was cleared or closed: nothing is left to show it
+                        let _ = tx.send(stats_scan());
+                    });
+                    self.sts = Some(rx);
+                }
                 self.spages();
             }
             "diff" if arg.is_empty() => {

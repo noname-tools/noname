@@ -718,6 +718,8 @@ pub struct App {
     ph: Option<phone::Ph>,
     /// Move or delete of the session files `/clear` left behind, running in the background.
     pub swr: Option<std::sync::mpsc::Receiver<String>>,
+    /// Stats tab of the settings panel: the session log scan, running in the background.
+    pub sts: Option<std::sync::mpsc::Receiver<serde_json::Value>>,
     /// Clipboard read for a paste, running in the background (PowerShell or osascript can take a second).
     pub clq: Option<std::sync::mpsc::Receiver<img::Clip>>,
     /// Last Claude token total.
@@ -1071,6 +1073,7 @@ impl App {
             clr: None,
             ph: None,
             swr: None,
+            sts: None,
             clq: None,
             clv: None,
             clat: None,
@@ -1232,6 +1235,24 @@ impl App {
         {
             self.swr = None;
             self.toast(m);
+        }
+        if let Some(r) = &self.sts {
+            match r.try_recv() {
+                Ok(st) => {
+                    self.sts = None;
+                    if let Some(k) = &mut self.pk
+                        && k.kind == 5
+                    {
+                        k.st = st;
+                    }
+                    self.spages();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sts = None;
+                    self.spages();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         if let Some(r) = &self.clq {
             match r.try_recv() {
@@ -1475,7 +1496,10 @@ impl App {
             self.setbg(Some(k));
             return;
         }
-        if let Some(r) = s.strip_prefix('/').filter(|_| !is_path(&s)) {
+        if let Some(r) = s
+            .strip_prefix('/')
+            .filter(|r| !is_path(&s) && !self.top_path(r))
+        {
             self.cmd(r);
             return;
         }
@@ -4987,6 +5011,16 @@ fn is_path(s: &str) -> bool {
             .is_some_and(|w| w.contains(['/', '.', '~']))
 }
 
+impl App {
+    /// Whether `r` (the text after the leading `/`) starts with a top-level path such as `/tmp` that
+    /// exists and names no command, so `/tmp what's in here` goes out as a message.
+    fn top_path(&self, r: &str) -> bool {
+        r.split_whitespace().next().is_some_and(|w| {
+            !self.cmds().iter().any(|c| c.0 == w) && std::path::Path::new("/").join(w).exists()
+        })
+    }
+}
+
 static RCLICK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// Whether right-click paste is on.
@@ -5359,6 +5393,33 @@ mod five_fix_tests {
         assert_eq!(at(&a), Some((3, 0)));
         a.key(KeyEvent::new(KeyCode::Left, Km::NONE));
         assert_eq!(at(&a), Some((2, 0)));
+    }
+
+    #[test]
+    fn stats_tab_loads_without_blocking_the_panel() {
+        let mut a = App::new();
+        a.pk = Some(Pk {
+            kind: 5,
+            pages: vec![vec![]; usage::TABS.len()],
+            ..Default::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.sts = Some(rx);
+        a.spages();
+        let p3 = |a: &App| {
+            a.pk.as_ref()
+                .map(|p| p.pages[3].clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(p3(&a), [('m', "loading…".to_string())]);
+        tx.send(serde_json::json!({})).unwrap();
+        a.step();
+        assert!(a.sts.is_none());
+        assert_eq!(
+            a.pk.as_ref().map(|p| p.st.clone()),
+            Some(serde_json::json!({}))
+        );
+        assert_ne!(p3(&a), [('m', "loading…".to_string())]);
     }
 
     #[test]
@@ -6788,6 +6849,14 @@ mod audit_fix_tests {
         ] {
             assert!(!is_path(s), "{s}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_top_level_folder_is_not_a_command() {
+        let a = App::new();
+        assert!(a.top_path("tmp what's in here"));
+        assert!(!a.top_path("no-such-folder-here x"));
     }
 
     #[test]
