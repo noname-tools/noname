@@ -64,6 +64,30 @@ impl Proto for Codex {
         false
     }
 
+    fn lists(&self) -> bool {
+        true
+    }
+
+    fn sessions(&self, cwd: &str) -> Result<Vec<super::Sess>, String> {
+        let mut rpc = Rpc::start()?;
+        rpc.call(
+            "initialize",
+            json!({"clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")}}),
+        )?;
+        rpc.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+        let r = rpc.call(
+            "thread/list",
+            json!({
+                "cwd": cwd,
+                "limit": 50,
+                "sortKey": "updated_at",
+                "sortDirection": "desc",
+                "sourceKinds": ["cli", "vscode", "exec", "appServer"],
+            }),
+        )?;
+        Ok(threads(&r, super::now_secs()?))
+    }
+
     fn rewind(&mut self, sid: &str, back: usize) -> Result<Option<String>, String> {
         let mut rpc = Rpc::start()?;
         rpc.call(
@@ -96,6 +120,33 @@ impl Proto for Codex {
             .map(|id| Some(id.to_string()))
             .ok_or_else(|| "codex did not name the rewound session".to_string())
     }
+}
+
+/// The sessions in a `thread/list` result as (id, title, details), `now` being the time in seconds.
+fn threads(r: &Value, now: u64) -> Vec<super::Sess> {
+    r["data"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| {
+            let id = sv(t, "id");
+            let title = [sv(t, "name"), sv(t, "preview")]
+                .into_iter()
+                .map(|x| one(&x, 100))
+                .find(|x| !x.is_empty())?;
+            if id.is_empty() {
+                return None;
+            }
+            let at = t["updatedAt"].as_u64().unwrap_or(0);
+            let mut meta = super::age(now.saturating_sub(at));
+            let model = sv(t, "model");
+            if !model.is_empty() {
+                meta += &format!("  ·  {model}");
+            }
+            Some((id, title, meta))
+        })
+        .collect()
 }
 
 /// The id of the last turn to keep when `back` turns are dropped from `turns` (oldest first),
@@ -356,6 +407,27 @@ fn build(r: &Req) -> (Command, Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thread_list_becomes_picker_rows() {
+        let r = json!({"data": [
+            {"id": "t1", "preview": "open discord\nmore", "name": null, "model": "gpt-x", "updatedAt": 1000},
+            {"id": "t2", "preview": "", "name": "Named", "model": null, "updatedAt": 100},
+            {"id": "t3", "preview": "", "name": null, "updatedAt": 100}
+        ]});
+        let v = threads(&r, 1000 + 300);
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            v[0],
+            (
+                "t1".into(),
+                "open discord".into(),
+                "5m ago  ·  gpt-x".into()
+            )
+        );
+        assert_eq!(v[1].1, "Named");
+        assert!(threads(&json!({}), 0).is_empty());
+    }
+
     use super::super::Prompt;
     use super::super::cli::Cli;
     use super::*;

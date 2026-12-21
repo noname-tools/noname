@@ -143,6 +143,27 @@ pub(crate) enum Ev {
     },
 }
 
+/// A past session as (id, title, details) for the resume picker.
+pub(crate) type Sess = (String, String, String);
+
+/// How long ago `secs` seconds are, such as `5m ago`.
+pub(crate) fn age(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".to_string(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+/// The current time in seconds since 1970.
+pub(crate) fn now_secs() -> Result<u64, String> {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Ok(d.as_secs()),
+        Err(e) => Err(format!("the clock is before 1970: {e}")),
+    }
+}
+
 /// What an engine did with a slash command.
 pub(crate) enum Reply {
     /// Not one of its commands.
@@ -192,6 +213,14 @@ pub(crate) trait Engine {
     fn commands(&self) -> Vec<(String, String)>;
     /// Whether the engine reports context and limit numbers for the usage bars.
     fn limits(&self) -> bool;
+    /// Whether [`Engine::sessions`] can list past sessions for the resume picker.
+    fn lists_sessions(&self) -> bool {
+        false
+    }
+    /// Past sessions of the working folder, newest first, without the current one.
+    fn sessions(&mut self) -> Result<Vec<Sess>, String> {
+        Err(format!("{} cannot list its sessions", self.name()))
+    }
     /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always; returns events
     /// to show right away, such as questions that waited for this one.
     fn answer(&mut self, _c: char) -> Vec<Ev> {
@@ -694,6 +723,7 @@ impl App {
                 self.todo.clear();
                 self.tc = self.t;
             }
+            ("resume" | "continue", _) if arg.trim().is_empty() => self.eresume(),
             ("resume", _) if !arg.trim().is_empty() => {
                 if let Some(e) = &mut self.en {
                     e.resume(arg.trim());
@@ -709,6 +739,21 @@ impl App {
                 self.mname = m;
             }
             (_, Reply::Unknown) => self.toast(format!("/{c} is not available with {}", self.eng())),
+        }
+    }
+
+    /// Opens the resume picker with the engine's past sessions.
+    fn eresume(&mut self) {
+        let Some(e) = &mut self.en else { return };
+        let got = if e.lists_sessions() {
+            e.sessions()
+        } else {
+            Err(format!("/resume is not available with {}", e.name()))
+        };
+        match got {
+            Ok(v) if v.is_empty() => self.toast("no sessions here"),
+            Ok(v) => self.rs = Some((v, 0)),
+            Err(m) => self.toast(m),
         }
     }
 

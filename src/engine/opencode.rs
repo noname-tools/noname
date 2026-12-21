@@ -141,11 +141,60 @@ impl Proto for Opencode {
         Reply::Unknown
     }
 
+    fn lists(&self) -> bool {
+        true
+    }
+
+    fn sessions(&self, _cwd: &str) -> Result<Vec<super::Sess>, String> {
+        let mut cmd = Command::new(crate::sys::bin("opencode"));
+        cmd.args(["session", "list", "--format", "json", "-n", "50"])
+            .stdin(std::process::Stdio::null());
+        crate::engine::claude::guard_pub(&mut cmd);
+        let o = cmd.output().map_err(|e| super::spawn_err("opencode", &e))?;
+        if !o.status.success() {
+            return Err(format!(
+                "opencode session list failed: {}",
+                one(&String::from_utf8_lossy(&o.stderr), 160)
+            ));
+        }
+        parse_sessions(
+            &String::from_utf8_lossy(&o.stdout),
+            super::now_secs()? * 1000,
+        )
+    }
+
     fn commands(&self) -> Vec<(String, String)> {
         let mut v = builtins();
         v.extend(cmds());
         v
     }
+}
+
+/// The sessions in the JSON of `opencode session list` as (id, title, details), `now` being the time in milliseconds.
+fn parse_sessions(out: &str, now: u64) -> Result<Vec<super::Sess>, String> {
+    let v: Value = match serde_json::from_str(out.trim()) {
+        Ok(v) => v,
+        Err(e) => return Err(format!("opencode session list is not JSON: {e}")),
+    };
+    Ok(v.as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter(|s| !sv(s, "id").is_empty())
+        .map(|s| {
+            let title = one(&sv(s, "title"), 100);
+            let at = s["updated"].as_u64().unwrap_or(0);
+            (
+                sv(s, "id"),
+                if title.is_empty() {
+                    "untitled session".to_string()
+                } else {
+                    title
+                },
+                super::age(now.saturating_sub(at) / 1000),
+            )
+        })
+        .collect())
 }
 
 /// The tokens one step used: the total opencode reports, else its parts added up.
@@ -544,6 +593,16 @@ mod tests {
     use super::super::Prompt;
     use super::super::cli::Cli;
     use super::*;
+
+    #[test]
+    fn session_list_json_becomes_picker_rows() {
+        let out = r#"[{"id":"ses_a","title":"Fix bug","updated":1797800438697,"created":1,"projectId":"global","directory":"/x"},{"id":"ses_b","updated":1797800393287}]"#;
+        let v = parse_sessions(out, 1797800438697 + 7_200_000).unwrap();
+        assert_eq!(v[0], ("ses_a".into(), "Fix bug".into(), "2h ago".into()));
+        assert_eq!(v[1].1, "untitled session");
+        assert!(parse_sessions("[]", 0).unwrap().is_empty());
+        assert!(parse_sessions("nope", 0).is_err());
+    }
 
     #[test]
     fn rewinding_forks_before_the_oldest_dropped_user_message() {
