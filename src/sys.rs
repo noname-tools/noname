@@ -308,8 +308,11 @@ impl<R: std::io::Read> Iterator for Lines<R> {
 /// Asks process `id` and its process group to stop (SIGTERM).
 #[cfg(unix)]
 pub fn term(id: i32) {
+    if id <= 1 {
+        return;
+    }
     // SAFETY: kill(2) has no memory-safety preconditions. A negative pid signals a whole
-    // process group; callers pass the pid of a child they spawned (from `Child::id`), never 0 or 1.
+    // process group; `id > 1` here, so this never reaches our own group, init or every process.
     unsafe {
         libc::kill(-id, libc::SIGTERM);
         libc::kill(id, libc::SIGTERM);
@@ -319,7 +322,10 @@ pub fn term(id: i32) {
 /// Forcibly ends process `id` and its process group (SIGKILL).
 #[cfg(unix)]
 pub fn kill(id: i32) {
-    // SAFETY: same as `term`: kill(2) only sends a signal.
+    if id <= 1 {
+        return;
+    }
+    // SAFETY: same as `term`: kill(2) only sends a signal, and `id > 1`.
     unsafe {
         libc::kill(-id, libc::SIGKILL);
         libc::kill(id, libc::SIGKILL);
@@ -1498,6 +1504,18 @@ pub fn opacity_back() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    // lint-allow(smoke-test): surviving the calls is the proof, a signal to pid 0 would end this test process
+    fn signals_refuse_low_pids() {
+        term(0);
+        term(1);
+        term(-5);
+        kill(0);
+        kill(1);
+        kill(-5);
+    }
 
     #[test]
     fn long_lines_are_skipped() {
