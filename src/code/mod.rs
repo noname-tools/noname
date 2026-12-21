@@ -805,6 +805,9 @@ impl Code {
             })
             .unwrap_or((y, b.len(y)));
         let y = at.0.saturating_sub(14);
+        if b.l.len() <= y + 12 {
+            return;
+        }
         let mut h = b.l.clone();
         h[y] = format!("{} // old", h[y]);
         h.insert(y + 3, "    removed();".into());
@@ -2282,6 +2285,17 @@ mod tests {
 
     fn press(c: &mut Code, code: K, m: M) -> Out {
         c.key(Ke::new(code, m))
+    }
+
+    #[test]
+    fn demo_leaves_a_short_file_alone() {
+        let s = crate::scratch::Scratch::new("code-demo");
+        std::fs::write(s.join("a.txt"), "one line\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        press(&mut c, K::Enter, M::NONE);
+        c.demo();
+        assert!(c.heads.is_empty());
+        assert!(c.comp.is_none());
     }
 
     #[test]
