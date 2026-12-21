@@ -27,6 +27,8 @@ To install somewhere else, set `NONAME_INSTALL_DIR`:
 curl -fsSL https://github.com/noname-tools/noname/releases/latest/download/install.sh | NONAME_INSTALL_DIR=~/bin sh
 ```
 
+The install scripts for Linux, macOS and Windows check the download against the `SHA256SUMS` file of the release. If the checksum is missing or does not match, they stop and install nothing.
+
 ### Windows
 
 In PowerShell:

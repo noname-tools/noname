@@ -14,7 +14,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/effort` | Opens the effort picker. | Claude Code |
 | `/effort LEVEL` | Sets the effort: `low`, `medium`, `high`, `xhigh` or `max`. | Claude Code |
 | `/clear`, `/new` | Starts a new session with an empty context. With Claude Code, what happens to the old session's files is up to **session files on /clear** in [settings](settings.md#sessions). | All |
-| `/resume`, `/continue` | Opens a list of up to 50 older sessions in this folder, newest first. | Claude Code |
+| `/resume`, `/continue` | Opens a list of up to 50 older sessions in this folder, newest first. | Claude Code, Codex, opencode |
 | `/resume ID` | Continues session `ID`. With Claude Code it loads right away. With other engines the next message continues that session. | All |
 | `/btw QUESTION` | Asks a quick side question. Claude answers briefly and without tools, apart from the chat, and the main chat keeps going. | Claude Code |
 | `/tasks`, `/bashes` | Shows background shells, monitors, agents and workflows. | All |

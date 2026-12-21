@@ -142,7 +142,7 @@ Also say which system and terminal you use, and which engine was running.
 
 New crashes are added at the end, so attach the last entry.
 
-**An engine log.** For problems with Codex, opencode or Antigravity, set `NONAME_ENGINE_LOG` to a file name. noname then saves every raw line the engine sends:
+**An engine log.** For problems with Codex, opencode or Antigravity, set `NONAME_ENGINE_LOG` to a file name. noname then saves every raw line the engine sends. The file is readable only by you and starts over past 32 MB:
 
 ```sh
 NONAME_ENGINE_LOG=/tmp/engine.log noname
