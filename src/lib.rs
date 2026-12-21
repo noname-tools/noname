@@ -2772,6 +2772,10 @@ impl App {
         let n = s.trim_end().lines().count();
         let c = s.chars().count();
         if n > 4 || c > 800 {
+            if self.pst.iter().map(String::len).sum::<usize>() + s.len() > MAXPASTE {
+                self.toast("too much pasted text, send or clear it first");
+                return;
+            }
             self.pst.push(s);
             let pre = self
                 .inp
@@ -4984,6 +4988,9 @@ pub fn bgfile() -> String {
     sys::cfgfile("background")
 }
 
+/// The most pasted text, in bytes, kept for one message.
+const MAXPASTE: usize = 32 << 20;
+
 fn ttl(a: &App) -> String {
     let d = match (a.proj.is_empty(), a.stitle.is_empty()) {
         (true, true) => a.cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string(),
@@ -6372,6 +6379,15 @@ mod fix_tests {
         typ(&mut a, "[pasted #1 x]");
         assert_eq!(a.expand(&a.inp), "[pasted #1 x]");
         assert_eq!(a.tokl(), None);
+    }
+
+    #[test]
+    fn pasted_text_is_capped() {
+        let mut a = App::new();
+        let blk = "x".repeat(MAXPASTE / 2 + 1);
+        a.paste(blk.clone());
+        a.paste(blk);
+        assert_eq!(a.pst.len(), 1);
     }
 
     #[test]
