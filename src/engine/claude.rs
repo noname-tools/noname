@@ -2238,8 +2238,13 @@ impl App {
                     self.t0 = self.t;
                 }
                 self.bs.push(B::Sys(format!("/{r}")));
-                self.tb = self.bs.len();
-                self.w0 = self.d7;
+                if self.busy {
+                    self.tq = Some((self.bs.len(), self.d7));
+                } else {
+                    self.tb = self.bs.len();
+                    self.w0 = self.d7;
+                    self.tq = None;
+                }
                 self.busy = true;
                 self.send(json!({"type": "user", "message": {"role": "user", "content": format!("/{r}")}}));
             }
@@ -4227,6 +4232,38 @@ mod queue_tests {
         assert_eq!(texts(&a, "Gerne"), 1);
         a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Ciao"}));
         assert_eq!(texts(&a, "Ciao"), 1);
+    }
+
+    #[test]
+    fn a_command_sent_while_a_turn_ends_does_not_repeat_its_answer() {
+        let (mut a, _c) = fake();
+        setcodemode(false);
+        a.bs.clear();
+        let texts = |a: &App, s: &str| {
+            a.bs.iter()
+                .filter(|b| matches!(b, B::T(x) if x == s))
+                .count()
+        };
+        a.inp = "danke".into();
+        a.submit();
+        for e in [
+            json!({"type": "message_start", "message": {}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Gerne"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ] {
+            a.ev(json!({"type": "stream_event", "event": e}));
+        }
+        a.inp = "/mycommand".into();
+        a.submit();
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(x) if x == "/mycommand"))
+        );
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Gerne"}));
+        assert_eq!(texts(&a, "Gerne"), 1);
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"}));
+        assert_eq!(texts(&a, "Done"), 1);
     }
 
     /// Compares `got` with the snapshot at `p`; `NONAME_SNAP=1` rewrites it.
