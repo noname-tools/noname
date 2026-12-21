@@ -90,11 +90,17 @@ noname -r <id>      # resume a chat
 
 ## Documentation
 
+Everything is in [docs](docs/README.md). The most used pages:
+
 | Guide | |
 |---|---|
-| [Engines](docs/engines.md) | switching with `/model`, what shows up, resuming, adding your own |
+| [Install and update](docs/install.md) | every way to install, updates, uninstalling |
+| [Chat](docs/chat.md) | input, images, `@` files, permission modes, rewind |
+| [Engines](docs/engines.md) | switching with `/model`, what each engine can do, adding your own |
 | [Code editor](docs/editor.md) | keys, vim mode, language servers, sending code to the chat |
-| [Customize](docs/customize.md) | themes, backgrounds, environments, agent profiles, environment variables |
+| [Looks](docs/looks.md) | themes, backgrounds, layout, opacity |
+| [Keys](docs/keys.md) and [Commands](docs/commands.md) | every key and every command |
+| [Troubleshooting](docs/troubleshooting.md) | common problems and reporting a bug |
 
 ## FAQ
 
