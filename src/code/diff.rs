@@ -14,6 +14,9 @@ pub enum Mark {
 /// Most edit steps the diff explores before it falls back to one block of changes.
 const MAXD: usize = 3000;
 
+/// Most numbers the diff keeps for its trace (64 MB) before it falls back to one block of changes.
+const MAXMEM: usize = 1 << 23;
+
 /// Marks for the lines of `new` compared with `old`; `None` where a line is unchanged.
 pub fn marks(old: &[String], new: &[String]) -> Vec<Option<Mark>> {
     let mut out = vec![None; new.len()];
@@ -79,6 +82,9 @@ fn script(a: &[String], b: &[String]) -> Option<Vec<Op>> {
     let mut trace: Vec<Vec<usize>> = Vec::new();
     let at = |k: isize| usize::try_from(k + off).unwrap_or(0);
     for d in 0..=max.min(MAXD) {
+        if trace.len() * v.len() > MAXMEM {
+            return None;
+        }
         trace.push(v.clone());
         let d = d as isize;
         let mut k = -d;
@@ -138,6 +144,15 @@ mod tests {
 
     fn v(s: &str) -> Vec<String> {
         s.split(',').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn huge_unrelated_files_fall_back_to_one_block() {
+        let a: Vec<String> = (0..100_000).map(|i| format!("a{i}")).collect();
+        let b: Vec<String> = (0..100_000).map(|i| format!("b{i}")).collect();
+        let m = marks(&a, &b);
+        assert_eq!(m.len(), b.len());
+        assert!(m.iter().all(Option::is_some));
     }
 
     #[test]
