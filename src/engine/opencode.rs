@@ -145,9 +145,9 @@ impl Proto for Opencode {
         true
     }
 
-    fn sessions(&self, _cwd: &str) -> Result<Vec<super::Sess>, String> {
+    fn sessions(&self, cwd: &str) -> Result<Vec<super::Sess>, String> {
         let mut cmd = Command::new(crate::sys::bin("opencode"));
-        cmd.args(["session", "list", "--format", "json", "-n", "50"])
+        cmd.args(["session", "list", "--format", "json", "-n", "1000"])
             .stdin(std::process::Stdio::null());
         crate::engine::claude::guard_pub(&mut cmd);
         let o = cmd.output().map_err(|e| super::spawn_err("opencode", &e))?;
@@ -159,6 +159,7 @@ impl Proto for Opencode {
         }
         parse_sessions(
             &String::from_utf8_lossy(&o.stdout),
+            cwd,
             super::now_secs()? * 1000,
         )
     }
@@ -170,8 +171,9 @@ impl Proto for Opencode {
     }
 }
 
-/// The sessions in the JSON of `opencode session list` as (id, title, details), `now` being the time in milliseconds.
-fn parse_sessions(out: &str, now: u64) -> Result<Vec<super::Sess>, String> {
+/// The sessions of folder `cwd` in the JSON of `opencode session list` as (id, title, details),
+/// at most 50, `now` being the time in milliseconds.
+fn parse_sessions(out: &str, cwd: &str, now: u64) -> Result<Vec<super::Sess>, String> {
     let v: Value = match serde_json::from_str(out.trim()) {
         Ok(v) => v,
         Err(e) => return Err(format!("opencode session list is not JSON: {e}")),
@@ -180,7 +182,8 @@ fn parse_sessions(out: &str, now: u64) -> Result<Vec<super::Sess>, String> {
         .map(|a| a.as_slice())
         .unwrap_or_default()
         .iter()
-        .filter(|s| !sv(s, "id").is_empty())
+        .filter(|s| !sv(s, "id").is_empty() && sv(s, "directory") == cwd)
+        .take(50)
         .map(|s| {
             let title = one(&sv(s, "title"), 100);
             let at = s["updated"].as_u64().unwrap_or(0);
@@ -596,12 +599,13 @@ mod tests {
 
     #[test]
     fn session_list_json_becomes_picker_rows() {
-        let out = r#"[{"id":"ses_a","title":"Fix bug","updated":1797800438697,"created":1,"projectId":"global","directory":"/x"},{"id":"ses_b","updated":1797800393287}]"#;
-        let v = parse_sessions(out, 1797800438697 + 7_200_000).unwrap();
+        let out = r#"[{"id":"ses_a","title":"Fix bug","updated":1797800438697,"created":1,"projectId":"global","directory":"/x"},{"id":"ses_c","title":"Elsewhere","updated":1797800438000,"directory":"/y"},{"id":"ses_b","updated":1797800393287,"directory":"/x"}]"#;
+        let v = parse_sessions(out, "/x", 1797800438697 + 7_200_000).unwrap();
+        assert_eq!(v.len(), 2);
         assert_eq!(v[0], ("ses_a".into(), "Fix bug".into(), "2h ago".into()));
         assert_eq!(v[1].1, "untitled session");
-        assert!(parse_sessions("[]", 0).unwrap().is_empty());
-        assert!(parse_sessions("nope", 0).is_err());
+        assert!(parse_sessions("[]", "/x", 0).unwrap().is_empty());
+        assert!(parse_sessions("nope", "/x", 0).is_err());
     }
 
     #[test]
