@@ -119,7 +119,7 @@ Codex cannot ask, so the mode picks its sandbox:
 | bypass | `--dangerously-bypass-approvals-and-sandbox` |
 
 - **Models:** Codex uses the model from its own config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model` to pick another one.
-- **Resume:** `noname -r codex:ID`.
+- **Resume:** `noname -r codex:ID`, or `/resume` to pick from the Codex sessions of this folder.
 - **Rewind:** noname asks `codex app-server` to fork the session without the dropped turns.
 - **Commands:** none of its own.
 
@@ -139,7 +139,7 @@ noname runs `opencode run --format json` for every message and continues the ses
 In accept edits, `--auto` approves edits and noname adds `{"permission":{"bash":"deny"}}` as inline config, so commands are refused. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone and commands are then not refused.
 
 - **Models:** the tab lists what `opencode models` prints. Picking one switches, and so does `/models PROVIDER/MODEL`.
-- **Resume:** `noname -r opencode:ID`. `/sessions` lists the ids.
+- **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
 - **Rewind:** noname forks the session through `opencode api`, before the oldest dropped message.
 - **Commands:** `/models`, `/sessions`, `/agents`, `/mcps`, `/stats`, plus opencode's own commands and skills.
 

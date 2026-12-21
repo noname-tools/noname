@@ -1956,10 +1956,13 @@ impl App {
                 .join(" "),
         ));
         v.push(("background".into(), crate::bg::LIST.into()));
-        v.push((
-            "resume".into(),
-            "pick an older session in this folder".into(),
-        ));
+        v.retain(|x| x.0 != "resume");
+        if self.claude() || self.en.as_ref().is_some_and(|e| e.lists_sessions()) {
+            v.push((
+                "resume".into(),
+                "pick an older session in this folder".into(),
+            ));
+        }
         v.retain(|x| x.0 != "copy");
         v.push((
             "copy".into(),
@@ -2583,6 +2586,10 @@ impl App {
     }
 
     pub(crate) fn lresume(&mut self, id: &str) {
+        if self.is_engine() {
+            self.ecmd(&format!("resume {id}"));
+            return;
+        }
         let mut o: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
         o.extend(["--resume".into(), id.to_string()]);
         match App::live(o) {

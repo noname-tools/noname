@@ -61,6 +61,14 @@ pub(crate) trait Proto {
     fn limits(&self) -> bool {
         false
     }
+    /// Whether [`Proto::sessions`] works.
+    fn lists(&self) -> bool {
+        false
+    }
+    /// The sessions of folder `cwd`, newest first, as (id, title, details).
+    fn sessions(&self, _cwd: &str) -> Result<Vec<super::Sess>, String> {
+        Err(format!("{} cannot list its sessions", Self::NAME))
+    }
     /// Whether the CLI cannot cut its sessions, so a rewind starts a new session that hears the
     /// kept chat with its first message instead.
     fn replays(&self) -> bool {
@@ -324,6 +332,20 @@ impl<P: Proto> Engine for Cli<P> {
 
     fn limits(&self) -> bool {
         self.p.limits()
+    }
+
+    fn lists_sessions(&self) -> bool {
+        self.p.lists()
+    }
+
+    fn sessions(&mut self) -> Result<Vec<super::Sess>, String> {
+        let cwd = match std::env::current_dir() {
+            Ok(d) => d.to_string_lossy().to_string(),
+            Err(e) => return Err(format!("no working folder: {e}")),
+        };
+        let mut v = self.p.sessions(&cwd)?;
+        v.retain(|s| Some(&s.0) != self.tid.as_ref());
+        Ok(v)
     }
 
     fn rewind(&mut self, back: usize, kept: &str) -> Result<(), String> {
