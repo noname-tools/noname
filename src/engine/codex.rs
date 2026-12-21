@@ -13,7 +13,11 @@ use super::{Call, Ev, one, sv, tail};
 use crate::{Ln, St, Tk};
 
 /// Codex as a [`Proto`].
-pub(crate) struct Codex;
+#[derive(Default)]
+pub(crate) struct Codex {
+    /// Whether this turn already showed its error; `error` and `turn.failed` repeat it.
+    failed: bool,
+}
 
 impl Proto for Codex {
     const NAME: &'static str = "codex";
@@ -24,6 +28,10 @@ impl Proto for Codex {
 
     fn build(&self, r: &Req) -> (Command, Option<String>) {
         build(r)
+    }
+
+    fn begin(&mut self) {
+        self.failed = false;
     }
 
     fn parse(&mut self, e: &Value, sid: &mut Option<String>) -> Vec<Ev> {
@@ -50,9 +58,13 @@ impl Proto for Codex {
                     .as_str()
                     .map(|x| x.to_string())
                     .unwrap_or_else(|| sv(e, "message"));
-                if m.is_empty() {
+                if m.to_lowercase().starts_with("reconnecting") {
+                    // codex retries on its own; the turn goes on
+                    vec![Ev::Sys(one(&m, 200))]
+                } else if m.is_empty() || self.failed {
                     vec![]
                 } else {
+                    self.failed = true;
                     vec![Ev::Reply(format!("**codex:** {}", one(&m, 200)))]
                 }
             }
@@ -458,8 +470,27 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_shows_its_error_once_and_retries_as_system_lines() {
+        let mut c = Codex::default();
+        let mut ev = |e: Value| c.parse(&e, &mut None);
+        let retry =
+            ev(json!({"type": "error", "message": "Reconnecting... 1/5 (stream disconnected)"}));
+        assert!(matches!(&retry[..], [Ev::Sys(t)] if t.starts_with("Reconnecting")));
+        let first = ev(json!({"type": "error", "message": "stream disconnected"}));
+        assert!(matches!(&first[..], [Ev::Reply(t)] if t == "**codex:** stream disconnected"));
+        let again = ev(json!({"type": "turn.failed", "error": {"message": "stream disconnected"}}));
+        assert!(again.is_empty());
+        c.begin();
+        let next = c.parse(
+            &json!({"type": "turn.failed", "error": {"message": "x"}}),
+            &mut None,
+        );
+        assert_eq!(next.len(), 1);
+    }
+
+    #[test]
     fn the_prompt_goes_through_stdin() {
-        let mut c = Cli::new(Codex, vec![]);
+        let mut c = Cli::new(Codex::default(), vec![]);
         let (v, i) = args(&c, "-x\nline two");
         assert_eq!(v[..2], ["exec", "--json"]);
         assert_eq!(v[v.len() - 2..], ["--", "-"]);

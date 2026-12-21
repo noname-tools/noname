@@ -320,7 +320,7 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     let cli_args = |args| reg::with_model(reg::file_text(n).as_deref(), args);
     Some(match n {
         "native" => Box::new(native::Native::new(args)),
-        "codex" => Box::new(cli::Cli::new(codex::Codex, cli_args(args))),
+        "codex" => Box::new(cli::Cli::new(codex::Codex::default(), cli_args(args))),
         "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), cli_args(args))),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), cli_args(args))),
         _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
