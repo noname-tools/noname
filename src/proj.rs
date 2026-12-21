@@ -228,9 +228,32 @@ fn live_dir() -> String {
     format!("{b}/noname-projects")
 }
 
+/// Whether `d` is a real folder (no symlink) that this user owns, so nobody else planted it.
+fn safe(d: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(d).is_ok_and(|m| {
+            // SAFETY: geteuid(2) takes no arguments and cannot fail.
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        d.is_dir()
+    }
+}
+
 /// Tells the other noname windows that this one works on `p` (empty `p`: on nothing).
 pub(crate) fn announce(p: &str) {
     let d = live_dir();
+    if let Err(e) = crate::sys::private_dir(Path::new(&d)) {
+        eprintln!("noname: cannot create {d}: {e}");
+        return;
+    }
+    if !safe(Path::new(&d)) {
+        return;
+    }
     let f = format!("{d}/{}", std::process::id());
     if p.is_empty() {
         rm(f);
@@ -245,7 +268,11 @@ pub(crate) fn others(p: &str) -> usize {
         return 0;
     }
     let me = std::process::id().to_string();
-    let Ok(rd) = std::fs::read_dir(live_dir()) else {
+    let d = live_dir();
+    if !safe(Path::new(&d)) {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(d) else {
         return 0;
     };
     let mut n = 0;
@@ -268,6 +295,18 @@ pub(crate) fn others(p: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn announce_folder_must_be_ours_and_not_a_link() {
+        let s = crate::scratch::Scratch::new("live");
+        let real = s.join("real");
+        crate::sys::private_dir(&real).unwrap();
+        assert!(safe(&real));
+        let link = s.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(!safe(&link));
+    }
 
     fn ps() -> Vec<(String, Vec<String>)> {
         parse(
