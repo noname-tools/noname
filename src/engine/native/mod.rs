@@ -831,9 +831,9 @@ impl Engine for Native {
                     })
                     .collect();
                 self.note(Ev::Reply(format!(
-                    "```\n{}\n```\nadd or change one: a file in `{}` with `url =`, `key = env:VAR`, `api = openai|anthropic`, `model =`",
+                    "```\n{}\n```\n{}",
                     v.join("\n"),
-                    prov::dir()
+                    providers_hint(&crate::engine::reg::dir())
                 )));
                 Reply::Toast("providers".into())
             }
@@ -900,6 +900,13 @@ impl Engine for Native {
     }
 }
 
+/// How to add or change a provider: a file in the engines folder `dir`.
+fn providers_hint(dir: &str) -> String {
+    format!(
+        "add or change one: a file in `{dir}` with `url =`, `key = env:VAR`, `api = openai|anthropic`, `model =`"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,6 +920,12 @@ mod tests {
         );
         assert_eq!(first_set(Some(" m ".into()), f), Some("m".into()));
         assert_eq!(first_set(None, Some("  ".into())), None);
+    }
+
+    #[test]
+    fn the_providers_hint_names_the_engines_folder() {
+        let h = providers_hint(&crate::engine::reg::dir());
+        assert!(h.contains("engines") && !h.contains("providers/"));
     }
 
     #[test]
