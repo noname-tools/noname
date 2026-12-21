@@ -186,6 +186,10 @@ pub(crate) trait Engine {
     fn id(&self) -> String {
         self.name().to_string()
     }
+    /// Whether `noname -r ID:SESSION`, with [`Engine::id`] as `ID`, resumes this engine's sessions.
+    fn resumable(&self) -> bool {
+        true
+    }
     /// Model shown before the engine reports one.
     fn model(&self) -> String;
     /// Starts a turn.
@@ -437,6 +441,7 @@ impl App {
     /// empty while there is no session yet.
     pub(crate) fn resume_args(&self) -> String {
         let (eng, sid) = match &self.en {
+            Some(e) if !e.resumable() => return String::new(),
             Some(e) if !self.claude() => (format!("{}:", e.id()), e.session().unwrap_or_default()),
             _ => (String::new(), self.session_id()),
         };

@@ -6,7 +6,7 @@
 //! Protocol: <https://agentclientprotocol.com>. noname offers no file system or terminal to the
 //! agent, so agents use their own tools.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
@@ -32,6 +32,8 @@ enum Want {
 /// An ACP agent as an [`Engine`].
 pub(crate) struct Acp {
     name: String,
+    /// The whole command line when the agent is not a known one by name.
+    raw: Option<String>,
     /// Command line of the agent, with noname's extra arguments at the end.
     cmd: Vec<String>,
     ch: Option<Child>,
@@ -56,8 +58,9 @@ pub(crate) struct Acp {
     msg: String,
     think: String,
     tools: HashMap<String, Value>,
-    /// The open permission question: request id and its options.
-    ask: Option<(Value, Vec<Value>)>,
+    /// Permission questions waiting for the user, oldest first and shown one at a time: request
+    /// id, options and the question as the chat shows it.
+    asks: VecDeque<(Value, Vec<Value>, String)>,
     cmds: Vec<(String, String)>,
     model: String,
     env: Vec<std::path::PathBuf>,
@@ -69,14 +72,15 @@ impl Acp {
     /// The agent named `n` (a known or user-added one, else a whole command line), started with
     /// the extra arguments `args`.
     pub(crate) fn new(n: &str, args: Vec<String>) -> Self {
-        let (name, line) = match super::reg::acp_cmd(n) {
-            Some(c) => (n.to_string(), c),
-            None => ("acp".to_string(), n.to_string()),
+        let (name, raw, line) = match super::reg::acp_cmd(n) {
+            Some(c) => (n.to_string(), None, c),
+            None => ("acp".to_string(), Some(n.to_string()), n.to_string()),
         };
-        let mut cmd: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let mut cmd = words(&line);
         cmd.extend(args);
         Acp {
             name,
+            raw,
             cmd,
             ch: None,
             out: None,
@@ -96,7 +100,7 @@ impl Acp {
             msg: String::new(),
             think: String::new(),
             tools: HashMap::new(),
-            ask: None,
+            asks: VecDeque::new(),
             cmds: vec![],
             model: String::new(),
             env: vec![],
@@ -178,7 +182,7 @@ impl Acp {
         self.wait.clear();
         self.prompt = None;
         self.queued = None;
-        self.ask = None;
+        self.asks.clear();
         self.loading = false;
     }
 
@@ -241,7 +245,10 @@ impl Acp {
         if self.wait.values().any(|w| *w != Want::Other) {
             return;
         }
-        let (Some(sid), Some(mut blocks)) = (self.sid.clone(), self.queued.take()) else {
+        let Some(sid) = self.sid.clone() else {
+            return;
+        };
+        let Some(mut blocks) = self.queued.take() else {
             return;
         };
         if !self.can_img {
@@ -287,8 +294,21 @@ impl Acp {
                 return vec![];
             }
             let mut m = sv(e, "message");
+            if w == Want::Load {
+                self.loading = false;
+                self.sid = None;
+                let mut out = vec![Ev::Reply(format!(
+                    "**{}:** cannot resume the session ({}), starting a new one",
+                    self.name,
+                    one(&m, 160)
+                ))];
+                out.extend(self.open());
+                return out;
+            }
             if w == Want::Init || w == Want::New {
                 m = format!("{m}; sign in to {} first if it needs that", self.name);
+                // without a session the agent is no use: the next message starts it again
+                self.kill();
             }
             return self.fail(&m);
         }
@@ -331,7 +351,18 @@ impl Acp {
                 match sv(r, "stopReason").as_str() {
                     "refusal" => v.push(Ev::Reply(format!("**{}:** refused", self.name))),
                     "cancelled" => {}
-                    _ => {
+                    why => {
+                        let cut = match why {
+                            "max_tokens" => "the token limit",
+                            "max_turn_requests" => "the request limit for one turn",
+                            _ => "",
+                        };
+                        if !cut.is_empty() {
+                            v.push(Ev::Reply(format!(
+                                "**{}:** stopped early, it reached {cut}",
+                                self.name
+                            )));
+                        }
                         let u = &r["usage"];
                         let tok = u["totalTokens"].as_u64().unwrap_or_else(|| {
                             u["inputTokens"].as_u64().unwrap_or(0)
@@ -360,6 +391,11 @@ impl Acp {
             Some(old) => merge(old, tc),
             None => tc.clone(),
         };
+        if self.prompt.is_none() {
+            // a stopped turn asks no more questions
+            self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+            return vec![];
+        }
         let opts = p["options"].as_array().cloned().unwrap_or_default();
         let kind = sv(&t, "kind");
         let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
@@ -370,17 +406,39 @@ impl Acp {
             _ => None,
         };
         if let Some(c) = auto {
-            self.ask = Some((id, opts));
-            return self.answer(c);
+            self.choose(&id, &opts, c);
+            return vec![];
         }
-        self.ask = Some((id, opts));
         let (_, nm, a) = label(&t);
         let what = if a.is_empty() {
             nm
         } else {
             format!("{nm}  {a}")
         };
-        vec![Ev::Ask(what)]
+        self.asks.push_back((id, opts, what.clone()));
+        if self.asks.len() == 1 {
+            vec![Ev::Ask(what)]
+        } else {
+            vec![]
+        }
+    }
+
+    /// Answers the permission request `id` with the option of `opts` that `c` picks.
+    fn choose(&mut self, id: &Value, opts: &[Value], c: char) {
+        let kinds: &[&str] = match c {
+            'a' => &["allow_always", "allow_once"],
+            'y' => &["allow_once", "allow_always"],
+            _ => &["reject_once", "reject_always"],
+        };
+        let pick = kinds
+            .iter()
+            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
+            .map(|o| sv(o, "optionId"));
+        let outcome = match pick {
+            Some(o) => json!({"outcome": "selected", "optionId": o}),
+            None => json!({"outcome": "cancelled"}),
+        };
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}));
     }
 
     fn update(&mut self, u: &Value) -> Vec<Ev> {
@@ -388,6 +446,10 @@ impl Acp {
             return vec![];
         }
         let kind = sv(u, "sessionUpdate");
+        if self.prompt.is_none() && kind != "available_commands_update" {
+            // the rest of a stopped turn: its blocks are already marked interrupted
+            return vec![];
+        }
         let text = || u["content"]["text"].as_str().unwrap_or("").to_string();
         match kind.as_str() {
             "agent_message_chunk" | "agent_thought_chunk" => {
@@ -474,6 +536,43 @@ impl Drop for Acp {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// The words of the command line `line`, split at whitespace outside quotes. Single and double
+/// quotes group words; inside double quotes `\"` and `\\` stand for `"` and `\`. Other
+/// backslashes are kept, so Windows paths need no escaping.
+fn words(line: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut w = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut cs = line.chars().peekable();
+    while let Some(c) = cs.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut w));
+                    started = false;
+                }
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') if matches!(cs.peek(), Some('"' | '\\')) => {
+                w.extend(cs.next());
+            }
+            (_, c) => {
+                w.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(w);
+    }
+    out
 }
 
 /// `old` with the fields of the update `new` laid over it.
@@ -598,7 +697,12 @@ impl Engine for Acp {
     }
 
     fn id(&self) -> String {
-        format!("acp:{}", self.name)
+        format!("acp:{}", self.raw.as_deref().unwrap_or(&self.name))
+    }
+
+    fn resumable(&self) -> bool {
+        // `-r` finds agents by name only; a command line does not fit in its value
+        self.raw.is_none()
     }
 
     fn model(&self) -> String {
@@ -615,13 +719,14 @@ impl Engine for Acp {
         if !self.primed && self.sid.is_none() && !sk.is_empty() && !p.text.starts_with('/') {
             pre.push(super::skill_text(&sk));
         }
-        if !p.text.starts_with('/')
-            && let Some(c) = self.carry.take()
-        {
-            pre.push(c);
-        }
+        let carry = if p.text.starts_with('/') {
+            None
+        } else {
+            self.carry.take()
+        };
+        pre.extend(carry.clone());
         pre.push(p.text.to_string());
-        self.primed = true;
+        let primed = std::mem::replace(&mut self.primed, true);
         self.mode = p.mode;
         let mut blocks: Vec<Value> = p
             .imgs
@@ -633,7 +738,10 @@ impl Engine for Acp {
             self.kill();
             self.queued = Some(blocks);
             if let Err(e) = self.start() {
+                // nothing was sent: the next message brings the skills and the kept chat along
                 self.queued = None;
+                self.carry = carry;
+                self.primed = primed;
                 return Err(e);
             }
             return Ok(());
@@ -657,7 +765,13 @@ impl Engine for Acp {
 
     fn ingest(&mut self, e: Value) -> Vec<Ev> {
         if e["_eof"] == true {
-            let busy = self.prompt.is_some() || self.queued.is_some() || !self.wait.is_empty();
+            // a stopped prompt that has not answered yet is no reason to report the exit
+            let busy = self.prompt.is_some()
+                || self.queued.is_some()
+                || self
+                    .wait
+                    .iter()
+                    .any(|(id, w)| *w != Want::Prompt || self.prompt == Some(*id));
             self.kill();
             return if busy {
                 self.fail(&format!("{} exited", self.name))
@@ -678,7 +792,7 @@ impl Engine for Acp {
     }
 
     fn stop(&mut self) -> bool {
-        if let Some((id, _)) = self.ask.take() {
+        while let Some((id, _, _)) = self.asks.pop_front() {
             self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
         }
         if self.prompt.take().is_some()
@@ -730,24 +844,15 @@ impl Engine for Acp {
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {
-        let Some((id, opts)) = self.ask.take() else {
+        let Some((id, opts, _)) = self.asks.pop_front() else {
             return vec![];
         };
-        let kinds: &[&str] = match c {
-            'a' => &["allow_always", "allow_once"],
-            'y' => &["allow_once", "allow_always"],
-            _ => &["reject_once", "reject_always"],
-        };
-        let pick = kinds
-            .iter()
-            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
-            .map(|o| sv(o, "optionId"));
-        let outcome = match pick {
-            Some(o) => json!({"outcome": "selected", "optionId": o}),
-            None => json!({"outcome": "cancelled"}),
-        };
-        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}));
-        vec![]
+        self.choose(&id, &opts, c);
+        // the next waiting question takes the answered one's place
+        self.asks
+            .front()
+            .map(|(_, _, what)| vec![Ev::Ask(what.clone())])
+            .unwrap_or_default()
     }
 
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {
@@ -862,6 +967,70 @@ mod tests {
         }}));
     }
 
+    fn perm_id(a: &mut App, id: u64, kind: &str, title: &str) {
+        a.feed(
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+                "sessionId": "s1",
+                "toolCall": {"toolCallId": format!("c{id}"), "title": title, "kind": kind},
+                "options": [
+                    {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+                ],
+            }}),
+        );
+    }
+
+    fn outcome(s: &Sink, id: u64) -> Value {
+        s.sent()
+            .into_iter()
+            .rfind(|v| v["id"] == id && v.get("method").is_none())
+            .map(|v| v["result"]["outcome"].clone())
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn several_permission_questions_are_asked_one_after_another() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        perm_id(&mut a, 7, "edit", "first");
+        perm_id(&mut a, 8, "edit", "second");
+        let asks = |a: &App| a.bs.iter().filter(|b| matches!(b, B::Ask(_))).count();
+        assert_eq!(asks(&a), 1, "only the oldest question is shown");
+        a.answer('y');
+        assert_eq!(outcome(&s, 7)["optionId"], "once");
+        assert_eq!(outcome(&s, 8), Value::Null);
+        assert!(a.ask.is_some(), "the second question takes its place");
+        assert!(matches!(a.bs.last(), Some(B::Ask(q)) if q.cmd.contains("second")));
+        a.answer('n');
+        assert_eq!(outcome(&s, 8)["optionId"], "no");
+        assert!(a.ask.is_none());
+    }
+
+    #[test]
+    fn an_automatic_answer_leaves_the_open_question_alone() {
+        let (mut a, s) = agent(1);
+        ready(&mut a);
+        perm_id(&mut a, 7, "execute", "run");
+        assert!(a.ask.is_some());
+        perm_id(&mut a, 8, "edit", "write");
+        assert_eq!(outcome(&s, 8)["optionId"], "once");
+        assert_eq!(outcome(&s, 7), Value::Null);
+        a.answer('n');
+        assert_eq!(outcome(&s, 7)["optionId"], "no");
+    }
+
+    #[test]
+    fn stopping_cancels_every_waiting_question() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        perm_id(&mut a, 7, "edit", "first");
+        perm_id(&mut a, 8, "edit", "second");
+        a.stop();
+        for id in [7, 8] {
+            assert_eq!(outcome(&s, id), json!({"outcome": "cancelled"}));
+        }
+    }
+
     fn answered(s: &Sink) -> Value {
         s.sent()
             .into_iter()
@@ -928,6 +1097,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_resume_starts_a_new_session_and_sends_the_prompt() {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.sid = Some("gone".into());
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        let mut a = App::with_engine(Box::new(e)).expect("app");
+        a.inp = "hi".into();
+        a.submit();
+        a.feed(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}}));
+        a.feed(json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "no such session"}}));
+        assert!(a.busy);
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("no such session")))
+        );
+        a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"sessionId": "fresh"}}));
+        let sent = s.sent();
+        let methods: Vec<String> = sent.iter().map(|v| sv(v, "method")).collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "session/load",
+                "session/new",
+                "session/prompt"
+            ]
+        );
+        assert_eq!(sent[3]["params"]["sessionId"], "fresh");
+        assert_eq!(
+            a.en.as_ref().and_then(|e| e.session()).as_deref(),
+            Some("fresh")
+        );
+    }
+
+    #[test]
     fn auto_mode_allows_without_asking() {
         let (mut a, s) = agent(3);
         ready(&mut a);
@@ -973,6 +1178,63 @@ mod tests {
     }
 
     #[test]
+    fn updates_of_a_stopped_turn_change_nothing() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "kind": "execute", "status": "in_progress",
+        }}}));
+        a.stop();
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+        }}}));
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": "m9", "content": {"type": "text", "text": "late words"},
+        }}}));
+        perm_id(&mut a, 9, "edit", "late");
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Tl(t) if t.st == St::Err))
+        );
+        assert!(
+            !a.bs
+                .iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("late words")))
+        );
+        assert!(a.ask.is_none());
+        assert_eq!(outcome(&s, 9), json!({"outcome": "cancelled"}));
+    }
+
+    #[test]
+    fn an_agent_exiting_after_a_stopped_turn_is_not_an_error() {
+        let (mut a, _s) = agent(0);
+        ready(&mut a);
+        a.stop();
+        let n = a.bs.len();
+        a.feed(json!({"_eof": true}));
+        assert_eq!(a.bs.len(), n, "an idle agent exiting says nothing");
+        assert!(!a.busy);
+    }
+
+    #[test]
+    fn a_turn_cut_short_by_a_limit_says_so() {
+        for (why, says) in [
+            ("max_tokens", "token limit"),
+            ("max_turn_requests", "request limit"),
+        ] {
+            let (mut a, _s) = agent(0);
+            ready(&mut a);
+            a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": why}}));
+            assert!(!a.busy);
+            assert!(
+                a.bs.iter()
+                    .any(|b| matches!(b, B::T(t) if t.contains(says))),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
     fn a_failed_session_says_why_and_ends_the_turn() {
         let (mut a, _s) = agent(0);
         a.feed(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
@@ -982,6 +1244,46 @@ mod tests {
             a.bs.iter()
                 .any(|b| matches!(b, B::T(t) if t.contains("Authentication required")))
         );
+    }
+
+    #[test]
+    fn a_failed_session_restarts_the_agent_on_the_next_message() {
+        let s = Sink::default();
+        let mut e = Acp::new("/nonexistent/noname-test-agent", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        e.ingest(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
+        let evs = e.ingest(
+            json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "nope"}}),
+        );
+        assert!(matches!(evs.last(), Some(Ev::Done)));
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        assert!(
+            e.send(&p).is_err(),
+            "the message must start the agent again, not vanish"
+        );
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_chat_for_the_next_message() {
+        let mut e = Acp::new("/nonexistent/noname-test-agent", vec![]);
+        e.carry = Some("kept chat".into());
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        assert!(e.send(&p).is_err());
+        assert_eq!(e.carry.as_deref(), Some("kept chat"));
+        assert!(!e.primed);
     }
 
     #[test]
@@ -996,5 +1298,41 @@ mod tests {
             (e.name.as_str(), e.cmd.join(" ").as_str()),
             ("acp", "my-agent --stdio")
         );
+    }
+
+    #[test]
+    fn only_named_agents_get_a_resume_hint() {
+        let mut e = Acp::new("gemini", vec![]);
+        e.sid = Some("abc".into());
+        let a = App::with_engine(Box::new(e)).expect("app");
+        let hint = a.resume_args();
+        assert_eq!(hint, "-r acp:gemini:abc");
+        assert_eq!(
+            crate::resumed_engine(hint.trim_start_matches("-r ")),
+            Some(("acp:gemini".into(), "abc".into()))
+        );
+        let mut e = Acp::new("my-agent --stdio", vec![]);
+        e.sid = Some("abc".into());
+        assert_eq!(e.id(), "acp:my-agent --stdio");
+        let a = App::with_engine(Box::new(e)).expect("app");
+        assert_eq!(a.resume_args(), "");
+    }
+
+    #[test]
+    fn command_lines_keep_quoted_words_together() {
+        assert_eq!(
+            words(r#"  "/opt/My Agent/bin" --name 'a b' -x"y z" "say \"hi\"" C:\a\b ''  "#),
+            [
+                "/opt/My Agent/bin",
+                "--name",
+                "a b",
+                "-xy z",
+                r#"say "hi""#,
+                r"C:\a\b",
+                ""
+            ]
+        );
+        let e = Acp::new(r#""my agent" --stdio"#, vec![]);
+        assert_eq!(e.cmd, ["my agent", "--stdio"]);
     }
 }
