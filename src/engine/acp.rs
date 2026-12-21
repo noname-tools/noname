@@ -6,7 +6,7 @@
 //! Protocol: <https://agentclientprotocol.com>. noname offers no file system or terminal to the
 //! agent, so agents use their own tools.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
@@ -56,8 +56,9 @@ pub(crate) struct Acp {
     msg: String,
     think: String,
     tools: HashMap<String, Value>,
-    /// The open permission question: request id and its options.
-    ask: Option<(Value, Vec<Value>)>,
+    /// Permission questions waiting for the user, oldest first and shown one at a time: request
+    /// id, options and the question as the chat shows it.
+    asks: VecDeque<(Value, Vec<Value>, String)>,
     cmds: Vec<(String, String)>,
     model: String,
     env: Vec<std::path::PathBuf>,
@@ -96,7 +97,7 @@ impl Acp {
             msg: String::new(),
             think: String::new(),
             tools: HashMap::new(),
-            ask: None,
+            asks: VecDeque::new(),
             cmds: vec![],
             model: String::new(),
             env: vec![],
@@ -178,7 +179,7 @@ impl Acp {
         self.wait.clear();
         self.prompt = None;
         self.queued = None;
-        self.ask = None;
+        self.asks.clear();
         self.loading = false;
     }
 
@@ -386,17 +387,39 @@ impl Acp {
             _ => None,
         };
         if let Some(c) = auto {
-            self.ask = Some((id, opts));
-            return self.answer(c);
+            self.choose(&id, &opts, c);
+            return vec![];
         }
-        self.ask = Some((id, opts));
         let (_, nm, a) = label(&t);
         let what = if a.is_empty() {
             nm
         } else {
             format!("{nm}  {a}")
         };
-        vec![Ev::Ask(what)]
+        self.asks.push_back((id, opts, what.clone()));
+        if self.asks.len() == 1 {
+            vec![Ev::Ask(what)]
+        } else {
+            vec![]
+        }
+    }
+
+    /// Answers the permission request `id` with the option of `opts` that `c` picks.
+    fn choose(&mut self, id: &Value, opts: &[Value], c: char) {
+        let kinds: &[&str] = match c {
+            'a' => &["allow_always", "allow_once"],
+            'y' => &["allow_once", "allow_always"],
+            _ => &["reject_once", "reject_always"],
+        };
+        let pick = kinds
+            .iter()
+            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
+            .map(|o| sv(o, "optionId"));
+        let outcome = match pick {
+            Some(o) => json!({"outcome": "selected", "optionId": o}),
+            None => json!({"outcome": "cancelled"}),
+        };
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}));
     }
 
     fn update(&mut self, u: &Value) -> Vec<Ev> {
@@ -694,7 +717,7 @@ impl Engine for Acp {
     }
 
     fn stop(&mut self) -> bool {
-        if let Some((id, _)) = self.ask.take() {
+        while let Some((id, _, _)) = self.asks.pop_front() {
             self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
         }
         if self.prompt.take().is_some()
@@ -746,24 +769,15 @@ impl Engine for Acp {
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {
-        let Some((id, opts)) = self.ask.take() else {
+        let Some((id, opts, _)) = self.asks.pop_front() else {
             return vec![];
         };
-        let kinds: &[&str] = match c {
-            'a' => &["allow_always", "allow_once"],
-            'y' => &["allow_once", "allow_always"],
-            _ => &["reject_once", "reject_always"],
-        };
-        let pick = kinds
-            .iter()
-            .find_map(|k| opts.iter().find(|o| o["kind"] == *k))
-            .map(|o| sv(o, "optionId"));
-        let outcome = match pick {
-            Some(o) => json!({"outcome": "selected", "optionId": o}),
-            None => json!({"outcome": "cancelled"}),
-        };
-        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}));
-        vec![]
+        self.choose(&id, &opts, c);
+        // the next waiting question takes the answered one's place
+        self.asks
+            .front()
+            .map(|(_, _, what)| vec![Ev::Ask(what.clone())])
+            .unwrap_or_default()
     }
 
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {
@@ -876,6 +890,70 @@ mod tests {
                 {"optionId": "no", "name": "Reject", "kind": "reject_once"},
             ],
         }}));
+    }
+
+    fn perm_id(a: &mut App, id: u64, kind: &str, title: &str) {
+        a.feed(
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+                "sessionId": "s1",
+                "toolCall": {"toolCallId": format!("c{id}"), "title": title, "kind": kind},
+                "options": [
+                    {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+                ],
+            }}),
+        );
+    }
+
+    fn outcome(s: &Sink, id: u64) -> Value {
+        s.sent()
+            .into_iter()
+            .rfind(|v| v["id"] == id && v.get("method").is_none())
+            .map(|v| v["result"]["outcome"].clone())
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn several_permission_questions_are_asked_one_after_another() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        perm_id(&mut a, 7, "edit", "first");
+        perm_id(&mut a, 8, "edit", "second");
+        let asks = |a: &App| a.bs.iter().filter(|b| matches!(b, B::Ask(_))).count();
+        assert_eq!(asks(&a), 1, "only the oldest question is shown");
+        a.answer('y');
+        assert_eq!(outcome(&s, 7)["optionId"], "once");
+        assert_eq!(outcome(&s, 8), Value::Null);
+        assert!(a.ask.is_some(), "the second question takes its place");
+        assert!(matches!(a.bs.last(), Some(B::Ask(q)) if q.cmd.contains("second")));
+        a.answer('n');
+        assert_eq!(outcome(&s, 8)["optionId"], "no");
+        assert!(a.ask.is_none());
+    }
+
+    #[test]
+    fn an_automatic_answer_leaves_the_open_question_alone() {
+        let (mut a, s) = agent(1);
+        ready(&mut a);
+        perm_id(&mut a, 7, "execute", "run");
+        assert!(a.ask.is_some());
+        perm_id(&mut a, 8, "edit", "write");
+        assert_eq!(outcome(&s, 8)["optionId"], "once");
+        assert_eq!(outcome(&s, 7), Value::Null);
+        a.answer('n');
+        assert_eq!(outcome(&s, 7)["optionId"], "no");
+    }
+
+    #[test]
+    fn stopping_cancels_every_waiting_question() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        perm_id(&mut a, 7, "edit", "first");
+        perm_id(&mut a, 8, "edit", "second");
+        a.stop();
+        for id in [7, 8] {
+            assert_eq!(outcome(&s, id), json!({"outcome": "cancelled"}));
+        }
     }
 
     fn answered(s: &Sink) -> Value {
