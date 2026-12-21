@@ -457,7 +457,10 @@ fn newer(a: &str, b: &str) -> bool {
             // lint-allow(result-to-default): a part of a tag that is not a number sorts as 0
             .map(|x| x.parse::<u64>().unwrap_or(0))
             .collect::<Vec<_>>();
-        (n, pre.map(|p| p.split('.').map(str::to_string).collect::<Vec<_>>()))
+        (
+            n,
+            pre.map(|p| p.split('.').map(str::to_string).collect::<Vec<_>>()),
+        )
     };
     // semver: numeric identifiers compare as numbers and sort before alphanumeric ones
     let ident = |x: &str, y: &str| match (x.parse::<u64>(), y.parse::<u64>()) {
@@ -490,22 +493,26 @@ fn release(t: Track) -> Up {
     };
     // lint-allow(drop-call-result): a stamp that cannot be saved only means the next start checks again
     let _ = save_cfg("update-check", &now().to_string());
-    let api = URL.replace("https://github.com/", "https://api.github.com/repos/")
-        + "/releases?per_page=50";
-    let j = out(Command::new(&curl).args([
-        "-fsSL",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-A",
-        "noname-updater",
-        &api,
-    ]));
-    let Ok(serde_json::Value::Array(all)) = serde_json::from_str::<serde_json::Value>(&j) else {
-        return Up::Fail("could not reach github".into());
+    let api = URL.replace("https://github.com/", "https://api.github.com/repos/") + "/releases";
+    let found = find(t, |page| {
+        let j = out(Command::new(&curl).args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-A",
+            "noname-updater",
+            &format!("{api}?per_page={PER_PAGE}&page={page}"),
+        ]));
+        match serde_json::from_str::<serde_json::Value>(&j) {
+            Ok(serde_json::Value::Array(a)) => Some(a),
+            _ => None,
+        }
+    });
+    let (tag, v) = match found {
+        Ok(f) => f,
+        Err(e) => return e,
     };
-    let Some((tag, v)) = pick(&all, t) else {
-        return Up::Skip(format!("no {} release yet", t.name()));
-    };
+    let v = &v;
     if !newer(&tag, VERSION) {
         return Up::Current;
     }
@@ -543,6 +550,37 @@ fn release(t: Track) -> Up {
     let r = fetch(&curl, &tar, &url, &want, &d, &name, tag);
     rm(&d);
     r
+}
+
+/// Releases asked for per page of the GitHub release list (its maximum).
+const PER_PAGE: usize = 100;
+/// Pages of the release list read at most before giving up on a track.
+const PAGES: u32 = 5;
+
+/// The newest release on track `t`, reading the release list one page at a time with `get(page)` (from 1) until a page holds one; `Err` is the result to report when the list cannot be read or has none.
+fn find(
+    t: Track,
+    mut get: impl FnMut(u32) -> Option<Vec<serde_json::Value>>,
+) -> Result<(String, serde_json::Value), Up> {
+    let mut all = Vec::new();
+    for page in 1..=PAGES {
+        let Some(mut p) = get(page) else {
+            return Err(Up::Fail("could not reach github".into()));
+        };
+        let end = p.len() < PER_PAGE;
+        all.append(&mut p);
+        if let Some((tag, r)) = pick(&all, t) {
+            return Ok((tag, r.clone()));
+        }
+        if end {
+            return Err(Up::Skip(format!("no {} release yet", t.name())));
+        }
+    }
+    Err(Up::Skip(format!(
+        "no {} release in the newest {} releases",
+        t.name(),
+        all.len()
+    )))
 }
 
 /// The newest published release on track `t` as (tag, release); drafts are skipped, and the stable track only takes releases that have a stable tag and are not marked as pre-release.
@@ -704,6 +742,37 @@ mod tests {
         assert_eq!(pick(&all, Track::Stable).unwrap().0, "v0.4.0");
         assert_eq!(pick(&all, Track::Nightly).unwrap().0, "v0.6.0");
         assert!(pick(&all[3..4], Track::Stable).is_none());
+    }
+
+    #[test]
+    fn a_stable_release_past_the_first_page_is_found() {
+        let rel = |g: &str| serde_json::json!({"tag_name": g, "draft": false});
+        let nightly = |n: usize| (0..n).map(|i| rel(&format!("v0.5.{}", i + 1))).collect();
+        let mut asked = Vec::new();
+        let tag = find(Track::Stable, |p| {
+            asked.push(p);
+            match p {
+                1 => Some(nightly(PER_PAGE)),
+                _ => Some(vec![rel("v0.4.3"), rel("v0.4.0")]),
+            }
+        })
+        .map(|f| f.0)
+        .ok();
+        assert_eq!(tag.as_deref(), Some("v0.4.0"));
+        assert_eq!(asked, [1, 2]);
+        let tag = find(Track::Nightly, |_| Some(nightly(PER_PAGE)))
+            .map(|f| f.0)
+            .ok();
+        assert_eq!(tag, Some(format!("v0.5.{PER_PAGE}")));
+        assert!(matches!(
+            find(Track::Stable, |_| Some(nightly(3))),
+            Err(Up::Skip(m)) if m == "no stable release yet"
+        ));
+        assert!(matches!(
+            find(Track::Stable, |_| Some(nightly(PER_PAGE))),
+            Err(Up::Skip(m)) if m == format!("no stable release in the newest {} releases", PER_PAGE * PAGES as usize)
+        ));
+        assert!(matches!(find(Track::Stable, |_| None), Err(Up::Fail(_))));
     }
 
     #[test]
