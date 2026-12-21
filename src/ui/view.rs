@@ -2,6 +2,23 @@
 
 use crate::*;
 
+/// The text Enter submits with the slash menu `m` open, `typed` being the input and `ms` the selected row.
+/// A row the user moved to wins. Otherwise what was typed is kept when it names a menu entry exactly or
+/// is no prefix of any entry (only a substring match, so `/skills` must not become `/reload-skills`);
+/// a partial name (`/sta`) still completes to the top row, and so does a bare `/`.
+fn enter_text(typed: &str, m: &[(String, String)], ms: usize) -> String {
+    let q = typed.strip_prefix('/').unwrap_or(typed);
+    let sel = ms.min(m.len().saturating_sub(1));
+    let keep = !q.is_empty()
+        && ms == 0
+        && (m.iter().any(|x| x.0 == q) || !m.iter().any(|x| x.0.starts_with(q)));
+    if keep || m.is_empty() {
+        typed.to_string()
+    } else {
+        format!("/{}", m[sel].0)
+    }
+}
+
 impl V for V1 {
     fn key(&mut self, k: &Ke, a: &mut App) -> bool {
         if a.fs.is_some() {
@@ -52,7 +69,7 @@ impl V for V1 {
                 // unless the user moved the selection (`a.ms > 0`) onto an entry.
                 K::Enter if k.modifiers.is_empty() && a.inp == "/" && a.ms == 0 => return true,
                 K::Enter if k.modifiers.is_empty() => {
-                    a.inp = format!("/{}", m[sel].0);
+                    a.inp = enter_text(&a.inp, &m, a.ms);
                     a.cur = a.inp.chars().count();
                     a.ms = 0;
                     a.submit();
@@ -928,5 +945,39 @@ impl V for V1 {
         if let Some(b) = &mut self.bg {
             b.paint(f.buffer_mut(), a.t);
         }
+    }
+}
+
+#[cfg(test)]
+mod enter_tests {
+    use super::enter_text;
+
+    fn m(v: &[&str]) -> Vec<(String, String)> {
+        v.iter().map(|c| (c.to_string(), String::new())).collect()
+    }
+
+    #[test]
+    fn exact_name_is_kept() {
+        let l = m(&["status", "statusline"]);
+        assert_eq!(enter_text("/status", &l, 0), "/status");
+    }
+
+    #[test]
+    fn substring_only_match_keeps_typed_text() {
+        let l = m(&["reload-skills"]);
+        assert_eq!(enter_text("/skills", &l, 0), "/skills");
+    }
+
+    #[test]
+    fn partial_name_and_bare_slash_complete_to_the_top_row() {
+        let l = m(&["status", "statusline"]);
+        assert_eq!(enter_text("/sta", &l, 0), "/status");
+        assert_eq!(enter_text("/", &l, 0), "/status");
+    }
+
+    #[test]
+    fn a_row_the_user_moved_to_wins() {
+        let l = m(&["status", "statusline"]);
+        assert_eq!(enter_text("/status", &l, 1), "/statusline");
     }
 }

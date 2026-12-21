@@ -1928,6 +1928,14 @@ impl App {
             ));
         }
         if self.claude() {
+            for (a, b) in CMDS
+                .iter()
+                .filter(|c| matches!(c.0, "status" | "config" | "usage" | "stats"))
+            {
+                if !v.iter().any(|x| x.0 == *a) {
+                    v.push((a.to_string(), b.to_string()));
+                }
+            }
             let learned = TTY.lock().map(|t| t.clone()).unwrap_or_default();
             let tty = TTY0
                 .iter()
