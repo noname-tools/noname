@@ -718,7 +718,19 @@ const PM: [&str; 5] = [
 ];
 
 fn rd(r: impl io::Read + Send + 'static) -> Receiver<Value> {
+    rdx(r, None::<io::Empty>)
+}
+
+/// Lines of claude's stderr kept to explain why it exited.
+const ERRN: usize = 6;
+
+/// Like [`rd`], and the closing `_eof` event carries the last lines of `err` as `stderr`.
+fn rdx(
+    r: impl io::Read + Send + 'static,
+    err: Option<impl io::Read + Send + 'static>,
+) -> Receiver<Value> {
     let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
+    let tail = err.map(errtail);
     thread::spawn(move || {
         for l in crate::sys::lines(r) {
             if let Ok(v) = serde_json::from_str::<Value>(&l)
@@ -727,9 +739,48 @@ fn rd(r: impl io::Read + Send + 'static) -> Receiver<Value> {
                 break;
             }
         }
-        let _ = tx.send(json!({"type": "_eof"}));
+        let mut eof = json!({"type": "_eof"});
+        if let Some((buf, done)) = tail {
+            // claude writes its last words right before it exits, so give the reader a moment to catch them;
+            // a child that still holds stderr open must not hold back the end of the session
+            // lint-allow(drop-call-result): a timeout only means the tail read so far is shown
+            let _ = done.recv_timeout(std::time::Duration::from_millis(300));
+            let t = buf
+                .lock()
+                .map(|b| b.iter().cloned().collect::<Vec<_>>().join("\n"));
+            eof["stderr"] = t.unwrap_or_default().into();
+        }
+        let _ = tx.send(eof);
     });
     rx
+}
+
+/// Reads `r` on a thread and keeps its last [`ERRN`] non-empty lines; the receiver hears when `r` closes.
+fn errtail(
+    r: impl io::Read + Send + 'static,
+) -> (
+    std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
+    Receiver<()>,
+) {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let b = buf.clone();
+    thread::spawn(move || {
+        for l in crate::sys::lines(r) {
+            let l = strip(l.trim());
+            if l.is_empty() {
+                continue;
+            }
+            if let Ok(mut b) = b.lock() {
+                if b.len() == ERRN {
+                    b.pop_front();
+                }
+                b.push_back(l);
+            }
+        }
+        let _ = tx.send(());
+    });
+    (buf, rx)
 }
 
 fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
@@ -763,11 +814,14 @@ fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
         .env("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     track(&c);
     let i = c.stdin.take().expect("stdin is piped above");
-    let rx = rd(c.stdout.take().expect("stdout is piped above"));
+    let rx = rdx(
+        c.stdout.take().expect("stdout is piped above"),
+        c.stderr.take(),
+    );
     Ok((c, i, rx))
 }
 
@@ -3600,6 +3654,22 @@ impl App {
                 self.qa = None;
                 self.sb = None;
                 self.bs.push(B::Sys("claude exited".into()));
+                for l in sv(&e, "stderr").lines() {
+                    self.bs.push(B::Sys(one(l, 200)));
+                }
+                // a resume claude refused (an unknown id) ends before it answers init; relaunching it would fail the same way
+                let sid = self.session_id();
+                if self.cinfo.is_null()
+                    && !sid.is_empty()
+                    && let Some(l) = cl(&mut self.en)
+                    && resumes(&l.args)
+                {
+                    l.sid.clear();
+                    self.bs.push(B::Sys(format!(
+                        "could not resume {}, the next prompt starts a new session",
+                        &sid[..8.min(sid.len())]
+                    )));
+                }
             }
             _ => {}
         }
@@ -4228,6 +4298,63 @@ mod queue_tests {
             panic!("the tool call is the first block")
         };
         assert_eq!((t.st, t.t1, t.sum.as_str()), (St::Err, 9, "interrupted"));
+    }
+
+    #[test]
+    fn eof_carries_the_end_of_stderr() {
+        let err: String = (1..=9).map(|i| format!("line {i}\n\n")).collect();
+        let rx = rdx(
+            io::Cursor::new("{\"type\": \"x\"}\n"),
+            Some(io::Cursor::new(err)),
+        );
+        let evs: Vec<Value> = rx.iter().collect();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1]["type"], "_eof");
+        assert_eq!(
+            evs[1]["stderr"],
+            "line 4\nline 5\nline 6\nline 7\nline 8\nline 9"
+        );
+    }
+
+    #[test]
+    fn a_refused_resume_starts_fresh_next_time() {
+        let (mut a, _c) = fake();
+        if let Some(l) = cl(&mut a.en) {
+            l.args = vec!["--resume".into(), "0123456789".into()];
+            l.sid = "0123456789".into();
+        }
+        a.bs.clear();
+        a.ev(
+            json!({"type": "_eof", "stderr": "No conversation found with session ID: 0123456789"}),
+        );
+        assert_eq!(a.session_id(), "");
+        let sys: Vec<&str> =
+            a.bs.iter()
+                .filter_map(|b| match b {
+                    B::Sys(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            sys,
+            [
+                "claude exited",
+                "No conversation found with session ID: 0123456789",
+                "could not resume 01234567, the next prompt starts a new session",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_id_after_a_later_exit() {
+        let (mut a, _c) = fake();
+        if let Some(l) = cl(&mut a.en) {
+            l.args = vec!["--resume".into(), "0123456789".into()];
+            l.sid = "0123456789".into();
+        }
+        a.cinfo = json!({"commands": []});
+        a.ev(json!({"type": "_eof"}));
+        assert_eq!(a.session_id(), "0123456789");
     }
 
     #[test]
