@@ -307,6 +307,11 @@ pub(crate) fn defang(s: &str) -> String {
         .collect()
 }
 
+/// A command as the permission prompt shows it: controls and line breaks are visible, nothing is cut.
+pub fn askline(s: &str) -> String {
+    defang(s).replace('\n', "\u{23ce}")
+}
+
 /// Drops every control character, for text that goes into the window title.
 pub(crate) fn untitled(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
@@ -326,6 +331,14 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::widgets::Paragraph;
+
+    #[test]
+    fn prompt_commands_show_every_character() {
+        assert_eq!(
+            askline("echo ok\nrm -rf ~\x1b[2J"),
+            "echo ok\u{23ce}rm -rf ~\u{241b}[2J"
+        );
+    }
 
     #[test]
     fn controls_become_visible() {

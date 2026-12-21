@@ -2903,12 +2903,16 @@ impl App {
         } else {
             let name = sv(r, "tool_name");
             let t = mk(&name, &r["input"]);
-            let cmd = if t.a.is_empty() {
+            let a = if name == "Bash" {
+                sv(&r["input"], "command")
+            } else {
+                t.a.clone()
+            };
+            let cmd = if a.is_empty() {
                 t.nm.clone()
             } else {
-                format!("{}  {}", t.nm, t.a)
+                format!("{}  {}", t.nm, a)
             };
-            let cmd = crate::text::defang(&cmd);
             self.bs.push(B::Ask(Ask { cmd, ans: None }));
             self.ask = Some(self.bs.len() - 1);
             if let Some(l) = cl(&mut self.en) {
