@@ -18,7 +18,8 @@ Write-Host "installed to $dir\noname.exe"
 
 $path = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not ($path -split ";" | Where-Object { $_ -eq $dir })) {
-    [Environment]::SetEnvironmentVariable("Path", "$path;$dir", "User")
+    $new = if ($path) { "$($path.TrimEnd(';'));$dir" } else { $dir }
+    [Environment]::SetEnvironmentVariable("Path", $new, "User")
     Write-Host "added $dir to your PATH, open a new terminal to use noname"
 }
 
