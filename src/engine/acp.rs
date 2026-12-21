@@ -32,6 +32,8 @@ enum Want {
 /// An ACP agent as an [`Engine`].
 pub(crate) struct Acp {
     name: String,
+    /// The whole command line when the agent is not a known one by name.
+    raw: Option<String>,
     /// Command line of the agent, with noname's extra arguments at the end.
     cmd: Vec<String>,
     ch: Option<Child>,
@@ -70,14 +72,15 @@ impl Acp {
     /// The agent named `n` (a known or user-added one, else a whole command line), started with
     /// the extra arguments `args`.
     pub(crate) fn new(n: &str, args: Vec<String>) -> Self {
-        let (name, line) = match super::reg::acp_cmd(n) {
-            Some(c) => (n.to_string(), c),
-            None => ("acp".to_string(), n.to_string()),
+        let (name, raw, line) = match super::reg::acp_cmd(n) {
+            Some(c) => (n.to_string(), None, c),
+            None => ("acp".to_string(), Some(n.to_string()), n.to_string()),
         };
         let mut cmd = words(&line);
         cmd.extend(args);
         Acp {
             name,
+            raw,
             cmd,
             ch: None,
             out: None,
@@ -694,7 +697,12 @@ impl Engine for Acp {
     }
 
     fn id(&self) -> String {
-        format!("acp:{}", self.name)
+        format!("acp:{}", self.raw.as_deref().unwrap_or(&self.name))
+    }
+
+    fn resumable(&self) -> bool {
+        // `-r` finds agents by name only; a command line does not fit in its value
+        self.raw.is_none()
     }
 
     fn model(&self) -> String {
@@ -1270,6 +1278,24 @@ mod tests {
             (e.name.as_str(), e.cmd.join(" ").as_str()),
             ("acp", "my-agent --stdio")
         );
+    }
+
+    #[test]
+    fn only_named_agents_get_a_resume_hint() {
+        let mut e = Acp::new("gemini", vec![]);
+        e.sid = Some("abc".into());
+        let a = App::with_engine(Box::new(e)).expect("app");
+        let hint = a.resume_args();
+        assert_eq!(hint, "-r acp:gemini:abc");
+        assert_eq!(
+            crate::resumed_engine(hint.trim_start_matches("-r ")),
+            Some(("acp:gemini".into(), "abc".into()))
+        );
+        let mut e = Acp::new("my-agent --stdio", vec![]);
+        e.sid = Some("abc".into());
+        assert_eq!(e.id(), "acp:my-agent --stdio");
+        let a = App::with_engine(Box::new(e)).expect("app");
+        assert_eq!(a.resume_args(), "");
     }
 
     #[test]
