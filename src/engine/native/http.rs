@@ -14,6 +14,9 @@ use serde_json::Value;
 /// The running request, so another thread can kill it to stop a turn.
 pub(crate) type Running = Arc<Mutex<Option<Child>>>;
 
+/// Starts the line curl writes after the answer with its HTTP status.
+const MARK: &str = "noname-http-status: ";
+
 /// A string as a double-quoted curl config value.
 fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -25,7 +28,10 @@ pub(crate) fn config(
     headers: &[(String, String)],
     body: Option<&std::path::Path>,
 ) -> String {
-    let mut c = format!("url = {}\nsilent\nshow-error\nno-buffer\n", q(url));
+    let mut c = format!(
+        "url = {}\nsilent\nshow-error\nno-buffer\nwrite-out = \"\\n{MARK}%{{http_code}}\\n\"\n",
+        q(url)
+    );
     for (k, v) in headers {
         c.push_str(&format!("header = {}\n", q(&format!("{k}: {v}"))));
     }
@@ -103,6 +109,19 @@ fn spawn(cfg: String) -> Result<Child, String> {
     Ok(ch)
 }
 
+/// Splits curl's output into the answer and the HTTP status written after it; 0 when the
+/// status line is missing.
+fn split_status(s: &str) -> (&str, u16) {
+    match s.rfind(&format!("\n{MARK}")) {
+        Some(i) => (
+            &s[..i],
+            // lint-allow(result-to-default): 0 is the documented "no status" that callers treat as no error status
+            s[i + 1 + MARK.len()..].trim().parse().unwrap_or(0),
+        ),
+        None => (s, 0),
+    }
+}
+
 fn finish(ch: &mut Child) -> Result<(), String> {
     crate::engine::claude::untrack_pid(ch.id() as i32);
     // lint-allow(flattened-error): the message is shown in the chat, which takes text
@@ -120,12 +139,13 @@ fn finish(ch: &mut Child) -> Result<(), String> {
     })
 }
 
-/// POSTs `body` and calls `line` for every line of the answer as it streams in.
-/// `run` holds curl while it runs; killing it ends the stream early, and so does `stop`.
+/// POSTs `body`, calls `line` for every line of the answer as it streams in and returns the
+/// HTTP status (0 when curl did not report one). `run` holds curl while it runs; killing it
+/// ends the stream early, and so does `stop`.
 ///
 /// # Errors
 ///
-/// Returns why the request failed: no curl, no connection, an error status.
+/// Returns why the request failed: no curl, no connection, a stop.
 pub(crate) fn stream(
     url: &str,
     headers: &[(String, String)],
@@ -133,7 +153,7 @@ pub(crate) fn stream(
     run: &Running,
     stop: &AtomicBool,
     mut line: impl FnMut(&str),
-) -> Result<(), String> {
+) -> Result<u16, String> {
     let b = Body::new(body)?;
     let mut ch = spawn(config(url, headers, Some(&b.0)))?;
     let out = ch.stdout.take().ok_or("curl has no stdout")?;
@@ -147,12 +167,17 @@ pub(crate) fn stream(
         crate::engine::claude::untrack_pid(c.id() as i32);
         crate::engine::claude::reap_pub(&mut c);
     }
+    let mut status = 0;
     for l in crate::sys::lines(out) {
-        line(&l);
+        match l.strip_prefix(MARK) {
+            // lint-allow(result-to-default): 0 is the documented "no status"; the stream's own content still decides
+            Some(c) => status = c.trim().parse().unwrap_or(0),
+            None => line(&l),
+        }
     }
     let ch = run.lock().ok().and_then(|mut r| r.take());
     match ch {
-        Some(mut ch) => finish(&mut ch),
+        Some(mut ch) => finish(&mut ch).map(|()| status),
         None => Err("stopped".into()),
     }
 }
@@ -161,7 +186,7 @@ pub(crate) fn stream(
 ///
 /// # Errors
 ///
-/// Returns why the request failed.
+/// Returns why the request failed, an error status included.
 pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, String> {
     let mut ch = spawn(config(url, headers, None))?;
     let mut s = String::new();
@@ -171,7 +196,11 @@ pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, Str
             .map_err(|e| format!("curl output: {e}"))?;
     }
     finish(&mut ch)?;
-    Ok(s)
+    let (b, status) = split_status(&s);
+    if status >= 400 {
+        return Err(format!("HTTP {status}: {}", super::super::one(b, 200)));
+    }
+    Ok(b.to_string())
 }
 
 #[cfg(test)]
@@ -188,6 +217,17 @@ mod tests {
         assert!(c.contains("url = \"https://x/v1\"\n"));
         assert!(c.contains("header = \"Authorization: Bearer a\\\"b\"\n"));
         assert!(c.contains("data-binary = \"@/tmp/b.json\"\n"));
+        assert!(c.contains("write-out = \"\\nnoname-http-status: %{http_code}\\n\"\n"));
+    }
+
+    #[test]
+    fn the_status_line_comes_off_the_answer() {
+        assert_eq!(
+            split_status("{\"data\":[]}\nnoname-http-status: 200\n"),
+            ("{\"data\":[]}", 200)
+        );
+        assert_eq!(split_status("\nnoname-http-status: 401\n"), ("", 401));
+        assert_eq!(split_status("no status"), ("no status", 0));
     }
 
     #[test]

@@ -428,11 +428,14 @@ impl Turn {
             if self.stopped() {
                 break;
             }
-            if let Err(e) = r {
-                self.ev(Ev::Reply(format!("**native:** {}", one(&e, 200))));
-                break;
-            }
-            st.end();
+            let status = match r {
+                Ok(s) => s,
+                Err(e) => {
+                    self.ev(Ev::Reply(format!("**native:** {}", one(&e, 200))));
+                    break;
+                }
+            };
+            st.end(status);
             if let Some(e) = &st.err {
                 self.ev(Ev::Reply(format!("**{}:** {}", p.name, one(e, 300))));
                 break;

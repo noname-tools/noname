@@ -284,13 +284,20 @@ impl Step {
         }
     }
 
-    /// Called when the stream ended: an answer that was not a stream is an error body.
-    pub(crate) fn end(&mut self) {
+    /// Called when the stream ended with HTTP status `status`: an answer that was not a stream
+    /// is an error body, and an answer with neither text nor tool calls is an error too, so no
+    /// empty message goes into the history.
+    pub(crate) fn end(&mut self, status: u16) {
         if self.err.is_some() || !self.text.is_empty() || !self.calls.is_empty() {
             return;
         }
         let r = self.raw.trim();
         if r.is_empty() {
+            self.err = Some(if status >= 400 {
+                format!("HTTP {status} without a message")
+            } else {
+                "the model sent an empty answer".into()
+            });
             return;
         }
         let m = serde_json::from_str::<Value>(r).ok().and_then(|v| {
@@ -300,7 +307,10 @@ impl Step {
                 .or(v["message"].as_str())
                 .map(String::from)
         });
-        self.err = Some(m.unwrap_or_else(|| super::super::one(r, 200)));
+        self.err = Some(m.unwrap_or_else(|| match status {
+            400.. => format!("HTTP {status}: {}", super::super::one(r, 200)),
+            _ => super::super::one(r, 200),
+        }));
     }
 
     /// The assistant message to add to the history.
@@ -412,8 +422,29 @@ mod tests {
     fn a_json_error_body_becomes_the_error() {
         let mut s = Step::default();
         s.line(Api::Openai, r#"{"error":{"message":"invalid api key"}}"#);
-        s.end();
+        s.end(401);
         assert_eq!(s.err.as_deref(), Some("invalid api key"));
+    }
+
+    #[test]
+    fn an_empty_answer_is_an_error() {
+        let mut s = Step::default();
+        s.end(502);
+        assert_eq!(s.err.as_deref(), Some("HTTP 502 without a message"));
+        let mut s = Step::default();
+        s.end(200);
+        assert_eq!(s.err.as_deref(), Some("the model sent an empty answer"));
+        let mut s = Step::default();
+        s.line(Api::Openai, "Bad Gateway");
+        s.end(502);
+        assert_eq!(s.err.as_deref(), Some("HTTP 502: Bad Gateway"));
+        let mut s = Step::default();
+        s.line(
+            Api::Openai,
+            r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#,
+        );
+        s.end(200);
+        assert!(s.err.is_none());
     }
 
     #[test]
