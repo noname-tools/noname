@@ -206,7 +206,8 @@ impl Acp {
     }
 
     /// Opens or loads the session once the agent is initialized.
-    fn open(&mut self) {
+    fn open(&mut self) -> Vec<Ev> {
+        let mut out = vec![];
         match self.sid.clone() {
             Some(s) if self.can_load => {
                 self.loading = true;
@@ -216,7 +217,13 @@ impl Acp {
                     json!({"sessionId": s, "cwd": Self::cwd(), "mcpServers": []}),
                 );
             }
-            _ => {
+            old => {
+                if old.is_some() {
+                    out.push(Ev::Reply(format!(
+                        "**{}:** cannot resume sessions, starting a new one",
+                        self.name
+                    )));
+                }
                 self.sid = None;
                 self.call(
                     Want::New,
@@ -225,6 +232,7 @@ impl Acp {
                 );
             }
         }
+        out
     }
 
     /// Sends the queued prompt once the session is ready. A stopped prompt has to answer first:
@@ -289,8 +297,7 @@ impl Acp {
             Want::Init => {
                 self.can_load = r["agentCapabilities"]["loadSession"] == true;
                 self.can_img = r["agentCapabilities"]["promptCapabilities"]["image"] == true;
-                self.open();
-                vec![]
+                self.open()
             }
             Want::New => {
                 self.sid = r["sessionId"].as_str().map(String::from);
@@ -899,6 +906,24 @@ mod tests {
         assert_eq!(
             answered(&s),
             json!({"outcome": "selected", "optionId": "no"})
+        );
+    }
+
+    #[test]
+    fn resuming_without_load_support_says_so_and_starts_new() {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.sid = Some("old".into());
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        let mut a = App::with_engine(Box::new(e)).expect("app");
+        a.inp = "hi".into();
+        a.submit();
+        a.feed(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {}}}));
+        assert!(s.sent().iter().any(|v| v["method"] == "session/new"));
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("cannot resume")))
         );
     }
 
