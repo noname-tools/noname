@@ -351,6 +351,35 @@ fn learn_tty(c: &str) {
     }
 }
 
+/// The command in `names` closest to the unknown `c`, for a "did you mean" hint: the same name in
+/// other case, else the nearest one at most two edits away (one for names of up to four letters).
+fn near<'a>(c: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let c = c.to_lowercase();
+    let max = if c.chars().count() <= 4 { 1 } else { 2 };
+    names
+        .into_iter()
+        .map(|n| (edits(&c, &n.to_lowercase()), n))
+        .filter(|x| x.0 <= max)
+        .min_by_key(|x| x.0)
+        .map(|x| x.1)
+}
+
+/// The Levenshtein distance between `a` and `b`, counted in chars.
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = (diag + usize::from(x != *y)).min(row[j] + 1).min(up + 1);
+            diag = up;
+        }
+    }
+    row[b.len()]
+}
+
 /// The session Claude Code switched to while running a command (`/branch` prints "You're now in
 /// the new one (<id>)"): the first session id in `out` other than `sid` that `has` a transcript.
 fn moved(out: &str, sid: &str, has: impl Fn(&str) -> bool) -> Option<String> {
@@ -2220,7 +2249,7 @@ impl App {
                     ..Default::default()
                 });
             }
-            "usage" | "stats" | "status" | "config" | "settings" if arg.is_empty() => {
+            "usage" | "cost" | "stats" | "status" | "config" | "settings" if arg.is_empty() => {
                 self.ctrl("usg", json!({"subtype": "get_usage"}));
                 self.ctrl("get", json!({"subtype": "get_settings"}));
                 self.ctrl("smc", json!({"subtype": "mcp_status"}));
@@ -2286,6 +2315,15 @@ impl App {
                 }
             }
             "resume" => self.lresume(arg.trim()),
+            "help" if arg.is_empty() => self
+                .bs
+                .push(B::Sys(format!("{}  ·  / lists the commands", crate::HELP))),
+            x if self.code_on() && self.unknown(x) => {
+                let hint = near(x, self.cmds().iter().map(|c| c.0.as_str()))
+                    .map(|n| format!("  ·  did you mean /{n}?"))
+                    .unwrap_or_default();
+                self.bs.push(B::Sys(format!("unknown command  /{x}{hint}")));
+            }
             x if needs_tty(x) || (self.code_on() && self.headless_lacks(x)) => {
                 if self.busy {
                     self.toast(format!(
@@ -2319,6 +2357,13 @@ impl App {
                 self.send(json!({"type": "user", "message": {"role": "user", "content": format!("/{r}")}}));
             }
         }
+    }
+
+    /// Whether `c` is no command at all: `claude -p` did not list it, and it is neither an
+    /// interactive-only Claude Code command nor one of noname's. In Code Mode such a typo would
+    /// otherwise open visible Claude Code just to say "Unknown command".
+    fn unknown(&self, c: &str) -> bool {
+        self.headless_lacks(c) && !needs_tty(c) && !self.cmds().iter().any(|x| x.0 == c)
     }
 
     /// Whether `claude -p` did not list `c` among its commands. In Code Mode the hidden pty gives no
@@ -4622,6 +4667,67 @@ mod queue_tests {
                 .iter()
                 .any(|b| matches!(b, B::T(t) if t.contains("isn't available")))
         );
+    }
+
+    #[test]
+    fn typos_are_unknown_commands_not_claude_code() {
+        let (mut a, _c) = fake();
+        assert!(
+            !a.unknown("effortz"),
+            "nothing is unknown before init lists the commands"
+        );
+        if let Some(l) = cl(&mut a.en) {
+            l.cmds = [
+                ("effort", ""),
+                ("compact", ""),
+                ("doctor", ""),
+                ("run", "a skill"),
+            ]
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.to_string()))
+            .collect();
+        }
+        assert!(a.unknown("effortz"));
+        assert!(a.unknown("EFFORT"));
+        assert!(!a.unknown("effort"));
+        assert!(!a.unknown("run"), "a skill");
+        assert!(!a.unknown("login"), "interactive-only, goes to Claude Code");
+        assert!(!a.unknown("diff"), "noname's own");
+        assert!(!a.unknown("theme"), "noname's own");
+        let names = a.cmds();
+        let near = |c| near(c, names.iter().map(|x| x.0.as_str()));
+        assert_eq!(near("effortz"), Some("effort"));
+        assert_eq!(near("EFFORT"), Some("effort"));
+        assert_eq!(near("compcat"), Some("compact"));
+        assert_eq!(near("xyzzyq"), None);
+        assert_eq!(near("rn"), Some("run"));
+        assert_eq!(near("zz"), None);
+    }
+
+    #[test]
+    fn edits_counts_levenshtein_distance() {
+        assert_eq!(edits("", ""), 0);
+        assert_eq!(edits("effort", "effort"), 0);
+        assert_eq!(edits("effortz", "effort"), 1);
+        assert_eq!(edits("kitten", "sitting"), 3);
+        assert_eq!(edits("", "abc"), 3);
+        assert_eq!(edits("äb", "ab"), 1);
+    }
+
+    #[test]
+    fn help_and_cost_answer_in_noname() {
+        let (mut a, _c) = fake();
+        a.lcmd("help");
+        assert!(a.ext.is_none());
+        assert!(
+            matches!(a.bs.last(), Some(B::Sys(t)) if t.starts_with(crate::HELP)),
+            "{:?}",
+            a.bs.last()
+        );
+        a.lcmd("cost");
+        assert!(a.ext.is_none());
+        let k = a.pk.as_ref().expect("settings panel opens");
+        assert_eq!((k.kind, k.tab), (5, crate::usage::tab_of("usage")));
     }
 
     fn result(a: &mut App) {

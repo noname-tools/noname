@@ -399,6 +399,9 @@ pub const CMDS: [(&str, &str); 12] = [
     ("help", "keys and commands"),
 ];
 
+/// noname's keys, the answer to `/help`.
+pub(crate) const HELP: &str = "enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]";
+
 /// The tab names of the settings panel (`/status`, `/config`, `/usage`, `/stats`).
 pub fn usage_tabs() -> &'static [&'static str] {
     &usage::TABS
@@ -2176,8 +2179,17 @@ impl App {
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
         match c {
             "btw" => {
-                let q = if arg.is_empty() { "what is dt exactly?" } else { arg };
-                self.btw = Some(Btw { q: q.into(), a: String::new(), full: BTW.into(), fin: true })
+                let q = if arg.is_empty() {
+                    "what is dt exactly?"
+                } else {
+                    arg
+                };
+                self.btw = Some(Btw {
+                    q: q.into(),
+                    a: String::new(),
+                    full: BTW.into(),
+                    fin: true,
+                })
             }
             "clear" => {
                 self.tc = self.t;
@@ -2202,12 +2214,22 @@ impl App {
             "compact" => {
                 let o = self.ctx;
                 self.ctx = 9.0;
-                self.bs.push(B::Sys(format!("compacted  ctx {:.0}% -> 9%", o)))
+                self.bs
+                    .push(B::Sys(format!("compacted  ctx {:.0}% -> 9%", o)))
             }
-            "context" => self.bs.push(B::Sys(format!("context  {:.0}% of 1M used  ·  system 8%  ·  tools 6%  ·  messages {:.0}%", self.ctx, self.ctx - 14.0))),
-            "usage" => self.bs.push(B::Sys(format!("usage  5h {:.0}%  ·  7d {:.0}%  ·  opus 7d 2%", self.h5, self.d7))),
-            "resume" => self.bs.push(B::Sys("resume  (mock) 12 older sessions in ~/projects/rusttok".into())),
-            "help" => self.bs.push(B::Sys("enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]".into())),
+            "context" => self.bs.push(B::Sys(format!(
+                "context  {:.0}% of 1M used  ·  system 8%  ·  tools 6%  ·  messages {:.0}%",
+                self.ctx,
+                self.ctx - 14.0
+            ))),
+            "usage" => self.bs.push(B::Sys(format!(
+                "usage  5h {:.0}%  ·  7d {:.0}%  ·  opus 7d 2%",
+                self.h5, self.d7
+            ))),
+            "resume" => self.bs.push(B::Sys(
+                "resume  (mock) 12 older sessions in ~/projects/rusttok".into(),
+            )),
+            "help" => self.bs.push(B::Sys(HELP.into())),
             _ => self.bs.push(B::Sys(format!("unknown command  /{c}"))),
         }
     }
