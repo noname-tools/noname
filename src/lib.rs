@@ -1800,10 +1800,18 @@ impl App {
 
     /// Rows of the `/noname` settings menu as (label, current value), in the order of [`SETTINGS`].
     pub fn nrows(&self) -> Vec<(&'static str, String)> {
-        SETTINGS
-            .iter()
-            .map(|&r| (r.label(), self.nval(r)))
+        self.settings()
+            .into_iter()
+            .map(|r| (r.label(), self.nval(r)))
             .collect()
+    }
+
+    /// The `/noname` rows that apply here: the token count rows only show up when their command is installed or the row is already on.
+    pub fn settings(&self) -> Vec<Setting> {
+        shown_settings(
+            free::available() || free::enabled(),
+            free::claude_available() || free::claude_enabled(),
+        )
     }
 
     /// Current value of settings row `r`, as shown in the `/noname` menu.
@@ -3392,19 +3400,21 @@ impl App {
             return;
         }
         if let Some(sel) = self.ns {
-            let n = SETTINGS.len();
+            let rows = self.settings();
+            let n = rows.len();
+            let sel = sel.min(n - 1);
             match k.code {
                 KeyCode::Esc => self.ns = None,
                 KeyCode::Up => self.ns = Some(sel.saturating_sub(1)),
                 KeyCode::Down => self.ns = Some((sel + 1).min(n - 1)),
-                KeyCode::Left | KeyCode::Right if SETTINGS[sel] == Setting::Opacity => {
+                KeyCode::Left | KeyCode::Right if rows[sel] == Setting::Opacity => {
                     self.opacstep(
                         /* less = */ k.code == KeyCode::Left,
                         /* wrap = */ false,
                     )
                 }
-                KeyCode::Left => self.nback(SETTINGS[sel]),
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.nrun(SETTINGS[sel]),
+                KeyCode::Left => self.nback(rows[sel]),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.nrun(rows[sel]),
                 _ => {}
             }
             return;
@@ -4691,7 +4701,19 @@ impl Setting {
     }
 }
 
-/// The rows of the `/noname` settings menu, top to bottom. The menu selection is an index into this list.
+fn shown_settings(free_tokens: bool, claude_tokens: bool) -> Vec<Setting> {
+    SETTINGS
+        .iter()
+        .copied()
+        .filter(|r| match r {
+            Setting::FreeTokens => free_tokens,
+            Setting::ClaudeTokens => claude_tokens,
+            _ => true,
+        })
+        .collect()
+}
+
+/// All rows of the `/noname` settings menu, top to bottom; [`App::settings`] leaves out the ones that do not apply.
 pub const SETTINGS: [Setting; 24] = [
     Setting::Updates,
     Setting::Theme,
@@ -5381,13 +5403,18 @@ mod settings_tests {
                 "check for updates",
             ]
         );
-        assert_eq!(App::new().nrows().len(), SETTINGS.len());
+        assert_eq!(App::new().nrows().len(), App::new().settings().len());
+        assert_eq!(shown_settings(true, true).len(), SETTINGS.len());
+        let few = shown_settings(false, false);
+        assert_eq!(few.len(), SETTINGS.len() - 2);
+        assert!(!few.contains(&Setting::FreeTokens) && !few.contains(&Setting::ClaudeTokens));
     }
 
     #[test]
     fn enter_runs_the_selected_row() {
         let mut a = App::new();
-        let i = SETTINGS
+        let i = a
+            .settings()
             .iter()
             .position(|&r| r == Setting::MoveFolder)
             .unwrap();
@@ -5400,9 +5427,10 @@ mod settings_tests {
     #[test]
     fn selection_stays_inside_the_menu() {
         let mut a = App::new();
-        a.ns = Some(SETTINGS.len() - 1);
+        let last = a.settings().len() - 1;
+        a.ns = Some(last);
         a.key(Ke::new(K::Down, M::NONE));
-        assert_eq!(a.ns, Some(SETTINGS.len() - 1));
+        assert_eq!(a.ns, Some(last));
         a.ns = Some(0);
         a.key(Ke::new(K::Up, M::NONE));
         assert_eq!(a.ns, Some(0));

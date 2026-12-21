@@ -1931,10 +1931,12 @@ impl App {
             }
         }
         v.retain(|x| x.0 != "phone");
-        v.push((
-            "phone".into(),
-            "talk on the phone, the text lands in this input (off to stop)".into(),
-        ));
+        if crate::phone::available() {
+            v.push((
+                "phone".into(),
+                "talk on the phone, the text lands in this input (off to stop)".into(),
+            ));
+        }
         v.push(("noname".into(), "noname settings".into()));
         if cfg!(unix) && self.claude() {
             v.push((
