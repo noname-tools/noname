@@ -412,7 +412,16 @@ fn build(r: &Req) -> (Command, Option<String>) {
             cmd.args(["--agent", "plan"]);
         }
         // opencode run cannot ask: without --auto every permission request is rejected
-        1 | 3 | 4 => {
+        1 => {
+            cmd.arg("--auto");
+            if std::env::var_os("OPENCODE_CONFIG_CONTENT").is_none() {
+                cmd.env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    r#"{"permission":{"bash":"deny"}}"#,
+                );
+            }
+        }
+        3 | 4 => {
             cmd.arg("--auto");
         }
         _ => {}
@@ -627,6 +636,31 @@ mod tests {
         let (v, i) = a("-x\nline two");
         assert!(v.iter().all(|s| !s.contains("line two")));
         assert_eq!(i, "-x\nline two");
+    }
+
+    #[test]
+    fn accept_edits_denies_commands_while_auto_and_bypass_allow_them() {
+        let c = Cli::new(Opencode { tok: 0 }, vec![]);
+        let run = |mode| {
+            let p = Prompt {
+                text: "x",
+                imgs: &[],
+                mode,
+                t: 0,
+                effort: "",
+            };
+            let (cmd, _) = c.build(&p);
+            let auto = cmd.get_args().any(|a| a == "--auto");
+            let denied = cmd.get_envs().any(|(k, v)| {
+                k == "OPENCODE_CONFIG_CONTENT"
+                    && v.is_some_and(|v| v.to_string_lossy().contains("bash"))
+            });
+            (auto, denied)
+        };
+        assert_eq!(run(1), (true, true));
+        assert_eq!(run(3), (true, false));
+        assert_eq!(run(4), (true, false));
+        assert_eq!(run(0), (false, false));
     }
 
     #[test]
