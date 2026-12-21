@@ -28,13 +28,13 @@ One binary for Linux, macOS and Windows.
 Linux, macOS
 
 ```sh
-curl -fsSL https://github.com/noname-tools/noname/releases/latest/download/install.sh | sh
+curl -fsSL noname-tools.github.io/install | sh
 ```
 
 Windows (PowerShell)
 
 ```powershell
-irm https://github.com/noname-tools/noname/releases/latest/download/install.ps1 | iex
+irm noname-tools.github.io/install.ps1 | iex
 ```
 
 Homebrew
@@ -52,15 +52,16 @@ scoop bucket add noname https://github.com/noname-tools/scoop-noname && scoop in
 npm
 
 ```sh
-npm install -g @nettersilver/noname
+npm i -g @nettersilver/noname
 ```
 
 Cargo
 
 ```sh
-cargo binstall noname   # prebuilt binary
-cargo install noname    # build from source
+cargo binstall noname
 ```
+
+Or build it yourself with `cargo install noname`.
 
 `.deb`, `.rpm` and plain binaries are on the [releases page](https://github.com/noname-tools/noname/releases/latest). There is also a Docker image: `ghcr.io/noname-tools/noname`.
 
