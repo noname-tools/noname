@@ -125,7 +125,7 @@ You pick what it follows in `/noname` → **updates**. Selecting the row switche
 
 Every download is checked against the SHA-256 checksum that comes with the release. If the checksum is missing or does not match, nothing is installed. Updating needs `curl` and `tar` on your system.
 
-**Check now.** The **check for updates** row in `/noname` shows your version and runs a check right away when you press `enter`. It also shows the result of the last check, such as "up to date" or why an update was skipped. This works even when updates are `off`; it then looks for stable releases.
+**Check now.** The **check for updates** row in `/noname` shows your version and runs a check right away when you press `enter`. It also shows the result of the last check, such as "up to date" or why an update was skipped. This works even when updates are `off`; it then looks for stable releases. With `NONAME_NO_UPDATE` set it does nothing.
 
 **Package manager installs.** If noname was installed by Homebrew, Scoop, npm, Cargo, a `.deb` or `.rpm`, the AUR, or anything else under `/usr`, `/opt` or `/nix`, it never updates itself. The **updates** row then shows `via brew`, `via scoop` and so on. Update it with that tool:
 

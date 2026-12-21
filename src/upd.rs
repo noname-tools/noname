@@ -39,8 +39,15 @@ pub enum Up {
 
 /// Name of the package manager that owns this install, or `None` when noname updates itself.
 pub fn managed() -> Option<&'static str> {
+    if in_docker(std::path::Path::new("/")) {
+        return Some("the docker image");
+    }
     let p = std::env::current_exe().ok()?;
     owner(&p.to_string_lossy(), CHANNEL)
+}
+
+fn in_docker(root: &std::path::Path) -> bool {
+    cfg!(unix) && root.join(".dockerenv").exists()
 }
 
 /// Package manager that owns a binary at path `p` built for `channel`, or `None` when noname updates itself.
@@ -119,13 +126,17 @@ impl Track {
 
 /// The update track: `off` when `NONAME_NO_UPDATE` is set to a true value, otherwise the `autoupdate` config file, stable by default.
 pub fn track() -> Track {
-    if std::env::var("NONAME_NO_UPDATE").is_ok_and(|v| env_on(&v)) {
+    if no_update_env() {
         return Track::Off;
     }
     std::fs::read_to_string(sys::cfgfile("autoupdate"))
         .map(|s| Track::parse(&s))
         // lint-allow(result-to-default): no config file yet, or an unreadable one, means the stable track
         .unwrap_or(Track::Stable)
+}
+
+fn no_update_env() -> bool {
+    std::env::var("NONAME_NO_UPDATE").is_ok_and(|v| env_on(&v))
 }
 
 fn env_on(v: &str) -> bool {
@@ -289,6 +300,9 @@ fn stale(p: &Path) -> bool {
 fn run(force: bool) -> Up {
     if let Some(m) = managed() {
         return Up::Skip(format!("updates come from {m}"));
+    }
+    if no_update_env() {
+        return Up::Skip("NONAME_NO_UPDATE turns updates off".into());
     }
     let Some(_l) = lock_at(&cache().with_file_name("update.lock")) else {
         return Up::Skip("another noname is updating".into());
@@ -565,6 +579,14 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_docker_container_counts_as_managed() {
+        let s = crate::scratch::Scratch::new("upd-docker");
+        assert!(!in_docker(s.path()));
+        std::fs::write(s.join(".dockerenv"), "").unwrap();
+        assert_eq!(in_docker(s.path()), cfg!(unix));
+    }
 
     #[test]
     fn no_update_counts_only_true_values() {
