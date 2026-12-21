@@ -15,11 +15,11 @@
         "The search is running in the background; I'll answer once it reports which file prints \"hi\".",
     ),
     Rc(
-        "1.9s  ·  8.7k new  ·  34.9k cached  ·  $0.00  ·  +4% week",
+        "1.9s  ·  8.7k new  ·  34.9k cached  ·  $0.00  ·  +69% week",
         1,
     ),
 ]
-busy false ctx 34 h5 12 d7 4
+busy false ctx 34 h5 21 d7 69
 model haiku 5.5 effs high
 todo []
 ask None

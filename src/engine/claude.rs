@@ -1559,15 +1559,21 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
         }
         ("rate_limit_event", _) => {
             let i = &e["rate_limit_info"];
-            let Some(u) = i["utilization"].as_f64() else {
-                return Ok(vec![]);
+            let pct = |v: &Value| v["utilization"].as_f64().map(|u| (u * 100.0) as f32);
+            let w = &i["unifiedWindows"];
+            let (h5, d7) = if w.is_object() {
+                (pct(&w["five_hour"]), pct(&w["seven_day"]))
+            } else {
+                match i["rateLimitType"].as_str().unwrap_or("") {
+                    "five_hour" => (pct(i), None),
+                    "seven_day" => (None, pct(i)),
+                    _ => (None, None),
+                }
             };
-            let u = Some((u * 100.0) as f32);
-            match i["rateLimitType"].as_str().unwrap_or("") {
-                "five_hour" => Ev::Limits { h5: u, d7: None },
-                "seven_day" => Ev::Limits { h5: None, d7: u },
-                _ => return Ok(vec![]),
+            if h5.is_none() && d7.is_none() {
+                return Ok(vec![]);
             }
+            Ev::Limits { h5, d7 }
         }
         _ => return Err(e),
     };
@@ -4171,6 +4177,24 @@ mod queue_tests {
         a.seteffort("high");
         let args = clr(&a.en).map(|l| fresh(&l.args)).unwrap_or_default();
         assert_eq!(args, ["--effort", "high"]);
+    }
+
+    #[test]
+    fn rate_limit_events_read_both_windows() {
+        let (mut a, _c) = fake();
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/claude/agent.jsonl"
+        );
+        let src = std::fs::read_to_string(p).expect("fixture exists");
+        let l = src
+            .lines()
+            .find(|l| l.contains("\"rate_limit_event\""))
+            .expect("the fixture has a rate limit event");
+        a.ev(serde_json::from_str(l).expect("fixture lines are JSON"));
+        assert_eq!((a.h5.round(), a.d7.round()), (21.0, 69.0));
+        a.ev(json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "seven_day", "utilization": 0.5}}));
+        assert_eq!((a.h5.round(), a.d7.round()), (21.0, 50.0));
     }
 
     #[test]
