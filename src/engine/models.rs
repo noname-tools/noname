@@ -64,7 +64,8 @@ pub(crate) fn tabs(claude: &[(String, String)]) -> Vec<Tab> {
     use super::reg::{self, Kind};
     let mut v: Vec<Tab> = vec![];
     for e in reg::all() {
-        if !reg::avail(&e.kind) {
+        if !reg::avail(&e.kind) || matches!(&e.kind, Kind::Cli(c) if c == "claude" && e.name != *c)
+        {
             continue;
         }
         let rows = match &e.kind {

@@ -547,6 +547,8 @@ impl App {
     /// takes over the chat, which goes along with its first message.
     pub(crate) fn switch(&mut self, key: &str) {
         let (eng, model) = key.split_once('\t').unwrap_or((key, ""));
+        let eng = reg::canon(eng);
+        let eng = eng.as_str();
         if self.busy {
             self.toast("wait until the turn is done, then switch");
             return;

@@ -87,6 +87,15 @@ fn api_of(name: &str, src: Option<&str>) -> Option<Kind> {
     }
 }
 
+/// The engine a name stands for in a start or a switch: `claude` for a file with `cli = claude`,
+/// the name itself otherwise. Claude is not built through `by_name`, so the callers need this.
+pub(crate) fn canon(name: &str) -> String {
+    match get(name).map(|e| e.kind) {
+        Some(Kind::Cli(c)) if c == "claude" => c,
+        _ => name.to_string(),
+    }
+}
+
 /// The text of every engine file, as (name, text), sorted by name.
 fn files() -> Vec<(String, String)> {
     let mut v = vec![];
@@ -337,6 +346,13 @@ mod tests {
         };
         assert_eq!(p.model, "m");
         assert!(api_of("mine", Some("acp = a --acp\n")).is_none());
+    }
+
+    #[test]
+    fn a_claude_alias_is_claude() {
+        assert!(matches!(parse("mine", "cli = claude\n"), Some(Kind::Cli(c)) if c == "claude"));
+        assert_eq!(canon("codex"), "codex");
+        assert_eq!(canon("claude"), "claude");
     }
 
     #[test]
