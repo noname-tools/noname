@@ -132,11 +132,11 @@ noname runs `opencode run --format json` for every message and continues the ses
 | Mode | opencode runs with |
 |---|---|
 | default | nothing extra, so actions that need permission are refused |
-| accept edits | `--auto`, with commands denied through `OPENCODE_CONFIG_CONTENT` |
+| accept edits | `--auto --standalone`, with commands denied through `OPENCODE_CONFIG_CONTENT` |
 | auto, bypass | `--auto` |
 | plan | `--agent plan` |
 
-In accept edits, `--auto` approves edits and noname adds `{"permission":{"bash":"deny"}}` as inline config, so commands are refused. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone and commands are then not refused.
+In accept edits, `--auto` approves edits and noname adds `{"permission":{"bash":"deny"}}` as inline config, so commands are refused. `--standalone` gives the run its own opencode server, because the shared background server does not read inline config. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone and commands are then not refused.
 
 - **Models:** the tab lists what `opencode models` prints. Picking one switches, and so does `/models PROVIDER/MODEL`.
 - **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
