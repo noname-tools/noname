@@ -44,19 +44,35 @@ struct Body(PathBuf);
 
 impl Body {
     fn new(v: &Value) -> Result<Body, String> {
+        Body::new_in(&std::env::temp_dir(), v)
+    }
+
+    /// Writes the body to a new file in `dir`. The file must not exist yet, so a file or link
+    /// another user placed under the expected name in a shared temp folder is never written.
+    fn new_in(dir: &std::path::Path, v: &Value) -> Result<Body, String> {
         static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("noname-req-{}-{n}.json", std::process::id()));
         let mut o = std::fs::OpenOptions::new();
-        // a leftover from a crashed run with the same pid and number is replaced
-        o.write(true).create(true).truncate(true);
+        o.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        o.open(&p)
-            .and_then(|mut f| f.write_all(v.to_string().as_bytes()))
-            // lint-allow(flattened-error): the message is shown in the chat, which takes text
-            .map_err(|e| format!("request body {}: {e}", p.display()))?;
-        Ok(Body(p))
+        for _ in 0..1000 {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let p = dir.join(format!("noname-req-{}-{n}.json", std::process::id()));
+            let mut f = match o.open(&p) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("request body {}: {e}", p.display())),
+            };
+            let b = Body(p);
+            f.write_all(v.to_string().as_bytes())
+                // lint-allow(flattened-error): the message is shown in the chat, which takes text
+                .map_err(|e| format!("request body {}: {e}", b.0.display()))?;
+            return Ok(b);
+        }
+        Err(format!(
+            "request body: no free file name in {}",
+            dir.display()
+        ))
     }
 }
 
@@ -189,5 +205,22 @@ mod tests {
         }
         drop(b);
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn the_body_file_never_reuses_an_existing_file() {
+        let d = crate::scratch::Scratch::new("body");
+        let pid = std::process::id();
+        for n in 0..64 {
+            std::fs::write(d.join(format!("noname-req-{pid}-{n}.json")), "theirs").unwrap();
+        }
+        let b = Body::new_in(d.path(), &serde_json::json!({"k": 1})).unwrap();
+        assert_eq!(std::fs::read_to_string(&b.0).unwrap(), r#"{"k":1}"#);
+        for n in 0..64 {
+            let f = d.join(format!("noname-req-{pid}-{n}.json"));
+            if f != b.0 {
+                assert_eq!(std::fs::read_to_string(f).unwrap(), "theirs");
+            }
+        }
     }
 }
