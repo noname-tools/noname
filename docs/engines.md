@@ -279,7 +279,7 @@ The key can come from four places:
 
 Prefer `env:`, `cmd:` or `file:` over writing the key into the file. Leave `key` out for a server that needs none. If the key source is set but gives nothing, the tab does not show up.
 
-Put comments on their own line. A `#` after a value counts as part of the value.
+A `#` after a space ends the value, so `model = x # note` works. A `#` with no space before it, as in a URL, stays part of the value.
 
 Keys noname does not know are ignored, so a file keeps working when noname learns new ones.
 

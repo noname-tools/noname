@@ -98,7 +98,7 @@ During an update you may also see `update.lock` and a `dl-<number>` folder next 
 
 ## File formats
 
-The themes, engines and providers files share one rule: put a comment on its own line, starting with `#`. A `#` after a value on the same line counts as part of the value, so that value no longer works.
+The themes, engines and providers files share one rule: a line starting with `#` is a comment, and a `#` after a space ends the value, so a note can follow it on the same line.
 
 ### Themes
 
