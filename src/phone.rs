@@ -23,6 +23,26 @@ pub(crate) fn dir() -> PathBuf {
     PathBuf::from(b).join("slashphone")
 }
 
+pub(crate) fn available() -> bool {
+    static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *A.get_or_init(|| {
+        let cfg = std::env::var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|_| format!("{}/.config", crate::sys::home()));
+        set_up(
+            &dir(),
+            &[
+                PathBuf::from(cfg).join("systemd/user"),
+                PathBuf::from("/etc/systemd/user"),
+                PathBuf::from("/usr/lib/systemd/user"),
+            ],
+        )
+    })
+}
+
+fn set_up(shared: &std::path::Path, units: &[PathBuf]) -> bool {
+    shared.is_dir() || units.iter().any(|d| d.join("slashphone.service").exists())
+}
+
 fn me() -> String {
     std::process::id().to_string()
 }
@@ -116,6 +136,16 @@ fn take(d: &std::path::Path) -> Got {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_counts_as_set_up_only_with_its_folder_or_service() {
+        let d = crate::scratch::Scratch::new("phone-avail");
+        let units = vec![d.join("units")];
+        assert!(!set_up(&d.join("shared"), &units));
+        std::fs::create_dir_all(d.join("units")).unwrap();
+        std::fs::write(d.join("units/slashphone.service"), "").unwrap();
+        assert!(set_up(&d.join("shared"), &units));
+    }
 
     #[test]
     fn takes_oldest_and_moves_it() {

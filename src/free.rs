@@ -122,6 +122,24 @@ fn run(name: &str, env: &str, parse: fn(&str) -> Option<u64>) -> Option<u64> {
     parse(&String::from_utf8_lossy(&out.stdout))
 }
 
+fn installed(name: &str, env: &str) -> bool {
+    std::env::var_os(env).is_some()
+        || std::path::Path::new(&format!("{}/.local/bin/{name}", sys::home())).exists()
+        || sys::which(name).is_some()
+}
+
+/// Whether the `free-usage` command (or `NONAME_FREE_CMD`) is there, checked once per run.
+pub fn available() -> bool {
+    static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *A.get_or_init(|| installed("free-usage", "NONAME_FREE_CMD"))
+}
+
+/// Whether the `claude-usage` command (or `NONAME_CLAUDE_CMD`) is there, checked once per run.
+pub fn claude_available() -> bool {
+    static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *A.get_or_init(|| installed("claude-usage", "NONAME_CLAUDE_CMD"))
+}
+
 /// One read on a background thread; `None` on the channel means the command is missing or failed.
 pub fn fetch() -> Receiver<Option<u64>> {
     let (tx, rx) = channel();
