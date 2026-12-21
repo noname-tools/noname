@@ -3550,7 +3550,6 @@ impl App {
             }
             KeyCode::Char('t') if ct => self.stodo = !self.stodo,
             KeyCode::Char('a') if ct => self.cur = 0,
-            KeyCode::Char('e') if ct => self.cur = self.nch(),
             KeyCode::Char('u') if ct => {
                 let i = self.bi();
                 self.inp.drain(..i);
