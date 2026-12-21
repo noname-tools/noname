@@ -275,8 +275,10 @@ impl Vim {
             return Act::Pass;
         }
         let ch = match k.code {
-            K::Char('r') if ct && self.mode == Mode::Normal => {
-                b.undo(/* re = */ true);
+            K::Char('r') if ct => {
+                if self.mode == Mode::Normal {
+                    b.undo(/* re = */ true);
+                }
                 return Act::Done;
             }
             K::Char('d') if ct => {
@@ -748,6 +750,18 @@ mod tests {
                 a
             })
             .collect()
+    }
+
+    #[test]
+    fn ctrl_r_in_visual_mode_does_not_reach_the_editor() {
+        let (_s, mut b) = buf("abc\n");
+        let mut v = Vim::new();
+        for m in ["v", "V"] {
+            keys(&mut v, &mut b, m);
+            let a = v.key(&mut b, &Ke::new(K::Char('r'), M::CONTROL), 20);
+            assert_eq!(a, Act::Done, "{m}");
+            keys(&mut v, &mut b, "\x1b");
+        }
     }
 
     #[test]
