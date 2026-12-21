@@ -20,15 +20,37 @@ pub fn tmp_write(name: &str, b: &[u8]) -> Option<PathBuf> {
     Some(f)
 }
 
+/// Makes files that `o` creates readable by their owner only (Unix; nothing elsewhere).
+pub(crate) fn owner_only(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
+    o
+}
+
+/// Creates `d` and any missing parents; on Unix the new folders are readable by their owner only.
+pub(crate) fn private_dir(d: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(d)
+}
+
 pub(crate) fn save(p: impl AsRef<std::path::Path>, b: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let p = p.as_ref();
     let mut n = p.as_os_str().to_owned();
     n.push(format!(".{}.tmp", std::process::id()));
     let t = PathBuf::from(n);
-    let r = std::fs::File::create(&t)
-        .and_then(|mut f| f.write_all(b.as_ref()).and_then(|_| f.sync_all()))
-        .and_then(|_| std::fs::rename(&t, p));
+    let r = owner_only(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .open(&t)
+    .and_then(|mut f| f.write_all(b.as_ref()).and_then(|_| f.sync_all()))
+    .and_then(|_| std::fs::rename(&t, p));
     if r.is_err() {
         // lint-allow(drop-call-result): the write error in r is returned, a leftover temp file matters less
         let _ = std::fs::remove_file(&t);
@@ -92,20 +114,18 @@ pub fn log_panic_to(path: &std::path::Path, what: &str) {
     use std::io::Write;
     if let Some(d) = path.parent() {
         // lint-allow(drop-call-result): already panicking with nowhere to report, the open below fails the same way
-        let _ = std::fs::create_dir_all(d);
+        let _ = private_dir(d);
     }
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    if let Ok(mut f) = owner_only(std::fs::OpenOptions::new().create(true).append(true)).open(path)
     {
         let _ = writeln!(
             f,
-            "[unix {t}] noname {}\n{what}\n{}\n",
+            "[unix {t}] noname {}\n{}\n{}\n",
             env!("CARGO_PKG_VERSION"),
+            crate::text::defang(what),
             std::backtrace::Backtrace::force_capture()
         );
     }
@@ -1515,6 +1535,22 @@ mod tests {
         kill(0);
         kill(1);
         kill(-5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_and_folders_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::scratch::Scratch::new("save");
+        let sub = d.join("a/b");
+        private_dir(&sub).unwrap();
+        save(sub.join("c.txt"), b"x").unwrap();
+        let m = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m(&sub), 0o700);
+        assert_eq!(m(&sub.join("c.txt")), 0o600);
+        let log = d.join("p/panic.log");
+        log_panic_to(&log, "boom");
+        assert_eq!(m(&log), 0o600);
     }
 
     #[test]
