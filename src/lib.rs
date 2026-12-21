@@ -367,7 +367,7 @@ pub const MID_ALL: [(&str, &str); 13] = [
 /// Permission modes in the order Shift+Tab cycles them, as in Claude Code: manual (`default`), accept edits, plan, auto.
 /// Bypass comes last and only joins the cycle when the session started in it.
 pub const MODES: [&str; 5] = ["default", "accept edits", "plan", "auto", "bypass"];
-/// Slash commands of the mock engine as (name, description), for the command menu.
+/// Built-in slash commands as (name, description): the mock engine's list, and the command menu's list while a Claude session has not reported its own yet.
 pub const CMDS: [(&str, &str); 12] = [
     ("btw", "side question, main chat keeps going"),
     ("clear", "new session, empty context"),
