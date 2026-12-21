@@ -377,6 +377,11 @@ impl Acp {
             Some(old) => merge(old, tc),
             None => tc.clone(),
         };
+        if self.prompt.is_none() {
+            // a stopped turn asks no more questions
+            self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+            return vec![];
+        }
         let opts = p["options"].as_array().cloned().unwrap_or_default();
         let kind = sv(&t, "kind");
         let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
@@ -427,6 +432,10 @@ impl Acp {
             return vec![];
         }
         let kind = sv(u, "sessionUpdate");
+        if self.prompt.is_none() && kind != "available_commands_update" {
+            // the rest of a stopped turn: its blocks are already marked interrupted
+            return vec![];
+        }
         let text = || u["content"]["text"].as_str().unwrap_or("").to_string();
         match kind.as_str() {
             "agent_message_chunk" | "agent_thought_chunk" => {
@@ -696,7 +705,13 @@ impl Engine for Acp {
 
     fn ingest(&mut self, e: Value) -> Vec<Ev> {
         if e["_eof"] == true {
-            let busy = self.prompt.is_some() || self.queued.is_some() || !self.wait.is_empty();
+            // a stopped prompt that has not answered yet is no reason to report the exit
+            let busy = self.prompt.is_some()
+                || self.queued.is_some()
+                || self
+                    .wait
+                    .iter()
+                    .any(|(id, w)| *w != Want::Prompt || self.prompt == Some(*id));
             self.kill();
             return if busy {
                 self.fail(&format!("{} exited", self.name))
@@ -1099,6 +1114,45 @@ mod tests {
         assert_eq!(prompts(&s), 2);
         assert!(a.busy, "the stopped turn's answer must not end the new one");
         a.feed(json!({"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}}));
+        assert!(!a.busy);
+    }
+
+    #[test]
+    fn updates_of_a_stopped_turn_change_nothing() {
+        let (mut a, s) = agent(0);
+        ready(&mut a);
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "kind": "execute", "status": "in_progress",
+        }}}));
+        a.stop();
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+        }}}));
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": "m9", "content": {"type": "text", "text": "late words"},
+        }}}));
+        perm_id(&mut a, 9, "edit", "late");
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Tl(t) if t.st == St::Err))
+        );
+        assert!(
+            !a.bs
+                .iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("late words")))
+        );
+        assert!(a.ask.is_none());
+        assert_eq!(outcome(&s, 9), json!({"outcome": "cancelled"}));
+    }
+
+    #[test]
+    fn an_agent_exiting_after_a_stopped_turn_is_not_an_error() {
+        let (mut a, _s) = agent(0);
+        ready(&mut a);
+        a.stop();
+        let n = a.bs.len();
+        a.feed(json!({"_eof": true}));
+        assert_eq!(a.bs.len(), n, "an idle agent exiting says nothing");
         assert!(!a.busy);
     }
 
