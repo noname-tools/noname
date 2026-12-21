@@ -173,6 +173,16 @@ pub mod pal {
             .is_some_and(|x| x.eq_ignore_ascii_case("theme"))
     }
 
+    /// The text of theme file `p`, or `None` when it is unreadable or over 64 KB.
+    pub(crate) fn themefile(p: &std::path::Path) -> Option<String> {
+        // lint-allow(swallowed-error): a theme file that cannot be inspected is skipped like one that is not there
+        if std::fs::metadata(p).ok()?.len() > 64 << 10 {
+            eprintln!("noname: theme file {} is over 64 KB, skipped", p.display());
+            return None;
+        }
+        crate::readopt(p)
+    }
+
     fn user() -> Vec<Theme> {
         let Ok(rd) = std::fs::read_dir(dir()) else {
             return Vec::new();
@@ -185,7 +195,7 @@ pub mod pal {
                     return None;
                 }
                 let n = p.file_stem()?.to_str()?.to_lowercase();
-                Some((n, crate::readopt(&p)?))
+                Some((n, themefile(&p)?))
             })
             .collect();
         v.sort();
@@ -6398,6 +6408,15 @@ mod fix_tests {
         }
         setup(&mut Blank, &mut a, "empty+abc");
         assert!(a.bs.is_empty());
+    }
+
+    #[test]
+    fn oversized_theme_files_are_skipped() {
+        let d = scratch::Scratch::new("theme");
+        std::fs::write(d.join("a.theme"), "desc = x\n").unwrap();
+        std::fs::write(d.join("b.theme"), " ".repeat(70_000)).unwrap();
+        assert!(pal::themefile(&d.join("a.theme")).is_some());
+        assert!(pal::themefile(&d.join("b.theme")).is_none());
     }
 
     #[test]
