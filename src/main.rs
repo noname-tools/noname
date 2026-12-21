@@ -276,6 +276,27 @@ mod tests {
     }
 
     #[test]
+    fn esc_closes_the_slash_menu_without_stopping_the_turn() {
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        };
+        let mut a = App::new();
+        a.busy = true;
+        a.inp = "/mo".into();
+        a.cur = 3;
+        assert!(!menu(&a).is_empty());
+        assert!(v.key(&Ke::new(K::Esc, M::NONE), &mut a));
+        assert!(a.busy);
+        assert_eq!(a.inp, "/mo");
+        assert!(menu(&a).is_empty());
+        a.inp = "/m".into();
+        assert!(!menu(&a).is_empty());
+    }
+
+    #[test]
     fn line_numbers_split_off() {
         assert_eq!(noname::sys::split_line("a/b.rs:12"), ("a/b.rs", "12"));
         assert_eq!(noname::sys::split_line("a/b.rs:12:4"), ("a/b.rs", "12"));

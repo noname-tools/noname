@@ -111,7 +111,7 @@ When you clear the input with `esc` or `ctrl+c`, the text goes into your history
 | `up` / `down` | move the highlight |
 | `enter` | run the highlighted command |
 | `tab` or `right` | put the highlighted command in the input, with a space, so you can add arguments |
-| `esc` | clear the input, which closes the menu |
+| `esc` | close the menu; the input stays as it is |
 
 **File menu.** Type `@` and a few letters and matching files and folders show up.
 

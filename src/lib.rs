@@ -741,6 +741,8 @@ pub struct App {
     fqt: u64,
     /// The `@` query whose menu was dismissed with Esc, so it stays hidden.
     pub fhide: Option<String>,
+    /// Input text for which `esc` closed the slash-command menu; the menu stays hidden until the text changes.
+    pub mhide: Option<String>,
     /// Set when Ctrl+G asks to edit the input in an external editor.
     pub edit: bool,
     /// Slash command that only works in interactive Claude Code; the loop hands the terminal to it.
@@ -1076,6 +1078,7 @@ impl App {
             fq: None,
             fqt: 0,
             fhide: None,
+            mhide: None,
             edit: false,
             ext: None,
             retry: None,

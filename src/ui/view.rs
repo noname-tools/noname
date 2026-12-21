@@ -55,6 +55,10 @@ impl V for V1 {
                     a.submit();
                     return true;
                 }
+                K::Esc => {
+                    a.mhide = Some(a.inp.clone());
+                    return true;
+                }
                 _ => {}
             }
         }
