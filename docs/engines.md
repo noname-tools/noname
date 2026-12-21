@@ -177,7 +177,7 @@ ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`.
 | auto, bypass | everything is allowed |
 
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
-- **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise you get a new one.
+- **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** ACP cannot cut a session. noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
 
