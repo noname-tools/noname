@@ -11,6 +11,19 @@ use serde_json::{Value, json};
 use super::{Engine, Ev, Prompt, Reply, spawn_err};
 use crate::engine::claude;
 
+/// The most bytes the engine log holds before it starts over.
+const MAXLOG: u64 = 32 << 20;
+
+/// Opens the engine log for appending, readable by the owner only; a file already over the cap starts empty.
+fn openlog(p: &str) -> std::io::Result<std::fs::File> {
+    let f =
+        crate::sys::owner_only(std::fs::OpenOptions::new().create(true).append(true)).open(p)?;
+    if f.metadata()?.len() > MAXLOG {
+        f.set_len(0)?;
+    }
+    Ok(f)
+}
+
 /// The session state a CLI run needs to build its command line.
 pub(crate) struct Req<'a> {
     /// Session to continue, if one is known.
@@ -240,16 +253,34 @@ impl<P: Proto> Engine for Cli<P> {
             .ok()
             .filter(|x| !x.is_empty());
         thread::spawn(move || {
-            let mut lf = log.and_then(|p| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
-                    .ok()
-            });
+            let note = |t: String| {
+                // the receiver is gone only when the engine was dropped
+                let _ = tx.send(json!({"event": "_stderr", "text": t}));
+            };
+            let mut lf = None;
+            let mut logged = 0;
+            if let Some(p) = log {
+                match openlog(&p) {
+                    Ok(f) => lf = Some(f),
+                    Err(e) => note(format!("NONAME_ENGINE_LOG {p}: {e}")),
+                }
+            }
             for l in crate::sys::lines(out) {
+                if let Some(f) = &mut lf
+                    && logged > MAXLOG
+                {
+                    logged = 0;
+                    if let Err(e) = f.set_len(0) {
+                        note(format!("NONAME_ENGINE_LOG stopped: {e}"));
+                        lf = None;
+                    }
+                }
                 if let Some(f) = &mut lf {
-                    let _ = writeln!(f, "{l}");
+                    if let Err(e) = writeln!(f, "{l}") {
+                        note(format!("NONAME_ENGINE_LOG stopped: {e}"));
+                        lf = None;
+                    }
+                    logged += l.len() as u64 + 1;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(&l)
                     && tx.send(v).is_err()
@@ -391,6 +422,20 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    #[test]
+    fn engine_log_is_private_and_reports_open_errors() {
+        let d = crate::scratch::Scratch::new("elog");
+        let f = d.join("log.txt");
+        let l = openlog(f.to_str().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(l.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(l);
+        assert!(openlog(d.join("no/such/dir/log").to_str().unwrap()).is_err());
+    }
 
     /// A CLI that is never installed; it remembers the prompts it was asked to send.
     struct Fake(RefCell<Vec<String>>);
