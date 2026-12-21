@@ -253,13 +253,7 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     };
     crate::engine::claude::track_child(&ch);
     let pipe = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut r) = r {
-                let _ = r.read_to_string(&mut s);
-            }
-            s
-        })
+        std::thread::spawn(move || r.map(|r| drain(r, MAX)).unwrap_or_default())
     };
     let o = pipe(
         ch.stdout
@@ -328,6 +322,38 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
         ok,
         sum,
     }
+}
+
+/// Reads `r` to its end but keeps at most `max` bytes, so a command that prints without
+/// end cannot fill the memory. Bytes that are not UTF-8 are replaced, the rest of the output stays.
+fn drain(mut r: impl Read, max: usize) -> String {
+    let mut kept = Vec::new();
+    let mut cut = false;
+    let mut buf = [0u8; 8192];
+    let mut err = None;
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = max.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                cut |= n > room;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    let mut s = String::from_utf8_lossy(&kept).into_owned();
+    if cut {
+        s.push_str("\n[output cut]");
+    }
+    if let Some(e) = err {
+        s.push_str(&format!("\n[output unreadable: {e}]"));
+    }
+    s
 }
 
 /// Files under `root`, skipping version control and build folders.
@@ -519,6 +545,25 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(10));
         let o = bash(&json!({"command": "sleep 30"}), &AtomicBool::new(true));
         assert_eq!(o.sum, "interrupted");
+    }
+
+    #[test]
+    fn command_output_survives_bad_utf8_and_is_capped_while_read() {
+        let s = drain(&b"ok \xff done"[..], MAX);
+        assert_eq!(s, "ok \u{fffd} done");
+        let big = vec![b'x'; 100_000];
+        let s = drain(&big[..], 10);
+        assert_eq!(s, "xxxxxxxxxx\n[output cut]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_keeps_output_that_is_not_utf8() {
+        let o = bash(
+            &json!({"command": "printf 'a\\377b\\n'"}),
+            &AtomicBool::new(false),
+        );
+        assert!(o.ok && o.text.starts_with("a\u{fffd}b"), "{}", o.text);
     }
 
     #[test]
