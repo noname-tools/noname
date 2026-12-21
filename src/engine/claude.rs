@@ -3572,6 +3572,9 @@ impl App {
     }
 
     fn load(&mut self, sid: &str, cwd: &str) {
+        if !crate::sweep::valid(sid) {
+            return;
+        }
         // lint-allow(swallowed-error): a transcript that cannot be read leaves the chat as it is
         let Ok(f) = std::fs::read_to_string(format!("{}/{sid}.jsonl", pdir(cwd))) else {
             return;
@@ -3690,9 +3693,9 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default();
-        let par = std::fs::read_to_string(format!("{}/{sid}.jsonl", pdir(&cwd)))
-            // lint-allow(swallowed-error): an unreadable transcript aborts the rewind with a toast below
-            .ok()
+        let par = crate::sweep::valid(&sid)
+            .then(|| std::fs::read_to_string(format!("{}/{sid}.jsonl", pdir(&cwd))))
+            .and_then(Result::ok)
             .and_then(|f| {
                 f.lines()
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())

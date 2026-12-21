@@ -118,7 +118,7 @@ fn base() -> PathBuf {
 
 /// A session id as Claude writes it (hex and dashes). Anything else is refused, so an odd id can
 /// never point outside the session's own files.
-fn valid(sid: &str) -> bool {
+pub(crate) fn valid(sid: &str) -> bool {
     sid.len() >= 8 && sid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
@@ -266,6 +266,21 @@ mod tests {
     use super::*;
 
     const SID: &str = "0123abcd-0000-4000-8000-00000000beef";
+
+    #[test]
+    fn odd_ids_are_not_valid() {
+        assert!(valid(SID));
+        for s in [
+            "",
+            "x",
+            "../../etc/passwd",
+            "0123abcd/../x",
+            "0123abcd\u{20ac}0",
+            "abc",
+        ] {
+            assert!(!valid(s), "{s}");
+        }
+    }
 
     fn tree() -> crate::scratch::Scratch {
         let b = crate::scratch::Scratch::new("sweep");
