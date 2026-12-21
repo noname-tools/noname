@@ -2109,7 +2109,8 @@ impl App {
     pub(crate) fn lcmd(&mut self, r: &str) {
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
         match c {
-            "btw" if !arg.trim().is_empty() => self.lbtw(arg.trim()),
+            "btw" if arg.trim().is_empty() => self.toast("/btw needs a question"),
+            "btw" => self.lbtw(arg.trim()),
             #[cfg(unix)]
             "codemode" => self.lcode(arg),
             "clear" | "new" => {
@@ -4143,6 +4144,14 @@ mod queue_tests {
         }));
         a.w0 = 0.0;
         (a, cat)
+    }
+
+    #[test]
+    fn btw_without_a_question_is_not_sent() {
+        let (mut a, _c) = fake();
+        a.lcmd("btw");
+        assert!(a.btw.is_none());
+        assert!(a.toast.as_ref().is_some_and(|t| t.0.contains("/btw")));
     }
 
     #[test]
