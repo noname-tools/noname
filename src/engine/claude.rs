@@ -1938,6 +1938,8 @@ impl App {
             ));
         }
         v.push(("noname".into(), "noname settings".into()));
+        v.retain(|x| x.0 != "code");
+        v.push(("code".into(), "open the code editor".into()));
         if cfg!(unix) && self.claude() {
             v.push((
                 "codemode".into(),
