@@ -131,8 +131,8 @@ Panels open above the input. In all of them `up` and `down` move the highlight a
 
 | Key | What it does |
 |---|---|
-| `enter`, `right` or `space` | change the row: toggle it, step it forward, or open its picker |
-| `left` | step the row back (default effort, profile at start, layout rows, opacity), or set the default engine back to claude |
+| `enter`, `right` or `space` | change the row: toggle it, step it forward, or open its picker; `right` makes the opacity more solid |
+| `left` | step the row back (default effort, profile at start, layout rows), make the opacity more see-through, or set the default engine back to claude |
 
 See [settings.md](settings.md) for the rows.
 

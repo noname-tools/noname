@@ -40,7 +40,7 @@ The `model` file holds the engine and the model, separated by a space. Going bac
 |---|---|---|---|---|
 | theme | The colour theme. `enter` opens the theme picker. | `default`, `dracula`, `tokyo-night`, `mocha`, `sunflower`, and your own themes | `default` | `theme` |
 | background | The animated background. `enter` opens the background picker. | `off` and every background that is built in or installed | `off` | `background` |
-| opacity | How see-through the terminal window is. `enter` or `right` makes it more see-through, `left` more solid. After 30% it wraps back to 100%. | 100% to 30% in steps of 10 | 100% | `opacity` |
+| opacity | How see-through the terminal window is. `right` makes it more solid and `left` more see-through. `enter` steps it more see-through and wraps from 30% back to 100%. | 100% to 30% in steps of 10 | 100% | `opacity` |
 
 The environment variable `NONAME_THEME` picks a theme over the saved one. Opacity works in kitty, Alacritty, Ptyxis and GNOME Terminal. In other terminals the row reads "set it in your terminal". At 100% noname leaves the terminal's own opacity alone. See [looks.md](looks.md).
 
