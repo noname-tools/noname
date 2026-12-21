@@ -49,10 +49,17 @@ Scoop
 scoop bucket add noname https://github.com/noname-tools/scoop-noname && scoop install noname
 ```
 
+npm
+
+```sh
+npm install -g @nettersilver/noname
+```
+
 Cargo
 
 ```sh
-cargo install noname
+cargo binstall noname   # prebuilt binary
+cargo install noname    # build from source
 ```
 
 `.deb`, `.rpm` and plain binaries are on the [releases page](https://github.com/noname-tools/noname/releases/latest). There is also a Docker image: `ghcr.io/noname-tools/noname`.
