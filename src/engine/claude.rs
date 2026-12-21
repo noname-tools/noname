@@ -755,20 +755,11 @@ fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
             "--include-hook-events",
         ])
         .args(args)
-        .args(
-            if resumes(args)
-                && !args
-                    .iter()
-                    .any(|x| x == "--settings" || x.starts_with("--settings="))
-            {
-                vec![
-                    "--settings".to_string(),
-                    json!({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}}).to_string(),
-                ]
-            } else {
-                vec![]
-            },
-        )
+        .args(cm_settings(
+            codemode() && resumes(args),
+            args.iter()
+                .any(|x| x == "--settings" || x.starts_with("--settings=")),
+        ))
         .env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1")
         .envs_remove_list()
         .env("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "true")
@@ -826,6 +817,17 @@ fn fval(args: &[String], ns: &[&str]) -> Option<String> {
         }
     }
     r
+}
+
+fn cm_settings(on: bool, has_settings: bool) -> Vec<String> {
+    if on && !has_settings {
+        vec![
+            "--settings".to_string(),
+            json!({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}}).to_string(),
+        ]
+    } else {
+        vec![]
+    }
 }
 
 fn resumes(args: &[String]) -> bool {
@@ -2335,10 +2337,7 @@ impl App {
         ]);
         if !sid.is_empty() {
             c.args(["--resume", &sid, "--fork-session"]);
-            c.args([
-                "--settings".to_string(),
-                json!({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}}).to_string(),
-            ]);
+            c.args(cm_settings(codemode(), /* has_settings = */ false));
         }
         c.arg(format!(
             "Side question, answer briefly in 1-3 sentences without tools: {q}"
@@ -3935,6 +3934,15 @@ mod model_tests {
 #[cfg(test)]
 mod arg_tests {
     use super::*;
+
+    #[test]
+    fn code_mode_env_follows_the_setting() {
+        assert!(cm_settings(false, false).is_empty());
+        assert!(cm_settings(true, true).is_empty());
+        let v = cm_settings(true, false);
+        assert_eq!(v[0], "--settings");
+        assert!(v[1].contains("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"));
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
