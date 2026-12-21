@@ -481,6 +481,7 @@ impl App {
         }
         self.busy = true;
         self.sb = None;
+        self.retry = None;
         let imgs: Vec<(&'static str, Vec<u8>)> = self
             .content(&s)
             .unwrap_or_default()
@@ -989,6 +990,7 @@ impl App {
             Ev::Done => {
                 self.busy = false;
                 self.sb = None;
+                self.retry = None;
                 if let Some((tb, w0)) = self.tq.take() {
                     self.tb = tb;
                     self.w0 = w0;
@@ -1187,5 +1189,18 @@ mod tests {
         a.apply(Ev::Done);
         assert!(!a.busy);
         assert!(matches!(&a.bs[0], B::Tl(t) if t.st == St::Ok));
+    }
+
+    #[test]
+    fn retry_notice_ends_with_the_turn() {
+        let mut a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
+        a.busy = true;
+        a.apply(Ev::Retry {
+            why: "overloaded  ·  attempt 10/10".into(),
+            ms: 0,
+        });
+        assert!(a.retry.is_some());
+        a.apply(Ev::Done);
+        assert!(a.retry.is_none());
     }
 }
