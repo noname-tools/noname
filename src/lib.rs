@@ -6645,4 +6645,9 @@ mod audit_fix_tests {
         assert!(!pal::is_theme(std::path::Path::new("a.themes")));
         assert!(!pal::is_theme(std::path::Path::new("theme")));
     }
+
+    #[test]
+    fn the_command_menu_offers_code() {
+        assert!(App::new().cmds().iter().any(|c| c.0 == "code"));
+    }
 }
