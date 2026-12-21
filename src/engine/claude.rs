@@ -2126,7 +2126,11 @@ impl App {
             "clear" | "new" => {
                 let args: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
                 let old = self.session_id();
-                if let Ok(mut n) = App::live(args) {
+                let n = App::live(args);
+                if let Err(e) = &n {
+                    self.bs.push(B::Sys(format!("clear failed: {e}")));
+                }
+                if let Ok(mut n) = n {
                     n.tc = self.t;
                     n.t = self.t;
                     n.hist = std::mem::take(&mut self.hist);
