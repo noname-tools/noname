@@ -167,6 +167,12 @@ pub mod pal {
         }
     }
 
+    pub(crate) fn is_theme(p: &std::path::Path) -> bool {
+        p.extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| x.eq_ignore_ascii_case("theme"))
+    }
+
     fn user() -> Vec<Theme> {
         let Ok(rd) = std::fs::read_dir(dir()) else {
             return Vec::new();
@@ -175,7 +181,7 @@ pub mod pal {
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                if p.extension()?.to_str()? != "theme" {
+                if !is_theme(&p) {
                     return None;
                 }
                 let n = p.file_stem()?.to_str()?.to_lowercase();
@@ -6587,5 +6593,14 @@ mod audit_fix_tests {
         a.copied("abc".into(), false);
         assert_eq!(a.clip, "abc");
         assert!(a.toast.as_ref().is_some_and(|t| t.0.contains("no wl-copy")));
+    }
+
+    #[test]
+    fn theme_files_match_their_extension_in_any_case() {
+        for f in ["a.theme", "Foo.THEME", "b.Theme"] {
+            assert!(pal::is_theme(std::path::Path::new(f)), "{f}");
+        }
+        assert!(!pal::is_theme(std::path::Path::new("a.themes")));
+        assert!(!pal::is_theme(std::path::Path::new("theme")));
     }
 }
