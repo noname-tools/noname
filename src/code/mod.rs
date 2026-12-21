@@ -434,14 +434,12 @@ impl Code {
             all["roots"] = serde_json::json!({});
         }
         all["roots"][self.tree.root.to_string_lossy().as_ref()] = snap["view"].clone();
-        let tmp = format!("{f}.tmp");
         let dir = Path::new(&f)
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let res = std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(&tmp, all.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, &f));
+        let res =
+            crate::sys::private_dir(&dir).and_then(|()| crate::sys::save(&f, all.to_string()));
         if let Err(e) = res {
             self.say(format!("tabs not saved: {e}"));
         }
