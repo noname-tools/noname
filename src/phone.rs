@@ -105,6 +105,9 @@ impl Ph {
     }
 }
 
+/// The most bytes read from one phone text file.
+const MAXTEXT: u64 = 64 << 10;
+
 /// Oldest `.txt` in `text/`, claimed by renaming it into `done/` so no other window gets it too.
 fn take(d: &std::path::Path) -> Got {
     let Ok(rd) = std::fs::read_dir(d.join("text")) else {
@@ -121,11 +124,17 @@ fn take(d: &std::path::Path) -> Got {
         if std::fs::rename(&p, &to).is_err() {
             continue;
         }
-        let t = std::fs::read_to_string(&to).unwrap_or_else(|e| {
+        let mut t = String::new();
+        if let Err(e) = std::fs::File::open(&to).and_then(|f| {
+            std::io::Read::read_to_string(&mut std::io::Read::take(f, MAXTEXT), &mut t)
+        }) {
             eprintln!("noname: cannot read {}: {e}", to.display());
-            String::new()
-        });
-        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        let t = t
+            .split_whitespace()
+            .map(crate::text::untitled)
+            .collect::<Vec<_>>()
+            .join(" ");
         if !t.is_empty() {
             return Got::Text(t);
         }
@@ -145,6 +154,21 @@ mod tests {
         std::fs::create_dir_all(d.join("units")).unwrap();
         std::fs::write(d.join("units/slashphone.service"), "").unwrap();
         assert!(set_up(&d.join("shared"), &units));
+    }
+
+    #[test]
+    fn text_is_capped_and_loses_escapes() {
+        let d = crate::scratch::Scratch::new("phone-esc");
+        std::fs::create_dir_all(d.join("text")).unwrap();
+        std::fs::create_dir_all(d.join("done")).unwrap();
+        let big = format!("a\x1b]52;c;QQ==\x07b {}", "x".repeat(200_000));
+        std::fs::write(d.join("text/1.txt"), big).unwrap();
+        let Got::Text(t) = take(d.path()) else {
+            panic!("text expected");
+        };
+        assert!(t.starts_with("a]52;c;QQ==b "));
+        assert!(t.len() <= MAXTEXT as usize);
+        assert!(!t.chars().any(char::is_control));
     }
 
     #[test]

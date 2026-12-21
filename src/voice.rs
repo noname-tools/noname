@@ -438,6 +438,7 @@ fn run(m: &Model, w: &Path) -> Result<String, String> {
 /// Joins the lines of a transcript and drops whisper's `[BLANK_AUDIO]`-style tags.
 fn clean(s: &str) -> String {
     s.split_whitespace()
+        .map(crate::text::untitled)
         .filter(|w| !(w.starts_with('[') && w.ends_with(']')))
         .collect::<Vec<_>>()
         .join(" ")
