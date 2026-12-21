@@ -286,14 +286,15 @@ pub(crate) fn skill_text(s: &[(String, String, std::path::PathBuf)]) -> String {
 /// Picks an engine by name: `native`, one of the CLIs noname drives, `acp:AGENT`, or an engine
 /// the user added as a file.
 pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
+    let cli_args = |args| reg::with_model(reg::file_text(n).as_deref(), args);
     Some(match n {
         "native" => Box::new(native::Native::new(args)),
-        "codex" => Box::new(cli::Cli::new(codex::Codex, args)),
-        "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), args)),
-        "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), args)),
+        "codex" => Box::new(cli::Cli::new(codex::Codex, cli_args(args))),
+        "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), cli_args(args))),
+        "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), cli_args(args))),
         _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
         _ => match reg::get(n)?.kind {
-            reg::Kind::Cli(c) if c != n => return by_name(&c, args),
+            reg::Kind::Cli(c) if c != n => return by_name(&c, cli_args(args)),
             reg::Kind::Acp(_) => Box::new(acp::Acp::new(n, args)),
             reg::Kind::Api(_) => Box::new(native::Native::new(args)),
             reg::Kind::Cli(_) => return None,

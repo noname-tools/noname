@@ -290,6 +290,8 @@ url   = http://box:11434/v1
 model = llama4
 ```
 
+The same works for the CLIs. A file named `codex`, `opencode` or `agy` with `model = NAME` starts that engine on this model when you don't pick one. A second name made with `cli = codex` takes its own `model` line first.
+
 The older `~/.config/noname/providers/` folder still works for APIs. When both folders have a file of the same name, the one in `engines/` wins.
 
 More about noname's config files in [config.md](config.md).
