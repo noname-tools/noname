@@ -3573,6 +3573,15 @@ impl App {
                     l.pq.clear();
                 }
                 self.lgone("stopped: the Claude session ended");
+                for b in self.bs.iter_mut() {
+                    if let B::Tl(t) = b
+                        && t.st == St::Run
+                    {
+                        t.st = St::Err;
+                        t.t1 = self.t;
+                        t.sum = "interrupted".into();
+                    }
+                }
                 if let Some(i) = self.ask.take()
                     && let Some(B::Ask(a)) = self.bs.get_mut(i)
                 {
@@ -4195,6 +4204,20 @@ mod queue_tests {
         assert_eq!((a.h5.round(), a.d7.round()), (21.0, 69.0));
         a.ev(json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "seven_day", "utilization": 0.5}}));
         assert_eq!((a.h5.round(), a.d7.round()), (21.0, 50.0));
+    }
+
+    #[test]
+    fn running_tools_stop_when_claude_exits() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.t = 5;
+        a.ev(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 9"}}]}}));
+        a.t = 9;
+        a.ev(json!({"type": "_eof"}));
+        let Some(B::Tl(t)) = a.bs.first() else {
+            panic!("the tool call is the first block")
+        };
+        assert_eq!((t.st, t.t1, t.sum.as_str()), (St::Err, 9, "interrupted"));
     }
 
     #[test]
