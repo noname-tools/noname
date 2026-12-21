@@ -445,15 +445,40 @@ fn put(nb: &Path, me: &Path, tmp: &Path) -> std::io::Result<()> {
     r
 }
 
+/// Whether version `a` is newer than `b` in semver order: the numbers decide first, and a pre-release (`0.4.0-rc1`) comes before the same version without a suffix.
 fn newer(a: &str, b: &str) -> bool {
+    use std::cmp::Ordering;
     let p = |s: &str| {
-        s.trim_start_matches('v')
-            .split(['.', '-'])
+        let s = s.trim_start_matches('v');
+        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p)));
+        let n = core
+            .split('.')
             // lint-allow(result-to-default): a part of a tag that is not a number sorts as 0
             .map(|x| x.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (n, pre.map(|p| p.split('.').map(str::to_string).collect::<Vec<_>>()))
     };
-    p(a) > p(b)
+    // semver: numeric identifiers compare as numbers and sort before alphanumeric ones
+    let ident = |x: &str, y: &str| match (x.parse::<u64>(), y.parse::<u64>()) {
+        (Ok(i), Ok(j)) => i.cmp(&j),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => x.cmp(y),
+    };
+    let ((na, pa), (nb, pb)) = (p(a), p(b));
+    let o = na.cmp(&nb).then_with(|| match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => x
+            .iter()
+            .zip(&y)
+            .map(|(i, j)| ident(i, j))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
+    });
+    o == Ordering::Greater
 }
 
 fn release(t: Track) -> Up {
@@ -652,6 +677,20 @@ mod tests {
         assert!(!stable("0.3.21"));
         assert!(!stable("v0.3.10"));
         assert!(!stable("0.4.0-rc1"));
+    }
+
+    #[test]
+    fn a_pre_release_is_older_than_its_release() {
+        assert!(newer("0.4.0", "0.4.0-rc1"));
+        assert!(!newer("0.4.0-rc1", "0.4.0"));
+        assert!(newer("v0.4.1", "0.4.0"));
+        assert!(newer("0.4.0-rc.2", "0.4.0-rc.1"));
+        assert!(newer("0.4.0-rc.10", "0.4.0-rc.2"));
+        assert!(newer("0.4.0-rc.1", "0.4.0-rc"));
+        assert!(newer("0.4.0-beta", "0.4.0-alpha"));
+        assert!(newer("0.4.0-rc1", "0.3.21"));
+        assert!(!newer("0.4.0", "v0.4.0"));
+        assert!(!newer("0.4.0+b2", "0.4.0+b1"));
     }
 
     #[test]
