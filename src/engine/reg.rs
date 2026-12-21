@@ -77,6 +77,16 @@ pub(crate) fn parse(name: &str, src: &str) -> Option<Kind> {
     }
 }
 
+/// The API engine of that name, the file extending the built-in one. An `acp` line in the file
+/// is for the ACP agent of that name and leaves the API alone.
+fn api_of(name: &str, src: Option<&str>) -> Option<Kind> {
+    match (src, prov::builtin(name)) {
+        (Some(src), b @ Some(_)) => Some(Kind::Api(prov::parse(name, src, b))),
+        (Some(src), None) => parse(name, src).filter(|k| matches!(k, Kind::Api(_))),
+        (None, b) => b.map(Kind::Api),
+    }
+}
+
 /// The text of every engine file, as (name, text), sorted by name.
 fn files() -> Vec<(String, String)> {
     let mut v = vec![];
@@ -145,11 +155,8 @@ pub(crate) fn all() -> Vec<Eng> {
         );
     }
     for n in prov::names() {
-        let k = match file(&n) {
-            Some(src) => parse(&n, &src),
-            None => prov::builtin(&n).map(Kind::Api),
-        };
-        add(n, k.filter(|k| matches!(k, Kind::Api(_))));
+        let k = api_of(&n, file(&n).as_deref());
+        add(n, k);
     }
     for (n, c) in ACPS {
         add(
@@ -320,6 +327,16 @@ mod tests {
         assert_eq!(a, ["--model", "y"]);
         assert!(with_model(Some("# nothing\n"), vec![]).is_empty());
         assert!(with_model(None, vec![]).is_empty());
+    }
+
+    #[test]
+    fn an_acp_line_in_a_built_in_api_file_keeps_the_api_tab() {
+        let Some(Kind::Api(p)) = api_of("gemini", Some("acp = my-gemini --acp\nmodel = m\n"))
+        else {
+            panic!("the api tab is gone");
+        };
+        assert_eq!(p.model, "m");
+        assert!(api_of("mine", Some("acp = a --acp\n")).is_none());
     }
 
     #[test]
