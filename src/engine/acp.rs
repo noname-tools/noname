@@ -74,7 +74,7 @@ impl Acp {
             Some(c) => (n.to_string(), c),
             None => ("acp".to_string(), n.to_string()),
         };
-        let mut cmd: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let mut cmd = words(&line);
         cmd.extend(args);
         Acp {
             name,
@@ -533,6 +533,43 @@ impl Drop for Acp {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// The words of the command line `line`, split at whitespace outside quotes. Single and double
+/// quotes group words; inside double quotes `\"` and `\\` stand for `"` and `\`. Other
+/// backslashes are kept, so Windows paths need no escaping.
+fn words(line: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut w = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut cs = line.chars().peekable();
+    while let Some(c) = cs.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut w));
+                    started = false;
+                }
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') if matches!(cs.peek(), Some('"' | '\\')) => {
+                w.extend(cs.next());
+            }
+            (_, c) => {
+                w.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(w);
+    }
+    out
 }
 
 /// `old` with the fields of the update `new` laid over it.
@@ -1233,5 +1270,23 @@ mod tests {
             (e.name.as_str(), e.cmd.join(" ").as_str()),
             ("acp", "my-agent --stdio")
         );
+    }
+
+    #[test]
+    fn command_lines_keep_quoted_words_together() {
+        assert_eq!(
+            words(r#"  "/opt/My Agent/bin" --name 'a b' -x"y z" "say \"hi\"" C:\a\b ''  "#),
+            [
+                "/opt/My Agent/bin",
+                "--name",
+                "a b",
+                "-xy z",
+                r#"say "hi""#,
+                r"C:\a\b",
+                ""
+            ]
+        );
+        let e = Acp::new(r#""my agent" --stdio"#, vec![]);
+        assert_eq!(e.cmd, ["my agent", "--stdio"]);
     }
 }
