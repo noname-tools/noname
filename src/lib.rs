@@ -228,13 +228,13 @@ pub mod pal {
     }
     /// Selects the theme named in `NONAME_THEME` or in the saved theme file, if there is one.
     pub fn load() {
-        if let Some(i) = std::env::var("NONAME_THEME")
-            .ok()
-            .or_else(|| crate::readopt(file()))
-            .and_then(|x| find(&x))
-        {
+        if let Some(i) = pick(std::env::var("NONAME_THEME").ok(), crate::readopt(file())) {
             set(i);
         }
+    }
+    pub(crate) fn pick(env: Option<String>, saved: Option<String>) -> Option<usize> {
+        env.and_then(|x| find(&x))
+            .or_else(|| saved.and_then(|x| find(&x)))
     }
     /// Saves the active theme's name to the theme file.
     pub fn save() {
@@ -6538,5 +6538,18 @@ mod audit_fix_tests {
         assert!(!a.saves());
         a.solo = true;
         assert!(a.saves());
+    }
+
+    #[test]
+    fn a_bad_theme_variable_falls_back_to_the_saved_theme() {
+        let saved = Some("dracula".to_string());
+        let dracula = pal::pick(None, saved.clone());
+        assert!(dracula.is_some());
+        assert_eq!(pal::pick(Some(String::new()), saved.clone()), dracula);
+        assert_eq!(pal::pick(Some("nope".into()), saved), dracula);
+        assert_eq!(
+            pal::pick(Some("mocha".into()), None),
+            pal::pick(None, Some("mocha".into()))
+        );
     }
 }

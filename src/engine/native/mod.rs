@@ -138,12 +138,16 @@ fn cwd() -> String {
 
 /// The saved model, from `NONAME_MODEL` or the `native-model` file.
 fn saved_model() -> Option<String> {
-    std::env::var("NONAME_MODEL")
-        .ok()
+    first_set(
+        std::env::var("NONAME_MODEL").ok(),
         // lint-allow(swallowed-error): no readable model file means no saved model, the caller picks the default
-        .or_else(|| std::fs::read_to_string(crate::sys::cfgfile("native-model")).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        std::fs::read_to_string(crate::sys::cfgfile("native-model")).ok(),
+    )
+}
+
+fn first_set(env: Option<String>, file: Option<String>) -> Option<String> {
+    let set = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    env.and_then(set).or_else(|| file.and_then(set))
 }
 
 /// Reads a session file: (working folder, model, messages).
@@ -899,6 +903,17 @@ impl Engine for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_model_variable_falls_back_to_the_saved_model() {
+        let f = Some("gpt-x\n".to_string());
+        assert_eq!(
+            first_set(Some(String::new()), f.clone()),
+            Some("gpt-x".into())
+        );
+        assert_eq!(first_set(Some(" m ".into()), f), Some("m".into()));
+        assert_eq!(first_set(None, Some("  ".into())), None);
+    }
 
     #[test]
     fn a_rewind_cuts_before_the_first_dropped_user_message() {
