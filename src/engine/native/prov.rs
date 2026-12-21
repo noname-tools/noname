@@ -205,6 +205,16 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
             .output()
             // lint-allow(flattened-error): the message is shown in the chat, which takes text
             .map_err(|e| format!("{}: key command failed: {e}", p.name))?;
+        if !o.status.success() {
+            let er = String::from_utf8_lossy(&o.stderr);
+            let why = er.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+            return Err(format!(
+                "{}: key command failed ({}) {}",
+                p.name,
+                o.status,
+                why.trim()
+            ));
+        }
         String::from_utf8_lossy(&o.stdout).into_owned()
     } else if let Some(f) = k.strip_prefix("file:") {
         // lint-allow(flattened-error): the message is shown in the chat, which takes text
@@ -267,5 +277,19 @@ mod tests {
         assert!(key(&p).unwrap_err().contains("NONAME_TEST_SURELY_UNSET"));
         p.key = "literal".into();
         assert_eq!(key(&p).unwrap(), "literal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_key_command_is_an_error() {
+        let mut p = builtin("ollama").unwrap();
+        p.key = "cmd:echo k".into();
+        assert_eq!(key(&p).unwrap(), "k");
+        p.key = "cmd:echo partial; echo locked >&2; exit 3".into();
+        let e = key(&p).unwrap_err();
+        assert!(
+            e.contains("key command failed") && e.contains("locked"),
+            "{e}"
+        );
     }
 }
