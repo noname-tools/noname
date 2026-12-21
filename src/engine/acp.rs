@@ -348,7 +348,18 @@ impl Acp {
                 match sv(r, "stopReason").as_str() {
                     "refusal" => v.push(Ev::Reply(format!("**{}:** refused", self.name))),
                     "cancelled" => {}
-                    _ => {
+                    why => {
+                        let cut = match why {
+                            "max_tokens" => "the token limit",
+                            "max_turn_requests" => "the request limit for one turn",
+                            _ => "",
+                        };
+                        if !cut.is_empty() {
+                            v.push(Ev::Reply(format!(
+                                "**{}:** stopped early, it reached {cut}",
+                                self.name
+                            )));
+                        }
                         let u = &r["usage"];
                         let tok = u["totalTokens"].as_u64().unwrap_or_else(|| {
                             u["inputTokens"].as_u64().unwrap_or(0)
@@ -1154,6 +1165,24 @@ mod tests {
         a.feed(json!({"_eof": true}));
         assert_eq!(a.bs.len(), n, "an idle agent exiting says nothing");
         assert!(!a.busy);
+    }
+
+    #[test]
+    fn a_turn_cut_short_by_a_limit_says_so() {
+        for (why, says) in [
+            ("max_tokens", "token limit"),
+            ("max_turn_requests", "request limit"),
+        ] {
+            let (mut a, _s) = agent(0);
+            ready(&mut a);
+            a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": why}}));
+            assert!(!a.busy);
+            assert!(
+                a.bs.iter()
+                    .any(|b| matches!(b, B::T(t) if t.contains(says))),
+                "{why}"
+            );
+        }
     }
 
     #[test]
