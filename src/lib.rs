@@ -1475,6 +1475,23 @@ impl App {
         self.q.extend(sc);
     }
 
+    fn copied(&mut self, t: String, sys: bool) {
+        let n = t.chars().count();
+        self.clip = t;
+        self.toast(if sys {
+            format!("copied {n} chars")
+        } else {
+            format!(
+                "copied {n} chars · no wl-copy/xclip{}",
+                if rclick() {
+                    ", right-click pastes here"
+                } else {
+                    ""
+                }
+            )
+        });
+    }
+
     fn saves(&self) -> bool {
         self.en.is_some() || self.solo
     }
@@ -4288,21 +4305,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                                 if t.trim().is_empty() {
                                     a.csel = None;
                                 } else {
-                                    let n = t.chars().count();
                                     let sys = copy(&t);
-                                    a.clip = t;
-                                    a.toast(if sys {
-                                        format!("copied {n} chars")
-                                    } else {
-                                        format!(
-                                            "copied {n} chars · no wl-copy/xclip{}",
-                                            if rclick() {
-                                                ", right-click pastes here"
-                                            } else {
-                                                ""
-                                            }
-                                        )
-                                    });
+                                    a.copied(t, sys);
                                 }
                             }
                         } else {
@@ -4321,8 +4325,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                                     if t.trim().is_empty() {
                                         a.msel = None;
                                     } else {
-                                        copy(&t);
-                                        a.toast("copied");
+                                        let sys = copy(&t);
+                                        a.copied(t, sys);
                                     }
                                 }
                                 None => {}
@@ -6576,5 +6580,13 @@ mod audit_fix_tests {
             "https://a.example/v1#x"
         );
         assert_eq!(pal::parse("t", "desc = calm # mine").desc, "calm");
+    }
+
+    #[test]
+    fn a_mouse_copy_keeps_the_text_and_says_when_no_tool_took_it() {
+        let mut a = App::new();
+        a.copied("abc".into(), false);
+        assert_eq!(a.clip, "abc");
+        assert!(a.toast.as_ref().is_some_and(|t| t.0.contains("no wl-copy")));
     }
 }
