@@ -150,6 +150,40 @@ fn first_set(env: Option<String>, file: Option<String>) -> Option<String> {
     env.and_then(set).or_else(|| file.and_then(set))
 }
 
+/// Adds a result for every tool call in `hist` that has none, so a turn stopped during a tool
+/// or a permission question leaves a history that providers still accept.
+fn close_calls(hist: &mut Vec<Value>) {
+    let mut i = 0;
+    while i < hist.len() {
+        let mut open: Vec<(Value, Value)> = if hist[i]["role"] == "assistant" {
+            hist[i]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| (c["id"].clone(), c["function"]["name"].clone()))
+                .collect()
+        } else {
+            vec![]
+        };
+        i += 1;
+        if open.is_empty() {
+            continue;
+        }
+        while i < hist.len() && hist[i]["role"] == "tool" {
+            let id = &hist[i]["tool_call_id"];
+            open.retain(|(c, _)| c != id);
+            i += 1;
+        }
+        for (id, name) in open {
+            hist.insert(
+                i,
+                json!({"role": "tool", "tool_call_id": id, "name": name, "content": "error: interrupted by the user"}),
+            );
+            i += 1;
+        }
+    }
+}
+
 /// Reads a session file: (working folder, model, messages).
 fn load(p: &std::path::Path) -> Option<(String, String, Vec<Value>)> {
     // lint-allow(swallowed-error): the callers report a missing session themselves or skip the file
@@ -256,6 +290,12 @@ fn agent_names() -> Vec<String> {
     v
 }
 
+/// Whether `x` from an agent's `tools:` line names native tool `n`. Case does not matter, so
+/// Claude Code names like `Read` or `Bash(git:*)` select `read` and `bash`.
+fn tool_is(x: &str, n: &str) -> bool {
+    x.split('(').next().unwrap_or(x).eq_ignore_ascii_case(n)
+}
+
 /// The tool definitions an agent may use.
 fn defs_for(a: Option<&Agent>) -> Value {
     let all = tools::defs();
@@ -267,7 +307,7 @@ fn defs_for(a: Option<&Agent>) -> Value {
                 .filter(|t| {
                     t["function"]["name"]
                         .as_str()
-                        .is_some_and(|n| a.tools.iter().any(|x| x == n))
+                        .is_some_and(|n| a.tools.iter().any(|x| tool_is(x, n)))
                 })
                 .cloned()
                 .collect(),
@@ -422,11 +462,14 @@ impl Turn {
             if self.stopped() {
                 break;
             }
-            if let Err(e) = r {
-                self.ev(Ev::Reply(format!("**native:** {}", one(&e, 200))));
-                break;
-            }
-            st.end();
+            let status = match r {
+                Ok(s) => s,
+                Err(e) => {
+                    self.ev(Ev::Reply(format!("**native:** {}", one(&e, 200))));
+                    break;
+                }
+            };
+            st.end(status);
             if let Some(e) = &st.err {
                 self.ev(Ev::Reply(format!("**{}:** {}", p.name, one(e, 300))));
                 break;
@@ -576,13 +619,53 @@ impl Native {
 
     /// Copies the running turn's history into the session.
     fn take_hist(&mut self) {
-        if let Some(h) = self
+        if let Some(mut h) = self
             .ctl
             .as_ref()
             .and_then(|c| c.hist.lock().ok().map(|h| h.clone()))
         {
+            close_calls(&mut h);
             self.hist = h;
         }
+    }
+
+    /// Stops the running turn and keeps what it did so far in the session, so the model
+    /// knows about files it already changed. Its events still arrive, up to its `Done`.
+    fn halt(&mut self) {
+        if let Some(c) = &self.ctl {
+            c.stop.store(true, Ordering::Relaxed);
+            if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
+                crate::engine::claude::untrack_pid(ch.id() as i32);
+                crate::engine::claude::reap_pub(&mut ch);
+            }
+        }
+        self.take_hist();
+        self.ctl = None;
+        self.save();
+    }
+
+    /// Makes session `id` with `model` and messages `msgs` the current one.
+    fn open(&mut self, id: &str, model: String, mut msgs: Vec<Value>) {
+        // a turn still running belongs to the old session; its history must not end up in this one
+        if self.ctl.is_some() {
+            self.halt();
+        }
+        if !self.fixed && !model.is_empty() {
+            self.spec = model;
+        }
+        for m in &msgs {
+            let t = m["content"].as_str().unwrap_or("").trim();
+            match m["role"].as_str() {
+                // every user message gets a chat block, so a rewind counts the same messages
+                Some("user") => self.note(Ev::User(user_text(&m["content"]))),
+                Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
+                _ => {}
+            }
+        }
+        // sessions saved before stopped turns were closed can still end in an open tool call
+        close_calls(&mut msgs);
+        self.hist = msgs;
+        self.sid = id.to_string();
     }
 
     fn note(&self, e: Ev) {
@@ -711,10 +794,13 @@ impl Engine for Native {
         };
         for e in evs {
             if matches!(e, Ev::Done) {
-                self.take_hist();
                 self.rx = None;
-                self.ctl = None;
-                self.save();
+                // no turn left means it was stopped and its history is already saved
+                if self.ctl.is_some() {
+                    self.take_hist();
+                    self.ctl = None;
+                    self.save();
+                }
             }
             out.push(e);
         }
@@ -726,18 +812,8 @@ impl Engine for Native {
     }
 
     fn stop(&mut self) -> bool {
-        if let Some(c) = &self.ctl {
-            c.stop.store(true, Ordering::Relaxed);
-            if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
-                crate::engine::claude::untrack_pid(ch.id() as i32);
-                crate::engine::claude::reap_pub(&mut ch);
-            }
-        }
-        // what the turn did so far stays, so the model knows about files it already changed
-        self.take_hist();
+        self.halt();
         self.rx = None;
-        self.ctl = None;
-        self.save();
         true
     }
 
@@ -749,22 +825,7 @@ impl Engine for Native {
 
     fn resume(&mut self, id: &str) {
         match load(&sdir().join(format!("{id}.jsonl"))) {
-            Some((_, model, msgs)) => {
-                if !self.fixed && !model.is_empty() {
-                    self.spec = model;
-                }
-                for m in &msgs {
-                    let t = m["content"].as_str().unwrap_or("").trim();
-                    match m["role"].as_str() {
-                        // every user message gets a chat block, so a rewind counts the same messages
-                        Some("user") => self.note(Ev::User(user_text(&m["content"]))),
-                        Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
-                        _ => {}
-                    }
-                }
-                self.hist = msgs;
-                self.sid = id.to_string();
-            }
+            Some((_, model, msgs)) => self.open(id, model, msgs),
             None => self.note(Ev::Sys(format!("no native session {id}"))),
         }
     }
@@ -997,6 +1058,15 @@ mod tests {
         assert!(
             system(&[], Some(&a)).ends_with("# You are the agent \"reviewer\"\n\nReview only.")
         );
+        let c = parse_agent("claude", "---\ntools: Read, Grep, Bash(git:*)\n---\n");
+        let defs = defs_for(Some(&c));
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "bash", "grep"]);
         let b = parse_agent("plain", "Just do it.");
         assert_eq!((b.prompt.as_str(), b.tools.len()), ("Just do it.", 0));
         assert_eq!(defs_for(Some(&b)), tools::defs());
@@ -1014,6 +1084,97 @@ mod tests {
         let (c, m, msgs) = load(&f).unwrap();
         assert_eq!((c.as_str(), m.as_str(), msgs.len()), ("/w", "ollama/q", 1));
         assert!(load(&d.join("missing.jsonl")).is_none());
+    }
+
+    #[test]
+    fn a_stopped_turn_leaves_no_tool_call_without_a_result() {
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}});
+        let mut h = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+            json!({"role": "tool", "tool_call_id": "a", "name": "bash", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("c")]}),
+        ];
+        close_calls(&mut h);
+        let tools: Vec<(&str, &str)> = h
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap(),
+                    m["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("a", "ok"),
+                ("b", "error: interrupted by the user"),
+                ("c", "error: interrupted by the user")
+            ]
+        );
+        assert_eq!(h[3]["tool_call_id"], "b");
+        assert_eq!(h[3]["name"], "bash");
+        assert_eq!(h.len(), 7);
+        let before = h.clone();
+        close_calls(&mut h);
+        assert_eq!(h, before);
+    }
+
+    fn engine() -> Native {
+        Native {
+            spec: "ollama/m".into(),
+            hist: vec![],
+            sid: String::new(),
+            rx: None,
+            ctl: None,
+            always: Arc::new(Mutex::new(HashSet::new())),
+            pend: Arc::new(Mutex::new(vec![])),
+            skills: vec![],
+            fixed: true,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn a_stop_during_a_tool_keeps_a_closed_history() {
+        let mut n = engine();
+        let (atx, _arx) = channel();
+        let ctl = Ctl::new(
+            vec![
+                json!({"role": "user", "content": "go"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            ],
+            atx,
+        );
+        n.ctl = Some(ctl);
+        assert!(n.stop());
+        assert_eq!(n.hist.len(), 3);
+        assert_eq!(n.hist[2]["tool_call_id"], "a");
+    }
+
+    #[test]
+    fn resuming_during_a_turn_keeps_its_history_out_of_the_new_session() {
+        let mut n = engine();
+        let (tx, rx) = channel();
+        let (atx, _arx) = channel();
+        let ctl = Ctl::new(vec![json!({"role": "user", "content": "from a"})], atx);
+        n.ctl = Some(ctl.clone());
+        n.rx = Some(rx);
+        let b = vec![json!({"role": "user", "content": "from b"})];
+        n.open("b", String::new(), b.clone());
+        assert!(ctl.stop.load(Ordering::Relaxed));
+        // the old turn finishes after the switch
+        if let Ok(mut h) = ctl.hist.lock() {
+            h.push(json!({"role": "assistant", "content": "late"}));
+        }
+        tx.send(Ev::Done).unwrap();
+        let evs = n.poll();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Done)));
+        assert_eq!(n.hist, b);
+        assert_eq!(n.sid, "b");
     }
 
     #[test]

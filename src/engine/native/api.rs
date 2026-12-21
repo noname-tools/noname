@@ -12,6 +12,9 @@ pub(crate) struct Ask {
     pub(crate) name: String,
     /// Arguments as the JSON text the model wrote.
     pub(crate) args: String,
+    /// Provider data that must go back with the call, like Gemini's thought signature
+    /// (`extra_content`); null when there is none.
+    pub(crate) extra: Value,
 }
 
 /// What one model call produced.
@@ -61,13 +64,19 @@ pub(crate) fn headers(api: Api, key: &str) -> Vec<(String, String)> {
 /// The request body for `model` with the history `msgs` and tool definitions `tools`.
 pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Value {
     match api {
-        Api::Openai => json!({
-            "model": model,
-            "messages": msgs,
-            "tools": tools,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        }),
+        Api::Openai => {
+            let mut b = json!({
+                "model": model,
+                "messages": msgs,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            // some providers reject an empty tool list, so an agent without tools sends none
+            if tools.as_array().is_some_and(|t| !t.is_empty()) {
+                b["tools"] = tools.clone();
+            }
+            b
+        }
         Api::Anthropic => {
             let system: String = msgs
                 .iter()
@@ -84,14 +93,17 @@ pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Valu
                     json!({"name": f["name"], "description": f["description"], "input_schema": f["parameters"]})
                 })
                 .collect();
-            json!({
+            let mut b = json!({
                 "model": model,
                 "max_tokens": 16000,
                 "system": system,
                 "messages": anthropic(msgs),
-                "tools": tools,
                 "stream": true,
-            })
+            });
+            if !tools.is_empty() {
+                b["tools"] = Value::Array(tools);
+            }
+            b
         }
     }
 }
@@ -205,6 +217,9 @@ impl Step {
             if let Some(x) = c["function"]["arguments"].as_str() {
                 a.args.push_str(x);
             }
+            if let Some(x) = c.get("extra_content") {
+                a.extra = x.clone();
+            }
         }
         let th = d["reasoning_content"]
             .as_str()
@@ -238,6 +253,7 @@ impl Step {
                         id: b["id"].as_str().unwrap_or("").into(),
                         name: b["name"].as_str().unwrap_or("").into(),
                         args: String::new(),
+                        extra: Value::Null,
                     });
                 }
                 None
@@ -268,13 +284,20 @@ impl Step {
         }
     }
 
-    /// Called when the stream ended: an answer that was not a stream is an error body.
-    pub(crate) fn end(&mut self) {
+    /// Called when the stream ended with HTTP status `status`: an answer that was not a stream
+    /// is an error body, and an answer with neither text nor tool calls is an error too, so no
+    /// empty message goes into the history.
+    pub(crate) fn end(&mut self, status: u16) {
         if self.err.is_some() || !self.text.is_empty() || !self.calls.is_empty() {
             return;
         }
         let r = self.raw.trim();
         if r.is_empty() {
+            self.err = Some(if status >= 400 {
+                format!("HTTP {status} without a message")
+            } else {
+                "the model sent an empty answer".into()
+            });
             return;
         }
         let m = serde_json::from_str::<Value>(r).ok().and_then(|v| {
@@ -284,7 +307,10 @@ impl Step {
                 .or(v["message"].as_str())
                 .map(String::from)
         });
-        self.err = Some(m.unwrap_or_else(|| super::super::one(r, 200)));
+        self.err = Some(m.unwrap_or_else(|| match status {
+            400.. => format!("HTTP {status}: {}", super::super::one(r, 200)),
+            _ => super::super::one(r, 200),
+        }));
     }
 
     /// The assistant message to add to the history.
@@ -296,7 +322,13 @@ impl Step {
             let c: Vec<Value> = self
                 .calls
                 .iter()
-                .map(|a| json!({"id": a.id, "type": "function", "function": {"name": a.name, "arguments": if a.args.is_empty() { "{}" } else { a.args.as_str() }}}))
+                .map(|a| {
+                    let mut c = json!({"id": a.id, "type": "function", "function": {"name": a.name, "arguments": if a.args.is_empty() { "{}" } else { a.args.as_str() }}});
+                    if !a.extra.is_null() {
+                        c["extra_content"] = a.extra.clone();
+                    }
+                    c
+                })
                 .collect();
             m.insert("tool_calls".into(), Value::Array(c));
         }
@@ -331,6 +363,45 @@ mod tests {
     }
 
     #[test]
+    fn gemini_thought_signatures_go_back_with_the_tool_call() {
+        let mut s = Step::default();
+        s.line(
+            Api::Openai,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{}"},"extra_content":{"google":{"thought_signature":"sig"}}}]}}]}"#,
+        );
+        let m = s.message();
+        assert_eq!(
+            m["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig"
+        );
+        let b = body(Api::Openai, "m", &[m], &json!([]));
+        assert_eq!(
+            b["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig"
+        );
+        let mut plain = Step::default();
+        plain.line(
+            Api::Openai,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"read"}}]}}]}"#,
+        );
+        assert!(
+            plain.message()["tool_calls"][0]
+                .get("extra_content")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_empty_tool_list_is_left_out() {
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        for api in [Api::Openai, Api::Anthropic] {
+            assert!(body(api, "m", &msgs, &json!([])).get("tools").is_none());
+            let b = body(api, "m", &msgs, &super::super::tools::defs());
+            assert_eq!(b["tools"].as_array().map(Vec::len), Some(6));
+        }
+    }
+
+    #[test]
     fn anthropic_stream_collects_blocks_and_usage() {
         let mut s = Step::default();
         for l in [
@@ -351,8 +422,29 @@ mod tests {
     fn a_json_error_body_becomes_the_error() {
         let mut s = Step::default();
         s.line(Api::Openai, r#"{"error":{"message":"invalid api key"}}"#);
-        s.end();
+        s.end(401);
         assert_eq!(s.err.as_deref(), Some("invalid api key"));
+    }
+
+    #[test]
+    fn an_empty_answer_is_an_error() {
+        let mut s = Step::default();
+        s.end(502);
+        assert_eq!(s.err.as_deref(), Some("HTTP 502 without a message"));
+        let mut s = Step::default();
+        s.end(200);
+        assert_eq!(s.err.as_deref(), Some("the model sent an empty answer"));
+        let mut s = Step::default();
+        s.line(Api::Openai, "Bad Gateway");
+        s.end(502);
+        assert_eq!(s.err.as_deref(), Some("HTTP 502: Bad Gateway"));
+        let mut s = Step::default();
+        s.line(
+            Api::Openai,
+            r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#,
+        );
+        s.end(200);
+        assert!(s.err.is_none());
     }
 
     #[test]
