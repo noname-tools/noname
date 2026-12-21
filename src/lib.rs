@@ -2740,6 +2740,10 @@ impl App {
 
     fn files(&mut self, v: Vec<std::path::PathBuf>) {
         for p in v {
+            if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAXIMG) {
+                self.toast(format!("image too large  {}", p.display()));
+                continue;
+            }
             match std::fs::read(&p) {
                 Ok(b) => {
                     self.attach(b);
@@ -4988,6 +4992,9 @@ pub fn bgfile() -> String {
     sys::cfgfile("background")
 }
 
+/// The largest image file, in bytes, that is read from a pasted path.
+const MAXIMG: u64 = 64 << 20;
+
 /// The most pasted text, in bytes, kept for one message.
 const MAXPASTE: usize = 32 << 20;
 
@@ -6391,6 +6398,18 @@ mod fix_tests {
         }
         setup(&mut Blank, &mut a, "empty+abc");
         assert!(a.bs.is_empty());
+    }
+
+    #[test]
+    fn huge_pasted_image_files_are_not_read() {
+        let d = scratch::Scratch::new("bigimg");
+        let f = d.join("a.png");
+        std::fs::File::create(&f)
+            .and_then(|f| f.set_len(MAXIMG + 1))
+            .unwrap();
+        let mut a = App::new();
+        a.paste(f.to_string_lossy().into_owned());
+        assert!(a.imgs.is_empty());
     }
 
     #[test]
