@@ -14,6 +14,9 @@ use crate::engine::claude;
 /// The most bytes the engine log holds before it starts over.
 const MAXLOG: u64 = 32 << 20;
 
+/// The most bytes of a run's stderr kept, from its end, to explain a failed run.
+const ERRTAIL: usize = 4096;
+
 /// Opens the engine log for appending, readable by the owner only; a file already over the cap starts empty.
 fn openlog(p: &str) -> std::io::Result<std::fs::File> {
     let f =
@@ -44,10 +47,6 @@ pub(crate) trait Proto {
     fn cfg_model(&self) -> String;
     /// The command for one message and the text to write to its stdin, if any.
     fn build(&self, r: &Req) -> (Command, Option<String>);
-    /// Whether stderr carries messages worth reading (sent to `stderr`).
-    fn wants_stderr(&self) -> bool {
-        false
-    }
     /// Called before each message.
     fn begin(&mut self) {}
     /// Turns one JSON line into events. `Ev::Model` and session ids are picked up by `Cli`.
@@ -116,6 +115,10 @@ pub(crate) struct Cli<P: Proto> {
     primed: bool,
     /// The chat kept by a rewind, which the new session hears with its first message.
     carry: Option<String>,
+    /// The end of the current run's stderr, at most about [`ERRTAIL`] bytes.
+    err: String,
+    /// Whether the current run showed any reply text.
+    said: bool,
 }
 
 impl<P: Proto> Cli<P> {
@@ -147,6 +150,8 @@ impl<P: Proto> Cli<P> {
             env: vec![],
             primed: false,
             carry: None,
+            err: String::new(),
+            said: false,
         }
     }
 
@@ -158,6 +163,37 @@ impl<P: Proto> Cli<P> {
             args: &self.args,
             p,
         })
+    }
+
+    /// Keeps stderr line `l`, dropping the oldest lines past [`ERRTAIL`] bytes.
+    fn keep_err(&mut self, l: &str) {
+        self.err.push_str(l);
+        self.err.push('\n');
+        if self.err.len() > 2 * ERRTAIL {
+            let mut cut = self.err.len() - ERRTAIL;
+            while !self.err.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.err.drain(..cut);
+        }
+    }
+
+    /// Why a run that ended with `status` failed: the last lines of its stderr, or the status.
+    fn failure(&self, status: &str) -> String {
+        let ls: Vec<&str> = self
+            .err
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if ls.is_empty() {
+            return format!("ended with {status} and no answer");
+        }
+        ls[ls.len().saturating_sub(2)..]
+            .iter()
+            .map(|l| super::one(l, 160))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     fn kill(&mut self) {
@@ -193,18 +229,24 @@ impl<P: Proto> Engine for Cli<P> {
 
     fn send(&mut self, p: &Prompt) -> Result<(), String> {
         self.p.begin();
+        self.err.clear();
+        self.said = false;
         // the CLIs have no flag for extra skill folders, so a new session hears about them first;
         // a resumed one heard it when it began
         let sk = super::skills(&self.env);
         let fresh = self.tid.is_none() && !self.last;
         let mut pre = vec![];
-        if !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/') {
+        let hint = !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/');
+        if hint {
             pre.push(super::skill_text(&sk));
         }
-        if !p.text.starts_with('/')
-            && let Some(c) = self.carry.take()
-        {
-            pre.push(c);
+        let carry = if p.text.starts_with('/') {
+            None
+        } else {
+            self.carry.take()
+        };
+        if let Some(c) = &carry {
+            pre.push(c.clone());
         }
         let text;
         let p = if pre.is_empty() {
@@ -214,7 +256,6 @@ impl<P: Proto> Engine for Cli<P> {
             text = pre.join("\n\n---\n\n");
             &Prompt { text: &text, ..*p }
         };
-        self.primed = true;
         let (mut cmd, inp) = self.build(p);
         cmd.stdin(if inp.is_some() {
             Stdio::piped()
@@ -222,13 +263,17 @@ impl<P: Proto> Engine for Cli<P> {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(if self.p.wants_stderr() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+        .stderr(Stdio::piped());
         claude::guard_pub(&mut cmd);
-        let mut ch = cmd.spawn().map_err(|e| spawn_err(P::NAME, &e))?;
+        let mut ch = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                // nothing went out, so the next message still takes the kept chat
+                self.carry = carry;
+                return Err(spawn_err(P::NAME, &e));
+            }
+        };
+        self.primed |= hint;
         claude::track_child(&ch);
         if let (Some(mut si), Some(p)) = (ch.stdin.take(), inp) {
             thread::spawn(move || {
@@ -255,7 +300,7 @@ impl<P: Proto> Engine for Cli<P> {
         thread::spawn(move || {
             let note = |t: String| {
                 // the receiver is gone only when the engine was dropped
-                let _ = tx.send(json!({"event": "_stderr", "text": t}));
+                let _ = tx.send(json!({"event": "_note", "text": t}));
             };
             let mut lf = None;
             let mut logged = 0;
@@ -314,21 +359,50 @@ impl<P: Proto> Engine for Cli<P> {
 
     fn ingest(&mut self, e: Value) -> Vec<Ev> {
         if e["type"] == "_eof" {
-            if let Some(mut ch) = self.ch.take() {
+            let failed = self.ch.take().and_then(|mut ch| {
                 claude::untrack_pid(ch.id() as i32);
-                let _ = ch.wait();
-            }
+                match ch.wait() {
+                    Ok(s) if s.success() => None,
+                    Ok(s) => Some(s.to_string()),
+                    Err(e) => Some(format!("an unknown status ({e})")),
+                }
+            });
             self.rx = None;
             let mut v = self.p.finish();
+            if let Some(status) = failed {
+                if !self.said && !v.iter().any(|x| matches!(x, Ev::Reply(_))) {
+                    v.push(Ev::Reply(format!(
+                        "**{}:** {}",
+                        P::NAME,
+                        self.failure(&status)
+                    )));
+                }
+                v.push(Ev::Failed);
+            }
             v.push(Ev::Done);
             return v;
         }
         if e["event"] == "_stderr" {
-            self.p.stderr(e["text"].as_str().unwrap_or(""));
+            let l = e["text"].as_str().unwrap_or("");
+            self.keep_err(l);
+            self.p.stderr(l);
             return vec![];
+        }
+        if e["event"] == "_note" {
+            return vec![Ev::Sys(e["text"].as_str().unwrap_or("").to_string())];
         }
         let mut sid = None;
         let v = self.p.parse(&e, &mut sid);
+        self.said |= v.iter().any(|x| {
+            matches!(
+                x,
+                Ev::Msg { think: false, .. }
+                    | Ev::Open { think: false, .. }
+                    | Ev::Delta { .. }
+                    | Ev::Reply(_)
+                    | Ev::End { .. }
+            )
+        });
         if self.tid.is_none() {
             self.tid = sid.filter(|s| !s.is_empty());
         }
@@ -437,8 +511,10 @@ mod tests {
         assert!(openlog(d.join("no/such/dir/log").to_str().unwrap()).is_err());
     }
 
-    /// A CLI that is never installed; it remembers the prompts it was asked to send.
-    struct Fake(RefCell<Vec<String>>);
+    /// This test binary run with `args` (no test matches `--exact noname-no-such-test`), or a
+    /// CLI that is never installed when `args` is empty; it remembers the prompts it was asked
+    /// to send.
+    struct Fake(RefCell<Vec<String>>, Vec<&'static str>);
 
     impl Proto for Fake {
         const NAME: &'static str = "fake";
@@ -449,7 +525,12 @@ mod tests {
 
         fn build(&self, r: &Req) -> (Command, Option<String>) {
             self.0.borrow_mut().push(r.p.text.to_string());
-            (Command::new("noname-test-no-such-program"), None)
+            if self.1.is_empty() {
+                return (Command::new("noname-test-no-such-program"), None);
+            }
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(&self.1);
+            (c, None)
         }
 
         fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
@@ -457,15 +538,24 @@ mod tests {
         }
     }
 
-    fn send(c: &mut Cli<Fake>, text: &str) -> String {
-        let p = Prompt {
+    const RUNS: [&str; 2] = ["--exact", "noname-no-such-test"];
+
+    fn prompt(text: &str) -> Prompt<'_> {
+        Prompt {
             text,
             imgs: &[],
             mode: 0,
             t: 0,
             effort: "",
-        };
-        assert!(c.send(&p).unwrap_err().contains("not found"));
+        }
+    }
+
+    /// Sends `text` and returns the prompt the CLI was given.
+    fn send(c: &mut Cli<Fake>, text: &str) -> String {
+        match c.send(&prompt(text)) {
+            Ok(()) => c.kill(),
+            Err(e) => assert!(e.contains("not found")),
+        }
         c.p.0.borrow().last().cloned().unwrap_or_default()
     }
 
@@ -511,8 +601,18 @@ mod tests {
         assert!(c.send(&p).is_err());
         let first = c.p.0.borrow().last().cloned().unwrap_or_default();
         assert!(first.contains("User: one\n\nAssistant: yes") && first.ends_with("\n\ntwo"));
+        // nothing went out, so the next message still takes the kept chat
         assert!(c.send(&p).is_err());
-        assert_eq!(c.p.0.borrow().last().map(String::as_str), Some("two"));
+        assert_eq!(c.p.0.borrow().last(), Some(&first));
+    }
+
+    #[test]
+    fn the_kept_chat_goes_out_once() {
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
+        c.carry = Some("User: one".into());
+        assert_eq!(send(&mut c, "/review"), "/review");
+        assert!(send(&mut c, "two").starts_with("User: one"));
+        assert_eq!(send(&mut c, "three"), "three");
     }
 
     #[test]
@@ -526,22 +626,96 @@ mod tests {
             "name: xray\ndescription: See through.\n",
         )
         .unwrap();
-        let mut c = Cli::new(Fake(RefCell::new(vec![])), vec![]);
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
         c.set_env(vec![d.clone()]);
+        // a slash command goes out alone and leaves the skills for the first real message
+        assert_eq!(send(&mut c, "/review"), "/review");
         let first = send(&mut c, "hi");
         assert!(first.contains("- xray: See through.") && first.ends_with("\n\nhi"));
         assert_eq!(send(&mut c, "again"), "again");
         c.reset();
         assert!(send(&mut c, "new").contains("xray"));
-        let mut r = Cli::new(Fake(RefCell::new(vec![])), vec!["-r".into(), "abc".into()]);
+        // a message that did not start leaves the skills for the next one
+        let mut f = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
+        f.set_env(vec![d.clone()]);
+        assert!(send(&mut f, "hi").contains("xray"));
+        assert!(send(&mut f, "again").contains("xray"));
+        let mut r = Cli::new(
+            Fake(RefCell::new(vec![]), vec![]),
+            vec!["-r".into(), "abc".into()],
+        );
         r.set_env(vec![d.clone()]);
         assert_eq!(send(&mut r, "resumed"), "resumed");
+    }
+
+    /// Polls `c` until its run is over and returns everything it reported.
+    fn run(c: &mut Cli<Fake>) -> Vec<Ev> {
+        let t0 = std::time::Instant::now();
+        let mut v = vec![];
+        while !v.iter().any(|e| matches!(e, Ev::Done)) {
+            assert!(t0.elapsed().as_secs() < 30, "the run did not end");
+            v.extend(c.poll());
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        v
+    }
+
+    #[test]
+    fn a_failed_run_shows_its_stderr_and_fails_its_tools() {
+        let mut c = Cli::new(
+            Fake(RefCell::new(vec![]), vec!["--noname-no-such-flag"]),
+            vec![],
+        );
+        c.send(&prompt("hi")).unwrap();
+        let v = run(&mut c);
+        assert!(
+            v.iter().any(
+                |e| matches!(e, Ev::Reply(t) if t.starts_with("**fake:**") && t.contains("noname-no-such-flag"))
+            )
+        );
+        assert!(v.iter().any(|e| matches!(e, Ev::Failed)));
+        // a run that ends well reports nothing extra
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
+        c.send(&prompt("hi")).unwrap();
+        let v = run(&mut c);
+        assert!(!v.iter().any(|e| matches!(e, Ev::Reply(_) | Ev::Failed)));
+    }
+
+    #[test]
+    fn a_failure_without_stderr_names_the_exit_status() {
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
+        assert_eq!(
+            c.failure("exit status: 3"),
+            "ended with exit status: 3 and no answer"
+        );
+        c.keep_err("first");
+        c.keep_err("");
+        c.keep_err("second");
+        c.keep_err("third");
+        assert_eq!(c.failure("exit status: 3"), "second · third");
+    }
+
+    #[test]
+    fn only_the_end_of_stderr_is_kept() {
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
+        for i in 0..2000 {
+            c.keep_err(&format!("line {i} ü"));
+        }
+        assert!(c.err.len() <= 2 * ERRTAIL);
+        assert!(c.err.ends_with("line 1999 ü\n"));
+    }
+
+    #[test]
+    fn engine_log_notes_reach_the_chat() {
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
+        let v = c.ingest(json!({"event": "_note", "text": "NONAME_ENGINE_LOG x: denied"}));
+        assert!(matches!(&v[..], [Ev::Sys(t)] if t == "NONAME_ENGINE_LOG x: denied"));
     }
 
     #[test]
     fn flags_are_read_and_the_rest_passes_through() {
         let c = Cli::new(
-            Fake(RefCell::new(vec![])),
+            Fake(RefCell::new(vec![]), vec![]),
             ["-c", "--model", "m1", "--effort", "high"]
                 .map(String::from)
                 .to_vec(),

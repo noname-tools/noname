@@ -1,6 +1,7 @@
 //! The opencode engine: one `opencode run --format json` per message.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -147,21 +148,13 @@ impl Proto for Opencode {
 
     fn sessions(&self, cwd: &str) -> Result<Vec<super::Sess>, String> {
         let mut cmd = Command::new(crate::sys::bin("opencode"));
-        cmd.args(["session", "list", "--format", "json", "-n", "1000"])
-            .stdin(std::process::Stdio::null());
-        crate::engine::claude::guard_pub(&mut cmd);
-        let o = cmd.output().map_err(|e| super::spawn_err("opencode", &e))?;
-        if !o.status.success() {
-            return Err(format!(
-                "opencode session list failed: {}",
-                one(&String::from_utf8_lossy(&o.stderr), 160)
-            ));
+        cmd.args(["session", "list", "--format", "json", "-n", "1000"]);
+        // the resume picker waits for it, so a hanging opencode must not freeze the screen
+        let (ok, o, e) = output(cmd, "opencode session list", Duration::from_secs(10))?;
+        if !ok {
+            return Err(format!("opencode session list failed: {}", one(&e, 160)));
         }
-        parse_sessions(
-            &String::from_utf8_lossy(&o.stdout),
-            cwd,
-            super::now_secs()? * 1000,
-        )
+        parse_sessions(&o, cwd, super::now_secs()? * 1000)
     }
 
     fn commands(&self) -> Vec<(String, String)> {
@@ -402,38 +395,67 @@ fn cut_at(ids: &[String], back: usize) -> Result<Option<&str>, String> {
     Ok(ids.get(back).map(|_| ids[back - 1].as_str()))
 }
 
-/// Runs `opencode api ARGS` against opencode's background server and returns its JSON answer.
-fn api(args: &[&str]) -> Result<Value, String> {
+/// Runs `cmd` (called `what` in messages) and returns whether it ended well, its stdout and
+/// its stderr. Both are read at once, so a full stderr pipe cannot block the command; one that
+/// runs longer than `wait` is stopped.
+fn output(mut cmd: Command, what: &str, wait: Duration) -> Result<(bool, String, String), String> {
     use std::io::Read;
-    let mut cmd = Command::new(crate::sys::bin("opencode"));
-    cmd.arg("api")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     crate::engine::claude::guard_pub(&mut cmd);
     let mut ch = cmd.spawn().map_err(|e| super::spawn_err("opencode", &e))?;
     crate::engine::claude::track_child(&ch);
     let (Some(mut out), Some(mut err)) = (ch.stdout.take(), ch.stderr.take()) else {
         crate::engine::claude::reap_pub(&mut ch);
-        return Err("opencode api has no pipes".into());
+        return Err(format!("{what} has no pipes"));
     };
+    let eh = std::thread::spawn(move || {
+        let mut e = String::new();
+        err.read_to_string(&mut e).map(|_| e)
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let (mut o, mut e) = (String::new(), String::new());
-        let r = out
-            .read_to_string(&mut o)
-            .and_then(|_| err.read_to_string(&mut e));
+        let mut o = String::new();
+        let r = out.read_to_string(&mut o).map(|_| o);
+        let e = eh
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the stderr reader panicked")));
         // the receiver is gone only after it gave up waiting
-        let _ = tx.send(r.map(|_| (o, e)));
+        let _ = tx.send(r.and_then(|o| e.map(|e| (o, e))));
     });
-    let got = rx.recv_timeout(std::time::Duration::from_secs(20));
-    crate::engine::claude::reap_pub(&mut ch);
-    let (o, e) = match got {
-        Ok(Ok(x)) => x,
-        Ok(Err(e)) => return Err(format!("opencode api: {e}")),
-        Err(_) => return Err("opencode did not answer".into()),
-    };
+    let got = rx.recv_timeout(wait);
+    // both pipes are closed, so the command has ended or is about to
+    let mut status = None;
+    if matches!(got, Ok(Ok(_))) {
+        let t0 = Instant::now();
+        while status.is_none() && t0.elapsed() < Duration::from_secs(1) {
+            match ch.try_wait() {
+                Ok(Some(s)) => status = Some(s),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    crate::engine::claude::reap_pub(&mut ch);
+                    return Err(format!("{what}: {e}"));
+                }
+            }
+        }
+    }
+    match status {
+        Some(_) => crate::engine::claude::untrack_pid(ch.id() as i32),
+        None => crate::engine::claude::reap_pub(&mut ch),
+    }
+    match got {
+        Ok(Ok((o, e))) => Ok((status.is_some_and(|s| s.success()), o, e)),
+        Ok(Err(e)) => Err(format!("{what}: {e}")),
+        Err(_) => Err(format!("{what} did not answer in {}s", wait.as_secs())),
+    }
+}
+
+/// Runs `opencode api ARGS` against opencode's background server and returns its JSON answer.
+fn api(args: &[&str]) -> Result<Value, String> {
+    let mut cmd = Command::new(crate::sys::bin("opencode"));
+    cmd.arg("api").args(args);
+    let (_, o, e) = output(cmd, "opencode api", Duration::from_secs(20))?;
     serde_json::from_str(&o).map_err(|_| {
         let m = if e.trim().is_empty() {
             o.trim()
@@ -596,6 +618,28 @@ mod tests {
     use super::super::Prompt;
     use super::super::cli::Cli;
     use super::*;
+
+    /// This test binary with `args`, a command that runs anywhere the tests do.
+    fn me(args: &[&str]) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(args);
+        c
+    }
+
+    #[test]
+    fn output_reads_both_pipes_and_the_exit_status() {
+        let long = Duration::from_secs(30);
+        let (ok, o, _) = output(me(&["--exact", "noname-no-such-test"]), "me", long).unwrap();
+        assert!(ok && o.contains("0 tests"));
+        let (ok, _, e) = output(me(&["--noname-no-such-flag"]), "me", long).unwrap();
+        assert!(!ok && e.contains("noname-no-such-flag"));
+        let late = output(
+            me(&["--exact", "noname-no-such-test"]),
+            "me",
+            Duration::ZERO,
+        );
+        assert_eq!(late.unwrap_err(), "me did not answer in 0s");
+    }
 
     #[test]
     fn session_list_json_becomes_picker_rows() {

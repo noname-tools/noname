@@ -87,6 +87,8 @@ pub(crate) enum Ev {
     Sys(String),
     /// End of turn summary: tokens used and seconds taken (`None` counts from the prompt).
     Recap { tok: u64, secs: Option<f32> },
+    /// The run failed: tool calls still running end as failed instead of done.
+    Failed,
     /// The turn is over.
     Done,
     /// A short note at the bottom of the screen.
@@ -322,7 +324,7 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     let cli_args = |args| reg::with_model(reg::file_text(n).as_deref(), args);
     Some(match n {
         "native" => Box::new(native::Native::new(args)),
-        "codex" => Box::new(cli::Cli::new(codex::Codex, cli_args(args))),
+        "codex" => Box::new(cli::Cli::new(codex::Codex::default(), cli_args(args))),
         "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), cli_args(args))),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), cli_args(args))),
         _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
@@ -494,9 +496,12 @@ impl App {
             .map(|(m, b)| (m, b.to_vec()))
             .collect();
         let mut text = self.expand(&s);
-        if !s.starts_with('/')
-            && let Some(c) = self.carry.take()
-        {
+        let carry = if s.starts_with('/') {
+            None
+        } else {
+            self.carry.take()
+        };
+        if let Some(c) = &carry {
             text = format!("{c}\n\n---\n\n{text}");
         }
         let effort = self.effs.clone();
@@ -507,11 +512,16 @@ impl App {
             t: self.t,
             effort: &effort,
         };
-        let Some(e) = &mut self.en else { return };
+        let Some(e) = &mut self.en else {
+            self.carry = carry;
+            return;
+        };
         if !queues {
             self.keys.clear();
         }
         if let Err(m) = e.send(&p) {
+            // the chat that goes along was not delivered, so the next message takes it
+            self.carry = carry;
             self.busy = was;
             self.bs.push(B::Sys(m));
         }
@@ -728,6 +738,7 @@ impl App {
                 self.sb = None;
                 self.bs.clear();
                 self.todo.clear();
+                self.carry = None;
                 self.tc = self.t;
             }
             ("resume" | "continue", _) if arg.trim().is_empty() => self.eresume(),
@@ -992,6 +1003,17 @@ impl App {
                 }
             }
             Ev::Retry { why, ms } => self.retry = Some((why, self.t + ms * 30 / 1000)),
+            Ev::Failed => {
+                for b in self.bs.iter_mut() {
+                    if let B::Tl(t) = b
+                        && t.st == St::Run
+                    {
+                        t.st = St::Err;
+                        t.t1 = self.t;
+                        t.sum = "failed".into();
+                    }
+                }
+            }
             Ev::Done => {
                 self.busy = false;
                 self.sb = None;
@@ -1120,12 +1142,77 @@ mod tests {
         assert_eq!(a.users().len(), 1);
         let c = a.carry.clone().unwrap_or_default();
         assert!(c.contains("User: hi") && c.contains("Assistant: hello"));
+        let seen = std::rc::Rc::default();
+        let fake = Fake {
+            runs: true,
+            seen: std::rc::Rc::clone(&seen),
+        };
+        a.en = Some(Box::new(cli::Cli::new(fake, vec![])));
         a.inp = "next".into();
         a.submit();
         assert!(a.carry.is_none());
+        assert!(seen.borrow()[0].contains("User: hi") && seen.borrow()[0].ends_with("next"));
+        a.estop();
         assert!(
             matches!(a.bs.iter().rfind(|b| matches!(b, B::U(..))), Some(B::U(t, _)) if t == "next")
         );
+    }
+
+    /// A CLI engine that runs this test binary without tests (`runs`) or a program that is
+    /// never installed; it remembers the prompts it was asked to send.
+    struct Fake {
+        runs: bool,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl cli::Proto for Fake {
+        const NAME: &'static str = "fake";
+
+        fn cfg_model(&self) -> String {
+            "fake".into()
+        }
+
+        fn build(&self, r: &cli::Req) -> (std::process::Command, Option<String>) {
+            self.seen.borrow_mut().push(r.p.text.to_string());
+            if !self.runs {
+                return (
+                    std::process::Command::new("noname-test-no-such-program"),
+                    None,
+                );
+            }
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "noname-no-such-test"]);
+            (c, None)
+        }
+
+        fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn a_message_that_fails_to_start_keeps_the_chat_for_the_next() {
+        let fake = Fake {
+            runs: false,
+            seen: Default::default(),
+        };
+        let mut a = App::with_engine(Box::new(cli::Cli::new(fake, vec![]))).unwrap();
+        a.carry = Some("User: hi".into());
+        a.inp = "next".into();
+        a.submit();
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(m) if m.contains("not found")))
+        );
+        assert_eq!(a.carry.as_deref(), Some("User: hi"));
+    }
+
+    #[test]
+    fn clear_drops_the_chat_kept_from_an_engine_switch() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.carry = Some("User: hi".into());
+        a.ecmd("clear");
+        assert!(a.carry.is_none());
     }
 
     #[test]
@@ -1207,5 +1294,26 @@ mod tests {
         assert!(a.retry.is_some());
         a.apply(Ev::Done);
         assert!(a.retry.is_none());
+    }
+
+    #[test]
+    fn a_failed_run_fails_its_running_tools() {
+        let mut a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
+        a.busy = true;
+        a.apply(Ev::Call {
+            key: "k".into(),
+            call: Call {
+                k: Tk::Bash,
+                nm: "bash".into(),
+                a: "ls".into(),
+                st: St::Run,
+                sum: String::new(),
+                body: vec![],
+            },
+        });
+        a.apply(Ev::Failed);
+        a.apply(Ev::Done);
+        assert!(!a.busy);
+        assert!(matches!(&a.bs[0], B::Tl(t) if t.st == St::Err && t.sum == "failed"));
     }
 }
