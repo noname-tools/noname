@@ -629,6 +629,45 @@ impl Native {
         }
     }
 
+    /// Stops the running turn and keeps what it did so far in the session, so the model
+    /// knows about files it already changed. Its events still arrive, up to its `Done`.
+    fn halt(&mut self) {
+        if let Some(c) = &self.ctl {
+            c.stop.store(true, Ordering::Relaxed);
+            if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
+                crate::engine::claude::untrack_pid(ch.id() as i32);
+                crate::engine::claude::reap_pub(&mut ch);
+            }
+        }
+        self.take_hist();
+        self.ctl = None;
+        self.save();
+    }
+
+    /// Makes session `id` with `model` and messages `msgs` the current one.
+    fn open(&mut self, id: &str, model: String, mut msgs: Vec<Value>) {
+        // a turn still running belongs to the old session; its history must not end up in this one
+        if self.ctl.is_some() {
+            self.halt();
+        }
+        if !self.fixed && !model.is_empty() {
+            self.spec = model;
+        }
+        for m in &msgs {
+            let t = m["content"].as_str().unwrap_or("").trim();
+            match m["role"].as_str() {
+                // every user message gets a chat block, so a rewind counts the same messages
+                Some("user") => self.note(Ev::User(user_text(&m["content"]))),
+                Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
+                _ => {}
+            }
+        }
+        // sessions saved before stopped turns were closed can still end in an open tool call
+        close_calls(&mut msgs);
+        self.hist = msgs;
+        self.sid = id.to_string();
+    }
+
     fn note(&self, e: Ev) {
         if let Ok(mut p) = self.pend.lock() {
             p.push(e);
@@ -755,10 +794,13 @@ impl Engine for Native {
         };
         for e in evs {
             if matches!(e, Ev::Done) {
-                self.take_hist();
                 self.rx = None;
-                self.ctl = None;
-                self.save();
+                // no turn left means it was stopped and its history is already saved
+                if self.ctl.is_some() {
+                    self.take_hist();
+                    self.ctl = None;
+                    self.save();
+                }
             }
             out.push(e);
         }
@@ -770,18 +812,8 @@ impl Engine for Native {
     }
 
     fn stop(&mut self) -> bool {
-        if let Some(c) = &self.ctl {
-            c.stop.store(true, Ordering::Relaxed);
-            if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
-                crate::engine::claude::untrack_pid(ch.id() as i32);
-                crate::engine::claude::reap_pub(&mut ch);
-            }
-        }
-        // what the turn did so far stays, so the model knows about files it already changed
-        self.take_hist();
+        self.halt();
         self.rx = None;
-        self.ctl = None;
-        self.save();
         true
     }
 
@@ -793,24 +825,7 @@ impl Engine for Native {
 
     fn resume(&mut self, id: &str) {
         match load(&sdir().join(format!("{id}.jsonl"))) {
-            Some((_, model, mut msgs)) => {
-                if !self.fixed && !model.is_empty() {
-                    self.spec = model;
-                }
-                for m in &msgs {
-                    let t = m["content"].as_str().unwrap_or("").trim();
-                    match m["role"].as_str() {
-                        // every user message gets a chat block, so a rewind counts the same messages
-                        Some("user") => self.note(Ev::User(user_text(&m["content"]))),
-                        Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
-                        _ => {}
-                    }
-                }
-                // sessions saved before stopped turns were closed can still end in an open tool call
-                close_calls(&mut msgs);
-                self.hist = msgs;
-                self.sid = id.to_string();
-            }
+            Some((_, model, msgs)) => self.open(id, model, msgs),
             None => self.note(Ev::Sys(format!("no native session {id}"))),
         }
     }
@@ -1138,6 +1153,28 @@ mod tests {
         assert!(n.stop());
         assert_eq!(n.hist.len(), 3);
         assert_eq!(n.hist[2]["tool_call_id"], "a");
+    }
+
+    #[test]
+    fn resuming_during_a_turn_keeps_its_history_out_of_the_new_session() {
+        let mut n = engine();
+        let (tx, rx) = channel();
+        let (atx, _arx) = channel();
+        let ctl = Ctl::new(vec![json!({"role": "user", "content": "from a"})], atx);
+        n.ctl = Some(ctl.clone());
+        n.rx = Some(rx);
+        let b = vec![json!({"role": "user", "content": "from b"})];
+        n.open("b", String::new(), b.clone());
+        assert!(ctl.stop.load(Ordering::Relaxed));
+        // the old turn finishes after the switch
+        if let Ok(mut h) = ctl.hist.lock() {
+            h.push(json!({"role": "assistant", "content": "late"}));
+        }
+        tx.send(Ev::Done).unwrap();
+        let evs = n.poll();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Done)));
+        assert_eq!(n.hist, b);
+        assert_eq!(n.sid, "b");
     }
 
     #[test]
