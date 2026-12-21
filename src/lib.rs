@@ -4909,7 +4909,7 @@ pub(crate) fn strip_note(v: &str) -> &str {
 
 pub(crate) fn wcfg(f: &str, b: impl AsRef<[u8]>) {
     let r = match std::path::Path::new(f).parent() {
-        Some(d) => std::fs::create_dir_all(d).and_then(|()| sys::save(f, b)),
+        Some(d) => sys::private_dir(d).and_then(|()| sys::save(f, b)),
         None => sys::save(f, b),
     };
     if let Err(e) = r {
