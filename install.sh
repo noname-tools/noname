@@ -17,12 +17,33 @@ case "$(uname -m)" in
 esac
 
 target="$arch-$os"
-url="https://github.com/$repo/releases/latest/download/noname-$target.tar.gz"
+base="https://github.com/$repo/releases/latest/download"
+file="noname-$target.tar.gz"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "downloading noname for $target"
-curl -fsSL "$url" -o "$tmp/noname.tar.gz"
+curl -fsSL "$base/$file" -o "$tmp/noname.tar.gz"
+curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
+
+want="$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/SHA256SUMS")"
+if [ -z "$want" ]; then
+  echo "no checksum for $file in SHA256SUMS, not installing" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  got="$(sha256sum "$tmp/noname.tar.gz" | cut -d' ' -f1)"
+elif command -v shasum >/dev/null 2>&1; then
+  got="$(shasum -a 256 "$tmp/noname.tar.gz" | cut -d' ' -f1)"
+else
+  echo "needs sha256sum or shasum to check the download" >&2
+  exit 1
+fi
+if [ "$got" != "$want" ]; then
+  echo "checksum mismatch for $file (wanted $want, got $got), not installing" >&2
+  exit 1
+fi
+
 tar -xzf "$tmp/noname.tar.gz" -C "$tmp"
 mkdir -p "$dir"
 install -m 755 "$tmp/noname" "$dir/noname"
