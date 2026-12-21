@@ -284,3 +284,75 @@ pub fn inwrap(s: &str, cur: usize, w: usize) -> (Vec<String>, (usize, usize)) {
     }
     (ls, (cx, cy))
 }
+
+/// The visible stand-in for a control character.
+fn visible(c: char) -> char {
+    match c {
+        '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+        '\u{7f}' => '\u{2421}',
+        _ => '\u{fffd}',
+    }
+}
+
+/// Replaces every control character except the newline with a visible stand-in.
+pub(crate) fn defang(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c != '\n' && c.is_control() {
+                visible(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Drops every control character, for text that goes into the window title.
+pub(crate) fn untitled(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Replaces any cell whose symbol holds a control character with a visible stand-in.
+pub(crate) fn defang_buf(b: &mut Buffer) {
+    for c in &mut b.content {
+        if let Some(x) = c.symbol().chars().find(|x| x.is_control()) {
+            c.set_char(visible(x));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::Paragraph;
+
+    #[test]
+    fn controls_become_visible() {
+        assert_eq!(
+            defang("a\x1b]52;c;QQ==\x07b\nc"),
+            "a\u{241b}]52;c;QQ==\u{2407}b\nc"
+        );
+        assert_eq!(untitled("x\x1b]52;c;QQ==\x07y"), "x]52;c;QQ==y");
+    }
+
+    #[test]
+    fn drawn_text_has_no_control_cells() {
+        let mut t = Terminal::new(TestBackend::new(40, 3)).expect("the test backend cannot fail");
+        t.draw(|f| {
+            f.render_widget(Paragraph::new("a\x1b]0;x\x07b\u{9b}c"), f.area());
+            f.buffer_mut()
+                .set_stringn(0, 2, "\x1b[2J", 10, Style::new());
+            f.buffer_mut()[(5, 2)].set_symbol("\x1b");
+            defang_buf(f.buffer_mut());
+        })
+        .expect("the test backend cannot fail");
+        let b = t.backend().buffer();
+        assert!(
+            b.content
+                .iter()
+                .all(|c| !c.symbol().chars().any(char::is_control))
+        );
+        assert_eq!(b[(5, 2)].symbol(), "\u{241b}");
+    }
+}
