@@ -117,15 +117,22 @@ impl Track {
     }
 }
 
-/// The update track: `off` when `NONAME_NO_UPDATE` is set, otherwise the `autoupdate` config file, stable by default.
+/// The update track: `off` when `NONAME_NO_UPDATE` is set to a true value, otherwise the `autoupdate` config file, stable by default.
 pub fn track() -> Track {
-    if std::env::var("NONAME_NO_UPDATE").is_ok() {
+    if std::env::var("NONAME_NO_UPDATE").is_ok_and(|v| env_on(&v)) {
         return Track::Off;
     }
     std::fs::read_to_string(sys::cfgfile("autoupdate"))
         .map(|s| Track::parse(&s))
         // lint-allow(result-to-default): no config file yet, or an unreadable one, means the stable track
         .unwrap_or(Track::Stable)
+}
+
+fn env_on(v: &str) -> bool {
+    !matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
 }
 
 /// Whether automatic updates are on.
@@ -558,6 +565,16 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_update_counts_only_true_values() {
+        for v in ["1", "yes", "true", "on", "x"] {
+            assert!(env_on(v), "{v}");
+        }
+        for v in ["", "0", "false", "no", "off", " OFF "] {
+            assert!(!env_on(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn finds_the_sum_of_one_file() {

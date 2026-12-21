@@ -202,7 +202,7 @@ scan ~/projects/project *
 | `NONAME_COLOR` | how many colours to use: `truecolor` (or `24bit`), `256` or `16`. See [looks.md](looks.md#colours-and-glyphs). |
 | `NONAME_ASCII` | `1` draws plain ASCII instead of symbols, `0` always uses the symbols |
 | `NONAME_MODEL` | model for noname's own agent, as `PROVIDER/MODEL`. `--model` wins over it, and it wins over the saved model. See [engines.md](engines.md#apis-nonames-own-agent). |
-| `NONAME_NO_UPDATE` | turns automatic updates off. Any value counts, even `0` or an empty one. See [install.md](install.md#updates). |
+| `NONAME_NO_UPDATE` | turns automatic updates off. An empty value, `0`, `false`, `no` and `off` leave them on. See [install.md](install.md#updates). |
 | `NONAME_ENV` | environment to start in, when neither `--env` nor a first word names one. Ignored by `noname code`. |
 | `NONAME_OPEN` | command that opens a file you click in the chat. `{}` is the path, `{line}` the line number (`1` when there is none). Without `{}`, the path goes at the end. See [chat.md](chat.md#links-and-copying). |
 | `NONAME_ENGINE_LOG` | a file where noname appends every raw line Codex, opencode or Antigravity sends. Useful for bug reports. The file is never trimmed. Other engines do not write to it. |

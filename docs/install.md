@@ -138,7 +138,7 @@ Every download is checked against the SHA-256 checksum that comes with the relea
 | `.deb`, `.rpm`, AUR | your package manager, or the new package from the releases page |
 | Docker | `docker pull ghcr.io/noname-tools/noname` |
 
-**Turning updates off for good.** Set the environment variable `NONAME_NO_UPDATE` to any value. That counts as `off` no matter what `/noname` says. This is useful on shared machines or in scripts.
+**Turning updates off for good.** Set the environment variable `NONAME_NO_UPDATE` to `1`. That counts as `off` no matter what `/noname` says. This is useful on shared machines or in scripts.
 
 ```sh
 export NONAME_NO_UPDATE=1
