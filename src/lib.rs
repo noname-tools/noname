@@ -4125,6 +4125,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             let tx = a.txt.borrow();
             selhl(f.buffer_mut(), a.msel.or_else(|| a.cvis()), tx.as_ref());
         }
+        text::defang_buf(term.current_buffer_mut());
         let cp = a.cp.get();
         let bar = a.cv.then(|| a.code.as_ref().map(code::Code::bar)).flatten();
         let hs = {
@@ -4999,6 +5000,7 @@ fn ttl(a: &App) -> String {
     } else {
         ""
     };
+    let d = text::untitled(&d);
     match ENV.get() {
         Some(e) => format!("{st}noname {e} · {d}"),
         None => format!("{st}noname · {d}"),

@@ -2910,6 +2910,7 @@ impl App {
             } else {
                 format!("{}  {}", t.nm, t.a)
             };
+            let cmd = crate::text::defang(&cmd);
             self.bs.push(B::Ask(Ask { cmd, ans: None }));
             self.ask = Some(self.bs.len() - 1);
             if let Some(l) = cl(&mut self.en) {
