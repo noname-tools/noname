@@ -2657,11 +2657,17 @@ impl App {
             return true;
         }
         let sid = self.session_id();
+        // the prompt being sent may point at pasted images, which are read after this restart
+        let imgs = std::mem::take(&mut self.imgs);
         if sid.is_empty() {
+            // a new session has no transcript to load, so the chat on screen stays as it was
+            let bs = std::mem::take(&mut self.bs);
             self.lcmd("clear");
+            self.bs.splice(0..0, bs);
         } else {
             self.lresume(&sid);
         }
+        self.imgs = imgs;
         if self.en.as_mut().is_some_and(|e| !e.alive()) {
             self.bs.push(B::Sys(
                 "claude is not running and could not be restarted".into(),
