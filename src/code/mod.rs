@@ -2154,8 +2154,8 @@ impl Code {
         b.set_stringn(rx, r.y, &rt, rw, st(FA()));
     }
 
-    fn draw_help(&self, f: &mut Frame) {
-        let keys: &[(&str, &str)] = &[
+    fn help_keys(&self) -> Vec<(&'static str, &'static str)> {
+        let keys: &[(&'static str, &'static str)] = &[
             ("ctrl+p", "open a file by name"),
             ("ctrl+b", "show or hide the file tree"),
             ("tab / esc", "editor / file tree"),
@@ -2184,10 +2184,21 @@ impl Code {
             ("ctrl+arrows", "jump by word"),
             ("shift+tab", "outdent the line"),
             ("ctrl+r", "load the file again from disk"),
-            ("ctrl+l", "send the selection to the chat"),
-            ("ctrl+e", "back to the chat"),
-            ("ctrl+q", "quit (noname code) or back to the chat"),
         ];
+        let chat: &[(&str, &str)] = if self.solo {
+            &[("ctrl+q", "quit")]
+        } else {
+            &[
+                ("ctrl+l", "send the selection to the chat"),
+                ("ctrl+e", "back to the chat"),
+                ("ctrl+q", "back to the chat"),
+            ]
+        };
+        keys.iter().chain(chat).copied().collect()
+    }
+
+    fn draw_help(&self, f: &mut Frame) {
+        let keys = self.help_keys();
         let a = f.area();
         let w = 80.min(a.width);
         let h = u16::try_from(keys.len() + 4)
@@ -2294,6 +2305,15 @@ mod tests {
         assert_eq!(press(&mut c, K::Char('q'), M::CONTROL), Out::Quit);
         press(&mut c, K::Char('w'), M::CONTROL);
         assert!(c.tabs.is_empty());
+    }
+
+    #[test]
+    fn help_in_noname_code_has_no_chat_keys() {
+        let s = crate::scratch::Scratch::new("code-help");
+        let solo = Code::new(s.path(), /* solo = */ true).help_keys();
+        assert!(!solo.iter().any(|(_, d)| d.contains("chat")));
+        let over = Code::new(s.path(), /* solo = */ false).help_keys();
+        assert!(over.iter().any(|(k, _)| *k == "ctrl+e"));
     }
 
     #[test]
