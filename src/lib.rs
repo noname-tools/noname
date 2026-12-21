@@ -272,7 +272,7 @@ pub mod pal {
     pub fn LI() -> Color {
         c(4)
     }
-    /// Second accent colour.
+    /// Second accent colour, also used for numbers in the code editor.
     pub fn L2() -> Color {
         c(5)
     }
@@ -292,7 +292,7 @@ pub mod pal {
     pub fn RD() -> Color {
         c(9)
     }
-    /// Pink, used for numbers and task or question highlights.
+    /// Pink, used for numbers in the chat and for tasks, questions and permission prompts.
     pub fn PK() -> Color {
         c(10)
     }
