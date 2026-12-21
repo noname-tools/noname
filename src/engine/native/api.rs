@@ -64,13 +64,19 @@ pub(crate) fn headers(api: Api, key: &str) -> Vec<(String, String)> {
 /// The request body for `model` with the history `msgs` and tool definitions `tools`.
 pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Value {
     match api {
-        Api::Openai => json!({
-            "model": model,
-            "messages": msgs,
-            "tools": tools,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        }),
+        Api::Openai => {
+            let mut b = json!({
+                "model": model,
+                "messages": msgs,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            // some providers reject an empty tool list, so an agent without tools sends none
+            if tools.as_array().is_some_and(|t| !t.is_empty()) {
+                b["tools"] = tools.clone();
+            }
+            b
+        }
         Api::Anthropic => {
             let system: String = msgs
                 .iter()
@@ -87,14 +93,17 @@ pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Valu
                     json!({"name": f["name"], "description": f["description"], "input_schema": f["parameters"]})
                 })
                 .collect();
-            json!({
+            let mut b = json!({
                 "model": model,
                 "max_tokens": 16000,
                 "system": system,
                 "messages": anthropic(msgs),
-                "tools": tools,
                 "stream": true,
-            })
+            });
+            if !tools.is_empty() {
+                b["tools"] = Value::Array(tools);
+            }
+            b
         }
     }
 }
@@ -370,6 +379,16 @@ mod tests {
                 .get("extra_content")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_empty_tool_list_is_left_out() {
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        for api in [Api::Openai, Api::Anthropic] {
+            assert!(body(api, "m", &msgs, &json!([])).get("tools").is_none());
+            let b = body(api, "m", &msgs, &super::super::tools::defs());
+            assert_eq!(b["tools"].as_array().map(Vec::len), Some(6));
+        }
     }
 
     #[test]

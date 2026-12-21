@@ -256,6 +256,12 @@ fn agent_names() -> Vec<String> {
     v
 }
 
+/// Whether `x` from an agent's `tools:` line names native tool `n`. Case does not matter, so
+/// Claude Code names like `Read` or `Bash(git:*)` select `read` and `bash`.
+fn tool_is(x: &str, n: &str) -> bool {
+    x.split('(').next().unwrap_or(x).eq_ignore_ascii_case(n)
+}
+
 /// The tool definitions an agent may use.
 fn defs_for(a: Option<&Agent>) -> Value {
     let all = tools::defs();
@@ -267,7 +273,7 @@ fn defs_for(a: Option<&Agent>) -> Value {
                 .filter(|t| {
                     t["function"]["name"]
                         .as_str()
-                        .is_some_and(|n| a.tools.iter().any(|x| x == n))
+                        .is_some_and(|n| a.tools.iter().any(|x| tool_is(x, n)))
                 })
                 .cloned()
                 .collect(),
@@ -997,6 +1003,15 @@ mod tests {
         assert!(
             system(&[], Some(&a)).ends_with("# You are the agent \"reviewer\"\n\nReview only.")
         );
+        let c = parse_agent("claude", "---\ntools: Read, Grep, Bash(git:*)\n---\n");
+        let defs = defs_for(Some(&c));
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "bash", "grep"]);
         let b = parse_agent("plain", "Just do it.");
         assert_eq!((b.prompt.as_str(), b.tools.len()), ("Just do it.", 0));
         assert_eq!(defs_for(Some(&b)), tools::defs());
