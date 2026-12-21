@@ -1019,6 +1019,17 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_codex_empties_the_usage_bars() {
+        let mut a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
+        a.ctx = 20.0;
+        a.h5 = 40.0;
+        a.d7 = 10.0;
+        a.switch("codex\t");
+        assert_eq!((a.ctx, a.h5, a.d7), (-1.0, -1.0, -1.0));
+        assert!(!a.limits());
+    }
+
+    #[test]
     fn switching_engines_keeps_the_chat_and_hands_it_to_the_next_message() {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         a.apply(Ev::User("hi".into()));

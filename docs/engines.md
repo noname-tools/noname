@@ -87,7 +87,7 @@ Every engine shows its answers, tool calls and diffs in the same chat, and every
 | ACP agents | the agent, kept running | yes | conversation, as a new session | no |
 | APIs | noname's own agent | yes | conversation | no |
 
-Only Claude reports context, the 5-hour and weekly limits, and what an answer cost. On other engines the usage bars stay empty, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
+Only Claude reports context, the 5-hour and weekly limits, and what an answer cost. On other engines the footer leaves the usage bars out, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
 
 On every engine but Claude, rewind only goes back in the conversation. Your files stay as they are.
 
