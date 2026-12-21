@@ -153,8 +153,9 @@ pub mod pal {
             if k.starts_with('#') {
                 continue;
             }
+            let v = crate::strip_note(v);
             if k == "desc" {
-                desc = v.trim().to_string();
+                desc = v.to_string();
             } else if let (Some(i), Some(x)) = (KEYS.iter().position(|n| *n == k), hx(v)) {
                 c[i] = x;
             }
@@ -4857,6 +4858,13 @@ pub(crate) fn rmfile(p: impl AsRef<std::path::Path>) {
 
 static CFGERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+pub(crate) fn strip_note(v: &str) -> &str {
+    let v = v.trim();
+    v.char_indices()
+        .find(|&(i, c)| c == '#' && v[..i].ends_with(char::is_whitespace))
+        .map_or(v, |(i, _)| v[..i].trim_end())
+}
+
 pub(crate) fn wcfg(f: &str, b: impl AsRef<[u8]>) {
     let r = match std::path::Path::new(f).parent() {
         Some(d) => std::fs::create_dir_all(d).and_then(|()| sys::save(f, b)),
@@ -6551,5 +6559,16 @@ mod audit_fix_tests {
             pal::pick(Some("mocha".into()), None),
             pal::pick(None, Some("mocha".into()))
         );
+    }
+
+    #[test]
+    fn a_note_after_a_value_is_ignored() {
+        assert_eq!(strip_note(" #fff # note"), "#fff");
+        assert_eq!(strip_note("#b497ff"), "#b497ff");
+        assert_eq!(
+            strip_note("https://a.example/v1#x"),
+            "https://a.example/v1#x"
+        );
+        assert_eq!(pal::parse("t", "desc = calm # mine").desc, "calm");
     }
 }

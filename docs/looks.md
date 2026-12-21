@@ -41,7 +41,7 @@ base    = #0a0a0a
 red     = #f00
 ```
 
-Colours are hex, with or without `#`, as six digits or three (`#f00` is `#ff0000`). Lines that start with `#` are comments. A line with an unknown key or a colour noname cannot read is skipped. Do not put a comment after a colour on the same line, because then the colour cannot be read.
+Colours are hex, with or without `#`, as six digits or three (`#f00` is `#ff0000`). Lines that start with `#` are comments. A line with an unknown key or a colour noname cannot read is skipped. A `#` after a space ends the value, so `fg = #fff # note` works.
 
 | Key | What it colours |
 |---|---|

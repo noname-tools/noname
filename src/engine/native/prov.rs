@@ -90,13 +90,13 @@ pub(crate) fn dir() -> String {
     crate::sys::cfgfile("providers")
 }
 
-/// `key = value` lines of a flat file; `#` starts a comment line, keys are lowercase.
+/// `key = value` lines of a flat file; `#` starts a comment line or, after a space, a note behind the value; keys are lowercase.
 pub(crate) fn kv(src: &str) -> BTreeMap<String, String> {
     src.lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+        .map(|(k, v)| (k.trim().to_lowercase(), crate::strip_note(v).to_string()))
         .collect()
 }
 
@@ -222,6 +222,13 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_after_a_value_is_ignored() {
+        let m = kv("model = gpt-x # the fast one\nurl = https://a.example/v1#frag");
+        assert_eq!(m["model"], "gpt-x");
+        assert_eq!(m["url"], "https://a.example/v1#frag");
+    }
 
     #[test]
     fn a_file_extends_the_builtin_provider() {
