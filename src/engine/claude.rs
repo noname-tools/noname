@@ -809,7 +809,19 @@ const PM: [&str; 5] = [
 ];
 
 fn rd(r: impl io::Read + Send + 'static) -> Receiver<Value> {
+    rdx(r, None::<io::Empty>)
+}
+
+/// Lines of claude's stderr kept to explain why it exited.
+const ERRN: usize = 6;
+
+/// Like [`rd`], and the closing `_eof` event carries the last lines of `err` as `stderr`.
+fn rdx(
+    r: impl io::Read + Send + 'static,
+    err: Option<impl io::Read + Send + 'static>,
+) -> Receiver<Value> {
     let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
+    let tail = err.map(errtail);
     thread::spawn(move || {
         for l in crate::sys::lines(r) {
             if let Ok(v) = serde_json::from_str::<Value>(&l)
@@ -818,9 +830,48 @@ fn rd(r: impl io::Read + Send + 'static) -> Receiver<Value> {
                 break;
             }
         }
-        let _ = tx.send(json!({"type": "_eof"}));
+        let mut eof = json!({"type": "_eof"});
+        if let Some((buf, done)) = tail {
+            // claude writes its last words right before it exits, so give the reader a moment to catch them;
+            // a child that still holds stderr open must not hold back the end of the session
+            // lint-allow(drop-call-result): a timeout only means the tail read so far is shown
+            let _ = done.recv_timeout(std::time::Duration::from_millis(300));
+            let t = buf
+                .lock()
+                .map(|b| b.iter().cloned().collect::<Vec<_>>().join("\n"));
+            eof["stderr"] = t.unwrap_or_default().into();
+        }
+        let _ = tx.send(eof);
     });
     rx
+}
+
+/// Reads `r` on a thread and keeps its last [`ERRN`] non-empty lines; the receiver hears when `r` closes.
+fn errtail(
+    r: impl io::Read + Send + 'static,
+) -> (
+    std::sync::Arc<std::sync::Mutex<VecDeque<String>>>,
+    Receiver<()>,
+) {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let b = buf.clone();
+    thread::spawn(move || {
+        for l in crate::sys::lines(r) {
+            let l = strip(l.trim());
+            if l.is_empty() {
+                continue;
+            }
+            if let Ok(mut b) = b.lock() {
+                if b.len() == ERRN {
+                    b.pop_front();
+                }
+                b.push_back(l);
+            }
+        }
+        let _ = tx.send(());
+    });
+    (buf, rx)
 }
 
 fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
@@ -854,11 +905,14 @@ fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
         .env("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     track(&c);
     let i = c.stdin.take().expect("stdin is piped above");
-    let rx = rd(c.stdout.take().expect("stdout is piped above"));
+    let rx = rdx(
+        c.stdout.take().expect("stdout is piped above"),
+        c.stderr.take(),
+    );
     Ok((c, i, rx))
 }
 
@@ -1145,6 +1199,8 @@ impl App {
     pub(crate) fn seteffort(&mut self, v: &str) {
         self.effs = v.to_string();
         if let Some(l) = cl(&mut self.en) {
+            // /clear and resume restart claude with these args, so they must carry the new effort
+            l.args = with_opt(&l.args, "--effort", v);
             l.cre = true;
         }
         if self.claude() {
@@ -1648,15 +1704,21 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
         }
         ("rate_limit_event", _) => {
             let i = &e["rate_limit_info"];
-            let Some(u) = i["utilization"].as_f64() else {
-                return Ok(vec![]);
+            let pct = |v: &Value| v["utilization"].as_f64().map(|u| (u * 100.0) as f32);
+            let w = &i["unifiedWindows"];
+            let (h5, d7) = if w.is_object() {
+                (pct(&w["five_hour"]), pct(&w["seven_day"]))
+            } else {
+                match i["rateLimitType"].as_str().unwrap_or("") {
+                    "five_hour" => (pct(i), None),
+                    "seven_day" => (None, pct(i)),
+                    _ => (None, None),
+                }
             };
-            let u = Some((u * 100.0) as f32);
-            match i["rateLimitType"].as_str().unwrap_or("") {
-                "five_hour" => Ev::Limits { h5: u, d7: None },
-                "seven_day" => Ev::Limits { h5: None, d7: u },
-                _ => return Ok(vec![]),
+            if h5.is_none() && d7.is_none() {
+                return Ok(vec![]);
             }
+            Ev::Limits { h5, d7 }
         }
         _ => return Err(e),
     };
@@ -2217,7 +2279,11 @@ impl App {
             "clear" | "new" => {
                 let args: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
                 let old = self.session_id();
-                if let Ok(mut n) = App::live(args) {
+                let n = App::live(args);
+                if let Err(e) = &n {
+                    self.bs.push(B::Sys(format!("clear failed: {e}")));
+                }
+                if let Ok(mut n) = n {
                     n.tc = self.t;
                     n.t = self.t;
                     n.hist = std::mem::take(&mut self.hist);
@@ -2768,11 +2834,17 @@ impl App {
             return true;
         }
         let sid = self.session_id();
+        // the prompt being sent may point at pasted images, which are read after this restart
+        let imgs = std::mem::take(&mut self.imgs);
         if sid.is_empty() {
+            // a new session has no transcript to load, so the chat on screen stays as it was
+            let bs = std::mem::take(&mut self.bs);
             self.lcmd("clear");
+            self.bs.splice(0..0, bs);
         } else {
             self.lresume(&sid);
         }
+        self.imgs = imgs;
         if self.en.as_mut().is_some_and(|e| !e.alive()) {
             self.bs.push(B::Sys(
                 "claude is not running and could not be restarted".into(),
@@ -3688,6 +3760,15 @@ impl App {
                     l.pq.clear();
                 }
                 self.lgone("stopped: the Claude session ended");
+                for b in self.bs.iter_mut() {
+                    if let B::Tl(t) = b
+                        && t.st == St::Run
+                    {
+                        t.st = St::Err;
+                        t.t1 = self.t;
+                        t.sum = "interrupted".into();
+                    }
+                }
                 if let Some(i) = self.ask.take()
                     && let Some(B::Ask(a)) = self.bs.get_mut(i)
                 {
@@ -3696,6 +3777,22 @@ impl App {
                 self.qa = None;
                 self.sb = None;
                 self.bs.push(B::Sys("claude exited".into()));
+                for l in sv(&e, "stderr").lines() {
+                    self.bs.push(B::Sys(one(l, 200)));
+                }
+                // a resume claude refused (an unknown id) ends before it answers init; relaunching it would fail the same way
+                let sid = self.session_id();
+                if self.cinfo.is_null()
+                    && !sid.is_empty()
+                    && let Some(l) = cl(&mut self.en)
+                    && resumes(&l.args)
+                {
+                    l.sid.clear();
+                    self.bs.push(B::Sys(format!(
+                        "could not resume {}, the next prompt starts a new session",
+                        &sid[..8.min(sid.len())]
+                    )));
+                }
             }
             _ => {}
         }
@@ -4281,6 +4378,106 @@ mod queue_tests {
         }));
         a.w0 = 0.0;
         (a, cat)
+    }
+
+    #[test]
+    fn effort_survives_a_restart() {
+        let (mut a, _c) = fake();
+        if let Some(l) = cl(&mut a.en) {
+            l.args = vec!["--effort".into(), "low".into(), "-c".into()];
+        }
+        a.seteffort("high");
+        let args = clr(&a.en).map(|l| fresh(&l.args)).unwrap_or_default();
+        assert_eq!(args, ["--effort", "high"]);
+    }
+
+    #[test]
+    fn rate_limit_events_read_both_windows() {
+        let (mut a, _c) = fake();
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/claude/agent.jsonl"
+        );
+        let src = std::fs::read_to_string(p).expect("fixture exists");
+        let l = src
+            .lines()
+            .find(|l| l.contains("\"rate_limit_event\""))
+            .expect("the fixture has a rate limit event");
+        a.ev(serde_json::from_str(l).expect("fixture lines are JSON"));
+        assert_eq!((a.h5.round(), a.d7.round()), (21.0, 69.0));
+        a.ev(json!({"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "seven_day", "utilization": 0.5}}));
+        assert_eq!((a.h5.round(), a.d7.round()), (21.0, 50.0));
+    }
+
+    #[test]
+    fn running_tools_stop_when_claude_exits() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.t = 5;
+        a.ev(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 9"}}]}}));
+        a.t = 9;
+        a.ev(json!({"type": "_eof"}));
+        let Some(B::Tl(t)) = a.bs.first() else {
+            panic!("the tool call is the first block")
+        };
+        assert_eq!((t.st, t.t1, t.sum.as_str()), (St::Err, 9, "interrupted"));
+    }
+
+    #[test]
+    fn eof_carries_the_end_of_stderr() {
+        let err: String = (1..=9).map(|i| format!("line {i}\n\n")).collect();
+        let rx = rdx(
+            io::Cursor::new("{\"type\": \"x\"}\n"),
+            Some(io::Cursor::new(err)),
+        );
+        let evs: Vec<Value> = rx.iter().collect();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1]["type"], "_eof");
+        assert_eq!(
+            evs[1]["stderr"],
+            "line 4\nline 5\nline 6\nline 7\nline 8\nline 9"
+        );
+    }
+
+    #[test]
+    fn a_refused_resume_starts_fresh_next_time() {
+        let (mut a, _c) = fake();
+        if let Some(l) = cl(&mut a.en) {
+            l.args = vec!["--resume".into(), "0123456789".into()];
+            l.sid = "0123456789".into();
+        }
+        a.bs.clear();
+        a.ev(
+            json!({"type": "_eof", "stderr": "No conversation found with session ID: 0123456789"}),
+        );
+        assert_eq!(a.session_id(), "");
+        let sys: Vec<&str> =
+            a.bs.iter()
+                .filter_map(|b| match b {
+                    B::Sys(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            sys,
+            [
+                "claude exited",
+                "No conversation found with session ID: 0123456789",
+                "could not resume 01234567, the next prompt starts a new session",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_id_after_a_later_exit() {
+        let (mut a, _c) = fake();
+        if let Some(l) = cl(&mut a.en) {
+            l.args = vec!["--resume".into(), "0123456789".into()];
+            l.sid = "0123456789".into();
+        }
+        a.cinfo = json!({"commands": []});
+        a.ev(json!({"type": "_eof"}));
+        assert_eq!(a.session_id(), "0123456789");
     }
 
     #[test]
