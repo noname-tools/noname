@@ -719,13 +719,14 @@ impl Engine for Acp {
         if !self.primed && self.sid.is_none() && !sk.is_empty() && !p.text.starts_with('/') {
             pre.push(super::skill_text(&sk));
         }
-        if !p.text.starts_with('/')
-            && let Some(c) = self.carry.take()
-        {
-            pre.push(c);
-        }
+        let carry = if p.text.starts_with('/') {
+            None
+        } else {
+            self.carry.take()
+        };
+        pre.extend(carry.clone());
         pre.push(p.text.to_string());
-        self.primed = true;
+        let primed = std::mem::replace(&mut self.primed, true);
         self.mode = p.mode;
         let mut blocks: Vec<Value> = p
             .imgs
@@ -737,7 +738,10 @@ impl Engine for Acp {
             self.kill();
             self.queued = Some(blocks);
             if let Err(e) = self.start() {
+                // nothing was sent: the next message brings the skills and the kept chat along
                 self.queued = None;
+                self.carry = carry;
+                self.primed = primed;
                 return Err(e);
             }
             return Ok(());
@@ -1264,6 +1268,22 @@ mod tests {
             e.send(&p).is_err(),
             "the message must start the agent again, not vanish"
         );
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_chat_for_the_next_message() {
+        let mut e = Acp::new("/nonexistent/noname-test-agent", vec![]);
+        e.carry = Some("kept chat".into());
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        assert!(e.send(&p).is_err());
+        assert_eq!(e.carry.as_deref(), Some("kept chat"));
+        assert!(!e.primed);
     }
 
     #[test]
