@@ -4468,7 +4468,8 @@ fn burst(
             }
         }
     }
-    if n >= 3 {
+    let typed_line = s.find('\n') == Some(s.len() - 1);
+    if n >= 3 && !typed_line {
         nx.extend(end);
         return Ok(Event::Paste(s));
     }
@@ -6497,6 +6498,14 @@ mod fix_tests {
         ]);
         assert_eq!(e, kev(KeyCode::Char('a'), false));
         assert_eq!(nx.len(), 2);
+        let (e, nx) = run_burst(vec![
+            kev(KeyCode::Char('o'), false),
+            kev(KeyCode::Char('k'), false),
+            kev(KeyCode::Char('!'), false),
+            kev(KeyCode::Enter, false),
+        ]);
+        assert_eq!(e, kev(KeyCode::Char('o'), false));
+        assert_eq!(nx.len(), 3);
         let (e, nx) = run_burst(vec![
             kev(KeyCode::Up, false),
             kev(KeyCode::Char('a'), false),
