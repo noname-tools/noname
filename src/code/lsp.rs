@@ -726,9 +726,10 @@ mod tests {
 
     #[test]
     fn odd_uris_do_not_panic() {
-        assert_eq!(path("file:///%\u{20ac}"), Some(PathBuf::from("/%\u{20ac}")));
-        assert_eq!(path("file:///a%20b"), Some(PathBuf::from("/a b")));
-        assert_eq!(path("file:///a%2"), Some(PathBuf::from("/a%2")));
+        let p = |s: &str| Some(PathBuf::from(if cfg!(windows) { &s[1..] } else { s }));
+        assert_eq!(path("file:///%\u{20ac}"), p("/%\u{20ac}"));
+        assert_eq!(path("file:///a%20b"), p("/a b"));
+        assert_eq!(path("file:///a%2"), p("/a%2"));
     }
 
     #[test]
