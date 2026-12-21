@@ -290,6 +290,17 @@ impl Acp {
                 return vec![];
             }
             let mut m = sv(e, "message");
+            if w == Want::Load {
+                self.loading = false;
+                self.sid = None;
+                let mut out = vec![Ev::Reply(format!(
+                    "**{}:** cannot resume the session ({}), starting a new one",
+                    self.name,
+                    one(&m, 160)
+                ))];
+                out.extend(self.open());
+                return out;
+            }
             if w == Want::Init || w == Want::New {
                 m = format!("{m}; sign in to {} first if it needs that", self.name);
                 // without a session the agent is no use: the next message starts it again
@@ -929,6 +940,42 @@ mod tests {
         assert!(
             a.bs.iter()
                 .any(|b| matches!(b, B::T(t) if t.contains("cannot resume")))
+        );
+    }
+
+    #[test]
+    fn a_failed_resume_starts_a_new_session_and_sends_the_prompt() {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.sid = Some("gone".into());
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        let mut a = App::with_engine(Box::new(e)).expect("app");
+        a.inp = "hi".into();
+        a.submit();
+        a.feed(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}}));
+        a.feed(json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "no such session"}}));
+        assert!(a.busy);
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::T(t) if t.contains("no such session")))
+        );
+        a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"sessionId": "fresh"}}));
+        let sent = s.sent();
+        let methods: Vec<String> = sent.iter().map(|v| sv(v, "method")).collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "session/load",
+                "session/new",
+                "session/prompt"
+            ]
+        );
+        assert_eq!(sent[3]["params"]["sessionId"], "fresh");
+        assert_eq!(
+            a.en.as_ref().and_then(|e| e.session()).as_deref(),
+            Some("fresh")
         );
     }
 
