@@ -443,7 +443,7 @@ fn tokens(m: &Value) -> u64 {
     ]
     .iter()
     .map(|k| m[*k].as_u64().unwrap_or(0))
-    .sum()
+    .fold(0, u64::saturating_add)
 }
 
 /// Token counts the way Claude Code prints them: `174.7k`, `76.4m`, `13.6b`.
@@ -624,12 +624,13 @@ pub(crate) fn live(roots: &[std::path::PathBuf], after: i64, upto: i64, tz: i64)
             if !sub {
                 msgs += 1;
             }
-            e.tools += r.tools;
+            e.tools = e.tools.saturating_add(r.tools);
             if let Some((model, v)) = r.usage {
-                *e.tok.entry(model.clone()).or_default() += v.iter().sum::<u64>();
+                let t = e.tok.entry(model.clone()).or_default();
+                *t = v.iter().fold(*t, |a, &b| a.saturating_add(b));
                 let s = usage.entry(model).or_default();
                 for (a, b) in s.iter_mut().zip(v) {
-                    *a += b;
+                    *a = a.saturating_add(b);
                 }
             }
         }
@@ -845,7 +846,11 @@ pub(crate) fn trim(st: &Value, cut: i64) -> Value {
         ("totalMessages", "messageCount"),
         ("totalSessions", "sessionCount"),
     ] {
-        let gone: u64 = acts.iter().filter(late).map(|d| n(d, k)).sum();
+        let gone: u64 = acts
+            .iter()
+            .filter(late)
+            .map(|d| n(d, k))
+            .fold(0, u64::saturating_add);
         o[t] = n(st, t).saturating_sub(gone).into();
     }
     let mut gone: std::collections::BTreeMap<String, u64> = Default::default();
@@ -856,7 +861,8 @@ pub(crate) fn trim(st: &Value, cut: i64) -> Value {
         .filter(late)
     {
         for (m, x) in d["tokensByModel"].as_object().into_iter().flatten() {
-            *gone.entry(m.clone()).or_default() += x.as_u64().unwrap_or(0);
+            let g = gone.entry(m.clone()).or_default();
+            *g = g.saturating_add(x.as_u64().unwrap_or(0));
         }
     }
     for (m, g) in gone {
@@ -927,18 +933,24 @@ pub(crate) fn merge(st: &Value, lv: &Value, today: i64) -> Value {
                 "cacheReadInputTokens",
                 "cacheCreationInputTokens",
             ] {
-                let t = o["modelUsage"][m][k].as_u64().unwrap_or(0) + n(u, k);
+                let t = o["modelUsage"][m][k]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(n(u, k));
                 o["modelUsage"][m][k] = t.into();
             }
         }
     }
     for k in ["totalSessions", "totalMessages"] {
-        o[k] = (n(&o, k) + n(lv, k)).into();
+        o[k] = n(&o, k).saturating_add(n(lv, k)).into();
     }
     if let Some(h) = lv["hourCounts"].as_object() {
         for (k, x) in h {
-            o["hourCounts"][k] =
-                (o["hourCounts"][k].as_u64().unwrap_or(0) + x.as_u64().unwrap_or(0)).into();
+            o["hourCounts"][k] = o["hourCounts"][k]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(x.as_u64().unwrap_or(0))
+                .into();
         }
     }
     if lv["longestSession"]["duration"].as_u64() > o["longestSession"]["duration"].as_u64() {
@@ -1092,14 +1104,15 @@ pub(crate) fn stats_lines(
         for d in st["dailyModelTokens"].as_array().into_iter().flatten() {
             if day(d["date"].as_str().unwrap_or("")).is_some_and(|x| x >= lo) {
                 for (k, x) in d["tokensByModel"].as_object().into_iter().flatten() {
-                    *by.entry(k.clone()).or_default() += x.as_u64().unwrap_or(0);
+                    let t = by.entry(k.clone()).or_default();
+                    *t = t.saturating_add(x.as_u64().unwrap_or(0));
                 }
             }
         }
         ms = by.into_iter().map(|(k, t)| (k, t, None)).collect();
     }
     ms.sort_by_key(|x| std::cmp::Reverse(x.1));
-    let total: u64 = ms.iter().map(|x| x.1).sum();
+    let total: u64 = ms.iter().map(|x| x.1).fold(0, u64::saturating_add);
     let mut days: Vec<i64> = acts
         .iter()
         .filter(|x| x.0 >= lo && msgs(x.1) > 0)
@@ -1180,7 +1193,7 @@ pub(crate) fn stats_lines(
         acts.iter()
             .filter(|x| x.0 >= lo)
             .map(|x| x.1["sessionCount"].as_u64().unwrap_or(0))
-            .sum()
+            .fold(0, u64::saturating_add)
     };
     let ls = &st["longestSession"];
     // a shorter range also takes the longest session that started in it (counted from the logs, not in Claude Code's cache)
@@ -1223,7 +1236,7 @@ pub(crate) fn stats_lines(
         let sum = |k: &str| {
             ms.iter()
                 .map(|x| x.2.map_or(0, |u| u[k].as_u64().unwrap_or(0)))
-                .sum::<u64>()
+                .fold(0u64, u64::saturating_add)
         };
         v.push((
             'f',
@@ -1266,6 +1279,18 @@ mod tests {
         let h = home.path().to_string_lossy().to_string();
         let v = memory_files_in("~/proj", &h, &format!("{h}/.claude"));
         assert_eq!(v, ["~/CLAUDE.md", "CLAUDE.md"]);
+    }
+
+    #[test]
+    fn huge_counters_saturate() {
+        let big = json!({"modelUsage": {"m": {"inputTokens": u64::MAX}}, "totalSessions": u64::MAX,
+            "hourCounts": {"3": u64::MAX}});
+        let lv = json!({"dailyActivity": [{"date": "2026-01-01"}], "modelUsage": {"m": {"inputTokens": 5}},
+            "totalSessions": 7, "hourCounts": {"3": 9}});
+        let o = merge(&big, &lv, 20000);
+        assert_eq!(o["modelUsage"]["m"]["inputTokens"], u64::MAX);
+        assert_eq!(o["totalSessions"], u64::MAX);
+        assert_eq!(o["hourCounts"]["3"], u64::MAX);
     }
 
     #[test]
