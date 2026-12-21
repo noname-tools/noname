@@ -118,8 +118,8 @@ pub fn path(u: &str) -> Option<PathBuf> {
     let mut i = 0;
     while i < raw.len() {
         if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(h) = s.get(i + 1..i + 3)
+            && let Ok(x) = u8::from_str_radix(h, 16)
         {
             b.push(x);
             i += 3;
@@ -225,33 +225,34 @@ fn frame(v: &Value) -> Vec<u8> {
     o
 }
 
+const MAXMSG: usize = 64 << 20;
+const MAXHEAD: u64 = 8192;
+
+/// Reads one framed message body, `None` when the stream ends, breaks or announces too much.
+fn readmsg(r: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.by_ref().take(MAXHEAD).read_line(&mut h).ok()? == 0 || !h.ends_with('\n') {
+            return None;
+        }
+        let h = h.trim();
+        if h.is_empty() {
+            break;
+        }
+        if let Some(n) = h.strip_prefix("Content-Length:") {
+            len = n.trim().parse().ok().filter(|&n| n <= MAXMSG)?;
+        }
+    }
+    let mut b = vec![0u8; len];
+    r.read_exact(&mut b).ok()?;
+    Some(b)
+}
+
 fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(out);
-        loop {
-            let mut len = 0usize;
-            loop {
-                let mut h = String::new();
-                match r.read_line(&mut h) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                let h = h.trim();
-                if h.is_empty() {
-                    break;
-                }
-                if let Some(n) = h.strip_prefix("Content-Length:") {
-                    // lint-allow(swallowed-error): a broken header means the stream is out of sync; the reader stops and `poll` reports the server as stopped
-                    let Ok(n) = n.trim().parse() else {
-                        return;
-                    };
-                    len = n;
-                }
-            }
-            let mut b = vec![0u8; len];
-            if r.read_exact(&mut b).is_err() {
-                return;
-            }
+        while let Some(b) = readmsg(&mut r) {
             if let Ok(v) = serde_json::from_slice::<Value>(&b)
                 && tx.send(v).is_err()
             {
@@ -721,5 +722,22 @@ mod tests {
                 msg: "bad thing".into()
             }
         );
+    }
+
+    #[test]
+    fn odd_uris_do_not_panic() {
+        assert_eq!(path("file:///%\u{20ac}"), Some(PathBuf::from("/%\u{20ac}")));
+        assert_eq!(path("file:///a%20b"), Some(PathBuf::from("/a b")));
+        assert_eq!(path("file:///a%2"), Some(PathBuf::from("/a%2")));
+    }
+
+    #[test]
+    fn frames_are_capped() {
+        let mut ok: &[u8] = b"Content-Length: 2\r\n\r\n{}";
+        assert_eq!(readmsg(&mut ok), Some(b"{}".to_vec()));
+        let mut big: &[u8] = b"Content-Length: 100000000000\r\n\r\n";
+        assert_eq!(readmsg(&mut big), None);
+        let long = vec![b'x'; 100_000];
+        assert_eq!(readmsg(&mut &long[..]), None);
     }
 }
