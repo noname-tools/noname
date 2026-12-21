@@ -1874,7 +1874,6 @@ impl App {
                 let n = LAYOUT[j].1.len();
                 setlay(j, (lay(j) + n - 1) % n);
             }
-            Setting::Opacity => self.setopac(/* less = */ false),
             _ => {}
         }
     }
@@ -3398,6 +3397,12 @@ impl App {
                 KeyCode::Esc => self.ns = None,
                 KeyCode::Up => self.ns = Some(sel.saturating_sub(1)),
                 KeyCode::Down => self.ns = Some((sel + 1).min(n - 1)),
+                KeyCode::Left | KeyCode::Right if SETTINGS[sel] == Setting::Opacity => {
+                    self.opacstep(
+                        /* less = */ k.code == KeyCode::Left,
+                        /* wrap = */ false,
+                    )
+                }
                 KeyCode::Left => self.nback(SETTINGS[sel]),
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.nrun(SETTINGS[sel]),
                 _ => {}
