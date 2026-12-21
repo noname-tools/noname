@@ -14,7 +14,7 @@ pub(crate) fn menu(a: &App) -> Vec<(String, String)> {
     let Some(q) = a.inp.strip_prefix('/').filter(|_| !dlg(a)) else {
         return vec![];
     };
-    if q.contains(' ') || a.inp.contains('\n') {
+    if q.contains(' ') || a.inp.contains('\n') || a.mhide.as_deref() == Some(a.inp.as_str()) {
         return vec![];
     }
     let mut cs = a.cmds();
