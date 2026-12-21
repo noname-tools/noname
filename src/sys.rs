@@ -249,6 +249,62 @@ pub fn adopt(c: &Child) {
     }
 }
 
+/// How many events an engine reader queues before it waits for the interface to catch up.
+pub(crate) const QCAP: usize = 8192;
+
+/// The longest line `lines` returns; a longer one is skipped without being kept in memory.
+pub(crate) const MAXLINE: usize = 32 << 20;
+
+/// The lines of a reader, like `BufRead::lines`, but a line over `MAXLINE` is dropped and a read error ends the stream.
+pub(crate) struct Lines<R>(std::io::BufReader<R>);
+
+/// Reads `r` line by line with a cap on the length of one line.
+pub(crate) fn lines<R: std::io::Read>(r: R) -> Lines<R> {
+    Lines(std::io::BufReader::new(r))
+}
+
+impl<R: std::io::Read> Iterator for Lines<R> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        use std::io::{BufRead, Read};
+        loop {
+            let mut b = Vec::new();
+            let n = (&mut self.0)
+                .take(MAXLINE as u64 + 1)
+                .read_until(b'\n', &mut b)
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            if b.last() != Some(&b'\n') && b.len() > MAXLINE {
+                drop(b);
+                loop {
+                    let buf = self.0.fill_buf().ok()?;
+                    if buf.is_empty() {
+                        return None;
+                    }
+                    match buf.iter().position(|&c| c == b'\n') {
+                        Some(p) => {
+                            self.0.consume(p + 1);
+                            break;
+                        }
+                        None => {
+                            let k = buf.len();
+                            self.0.consume(k);
+                        }
+                    }
+                }
+                continue;
+            }
+            while matches!(b.last(), Some(b'\n' | b'\r')) {
+                b.pop();
+            }
+            return Some(String::from_utf8_lossy(&b).into_owned());
+        }
+    }
+}
+
 /// Asks process `id` and its process group to stop (SIGTERM).
 #[cfg(unix)]
 pub fn term(id: i32) {
@@ -1442,6 +1498,17 @@ pub fn opacity_back() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lines_are_skipped() {
+        use std::io::Read;
+        let big = std::io::repeat(b'x')
+            .take(MAXLINE as u64 + 10)
+            .chain(&b"\nok\r\nlast"[..]);
+        let v: Vec<String> = lines(big).collect();
+        assert_eq!(v, ["ok", "last"]);
+        assert_eq!(lines(&b"a\nb\nrest"[..]).count(), 3);
+    }
 
     fn env(v: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let v: Vec<(String, String)> = v

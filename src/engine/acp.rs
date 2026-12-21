@@ -7,9 +7,9 @@
 //! agent, so agents use their own tools.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -123,9 +123,9 @@ impl Acp {
             claude::reap_pub(&mut ch);
             return Err(format!("{} has no pipes", self.name));
         };
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
         thread::spawn(move || {
-            for l in BufReader::new(out).lines().map_while(Result::ok) {
+            for l in crate::sys::lines(out) {
                 if let Ok(v) = serde_json::from_str::<Value>(&l)
                     && tx.send(v).is_err()
                 {

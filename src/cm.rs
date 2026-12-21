@@ -244,6 +244,9 @@ fn dialog(sc: &str) -> Option<u8> {
     }
 }
 
+/// The most bytes of an unfinished transcript line that are kept; a longer line is dropped.
+const MAXPART: usize = crate::sys::MAXLINE;
+
 fn lines(part: &mut Vec<u8>) -> Vec<String> {
     let Some(cut) = part.iter().rposition(|&b| b == b'\n') else {
         return vec![];
@@ -323,12 +326,19 @@ impl Run {
             return false;
         }
         let mut b = vec![];
-        let Ok(k) = f.take(n - self.pos).read_to_end(&mut b) else {
+        let Ok(k) = f
+            .take((n - self.pos).min(MAXPART as u64))
+            .read_to_end(&mut b)
+        else {
             return false;
         };
         self.pos += k as u64;
         self.part.extend_from_slice(&b);
-        for l in lines(&mut self.part) {
+        let ls = lines(&mut self.part);
+        if self.part.len() > MAXPART {
+            self.part.clear();
+        }
+        for l in ls {
             // lint-allow(swallowed-error): a line that is not JSON is not a transcript event, skip it
             let Ok(v) = serde_json::from_str::<Value>(&l) else {
                 continue;

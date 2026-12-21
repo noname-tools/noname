@@ -1,9 +1,9 @@
 //! Runs an engine CLI once per message (`codex exec`, `opencode run`, `agy -p`) and turns its
 //! JSON lines into [`Ev`]s through a [`Proto`].
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 use serde_json::{Value, json};
@@ -224,13 +224,11 @@ impl<P: Proto> Engine for Cli<P> {
             });
         }
         let out = ch.stdout.take().expect("stdout is piped above");
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
         let eh = ch.stderr.take().map(|er| {
             let tx = tx.clone();
             thread::spawn(move || {
-                for l in BufReader::new(er).lines() {
-                    // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
-                    let Ok(l) = l else { break };
+                for l in crate::sys::lines(er) {
                     if tx.send(json!({"event": "_stderr", "text": l})).is_err() {
                         break;
                     }
@@ -249,9 +247,7 @@ impl<P: Proto> Engine for Cli<P> {
                     .open(p)
                     .ok()
             });
-            for l in BufReader::new(out).lines() {
-                // lint-allow(swallowed-error): an unreadable pipe ends the stream like end of file
-                let Ok(l) = l else { break };
+            for l in crate::sys::lines(out) {
                 if let Some(f) = &mut lf {
                     let _ = writeln!(f, "{l}");
                 }
