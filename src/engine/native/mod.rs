@@ -150,6 +150,40 @@ fn first_set(env: Option<String>, file: Option<String>) -> Option<String> {
     env.and_then(set).or_else(|| file.and_then(set))
 }
 
+/// Adds a result for every tool call in `hist` that has none, so a turn stopped during a tool
+/// or a permission question leaves a history that providers still accept.
+fn close_calls(hist: &mut Vec<Value>) {
+    let mut i = 0;
+    while i < hist.len() {
+        let mut open: Vec<(Value, Value)> = if hist[i]["role"] == "assistant" {
+            hist[i]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| (c["id"].clone(), c["function"]["name"].clone()))
+                .collect()
+        } else {
+            vec![]
+        };
+        i += 1;
+        if open.is_empty() {
+            continue;
+        }
+        while i < hist.len() && hist[i]["role"] == "tool" {
+            let id = &hist[i]["tool_call_id"];
+            open.retain(|(c, _)| c != id);
+            i += 1;
+        }
+        for (id, name) in open {
+            hist.insert(
+                i,
+                json!({"role": "tool", "tool_call_id": id, "name": name, "content": "error: interrupted by the user"}),
+            );
+            i += 1;
+        }
+    }
+}
+
 /// Reads a session file: (working folder, model, messages).
 fn load(p: &std::path::Path) -> Option<(String, String, Vec<Value>)> {
     // lint-allow(swallowed-error): the callers report a missing session themselves or skip the file
@@ -585,11 +619,12 @@ impl Native {
 
     /// Copies the running turn's history into the session.
     fn take_hist(&mut self) {
-        if let Some(h) = self
+        if let Some(mut h) = self
             .ctl
             .as_ref()
             .and_then(|c| c.hist.lock().ok().map(|h| h.clone()))
         {
+            close_calls(&mut h);
             self.hist = h;
         }
     }
@@ -758,7 +793,7 @@ impl Engine for Native {
 
     fn resume(&mut self, id: &str) {
         match load(&sdir().join(format!("{id}.jsonl"))) {
-            Some((_, model, msgs)) => {
+            Some((_, model, mut msgs)) => {
                 if !self.fixed && !model.is_empty() {
                     self.spec = model;
                 }
@@ -771,6 +806,8 @@ impl Engine for Native {
                         _ => {}
                     }
                 }
+                // sessions saved before stopped turns were closed can still end in an open tool call
+                close_calls(&mut msgs);
                 self.hist = msgs;
                 self.sid = id.to_string();
             }
@@ -1032,6 +1069,75 @@ mod tests {
         let (c, m, msgs) = load(&f).unwrap();
         assert_eq!((c.as_str(), m.as_str(), msgs.len()), ("/w", "ollama/q", 1));
         assert!(load(&d.join("missing.jsonl")).is_none());
+    }
+
+    #[test]
+    fn a_stopped_turn_leaves_no_tool_call_without_a_result() {
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}});
+        let mut h = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+            json!({"role": "tool", "tool_call_id": "a", "name": "bash", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("c")]}),
+        ];
+        close_calls(&mut h);
+        let tools: Vec<(&str, &str)> = h
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap(),
+                    m["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("a", "ok"),
+                ("b", "error: interrupted by the user"),
+                ("c", "error: interrupted by the user")
+            ]
+        );
+        assert_eq!(h[3]["tool_call_id"], "b");
+        assert_eq!(h[3]["name"], "bash");
+        assert_eq!(h.len(), 7);
+        let before = h.clone();
+        close_calls(&mut h);
+        assert_eq!(h, before);
+    }
+
+    fn engine() -> Native {
+        Native {
+            spec: "ollama/m".into(),
+            hist: vec![],
+            sid: String::new(),
+            rx: None,
+            ctl: None,
+            always: Arc::new(Mutex::new(HashSet::new())),
+            pend: Arc::new(Mutex::new(vec![])),
+            skills: vec![],
+            fixed: true,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn a_stop_during_a_tool_keeps_a_closed_history() {
+        let mut n = engine();
+        let (atx, _arx) = channel();
+        let ctl = Ctl::new(
+            vec![
+                json!({"role": "user", "content": "go"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            ],
+            atx,
+        );
+        n.ctl = Some(ctl);
+        assert!(n.stop());
+        assert_eq!(n.hist.len(), 3);
+        assert_eq!(n.hist[2]["tool_call_id"], "a");
     }
 
     #[test]
