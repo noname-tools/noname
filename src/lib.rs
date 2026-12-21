@@ -4214,8 +4214,9 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             term.clear()?;
             pv = None;
         }
-        if let Some(c) = a.ext.take() {
-            let args = a.lhandoff();
+        if let Some(c) = a.ext.take()
+            && let Some(args) = a.lhandoff(&c, claude::trusted())
+        {
             let r = handoff(|| claude::interactive(&c, &args));
             a.lback(&c, r);
             term.clear()?;

@@ -222,7 +222,7 @@ fn dialog(sc: &str) -> Option<u8> {
         .filter(|l| !l.is_empty())
         .collect();
     let b = &v[v.len().saturating_sub(16)..];
-    let esc = b.iter().any(|l| l.contains("Esc to cancel"));
+    let esc = b.iter().any(|l| l.to_lowercase().contains("esc to cancel"));
     let menu = b.iter().any(|l| {
         l.strip_prefix('❯').map(str::trim_start).is_some_and(|r| {
             (r.chars().next().is_some_and(|c| c.is_ascii_digit()) && r.contains(". "))
@@ -235,7 +235,10 @@ fn dialog(sc: &str) -> Option<u8> {
     let has = |p: &str| b.iter().any(|l| l.contains(p));
     if has("turn on Code Mode") {
         Some(0)
-    } else if has("trust this folder") || has("trust the files in this folder") {
+    } else if has("trust this folder")
+        || has("trust this repository")
+        || has("trust the files in this folder")
+    {
         Some(1)
     } else if has("Do you want to") {
         Some(2)
@@ -935,6 +938,8 @@ mod tests {
         assert_eq!(dialog(t), Some(1));
         let n = "Quick safety check: Is this a project you trust?\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel";
         assert_eq!(dialog(n), Some(1));
+        let r = "Trust this repository?\n ❯ No, exit\n   Yes, I trust this repository\n enter to confirm · esc to cancel";
+        assert_eq!(dialog(r), Some(1));
         let i = "> trust this folder\n❯ say hi\n? for shortcuts";
         assert_eq!(dialog(i), None);
         let c = "Code Mode\n❯ 1. Yes, turn on Code Mode\n  2. No";

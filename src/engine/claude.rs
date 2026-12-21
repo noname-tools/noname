@@ -495,6 +495,52 @@ pub(crate) fn claude_dir() -> String {
         })
 }
 
+/// Whether interactive Claude Code trusts the current folder, so a handoff does not stop at its
+/// "Trust this folder?" question. Only read, never written: trusting a folder is the user's call.
+/// Always true on Windows, where the user drives Claude Code directly and answers the question.
+pub(crate) fn trusted() -> bool {
+    if !cfg!(unix) {
+        return true;
+    }
+    let own =
+        profile().is_some() || std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|x| !x.is_empty());
+    let base = if own {
+        claude_dir()
+    } else {
+        crate::sys::home()
+    };
+    let f = std::path::Path::new(&base).join(".claude.json");
+    let cfg = std::fs::read_to_string(f)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        // lint-allow(result-to-default): Claude Code asks the trust question too when its config is missing or unreadable
+        .unwrap_or(Value::Null);
+    std::env::current_dir().is_ok_and(|d| trusts(&cfg, &d))
+}
+
+/// Whether Claude Code's config `cfg` records the trust question as accepted for `cwd`. Outside a
+/// git repository a folder above it counts too. Inside one Claude Code asks for the repository, so
+/// only folders up to its top count, or the main checkout when `cwd` is in a worktree.
+fn trusts(cfg: &Value, cwd: &std::path::Path) -> bool {
+    let ok = |d: &std::path::Path| {
+        cfg["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true
+    };
+    let Some(n) = cwd.ancestors().position(|d| d.join(".git").exists()) else {
+        return cwd.ancestors().any(ok);
+    };
+    let main = cwd
+        .ancestors()
+        .nth(n)
+        // lint-allow(swallowed-error): a `.git` folder fails to read as a file, and only a worktree's `.git` file names a main checkout
+        .and_then(|d| std::fs::read_to_string(d.join(".git")).ok())
+        .and_then(|g| {
+            let p = g.trim().strip_prefix("gitdir:")?.trim().to_string();
+            p.find("/.git/worktrees/")
+                .map(|i| std::path::PathBuf::from(&p[..i]))
+        });
+    cwd.ancestors().take(n + 1).any(ok) || main.is_some_and(|m| ok(&m))
+}
+
 /// Names of the existing profiles, sorted: every `~/.claude-<name>` folder.
 pub(crate) fn profiles() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(crate::sys::home())
@@ -2281,10 +2327,18 @@ impl App {
         clr(&self.en).is_some_and(|l| !l.cmds.is_empty() && !l.cmds.iter().any(|x| x.0 == c))
     }
 
-    /// Stops the engine before interactive Claude Code takes the terminal, so only one process
-    /// writes the session. Returns the arguments for it: the session to resume (when it has a
-    /// transcript), the model and the permission mode of this session.
-    pub(crate) fn lhandoff(&mut self) -> Vec<String> {
+    /// Stops the engine before interactive Claude Code takes the terminal to run `/cmd`, so only
+    /// one process writes the session. Returns the arguments for it: the session to resume (when
+    /// it has a transcript), the model and the permission mode of this session. Returns `None` and
+    /// keeps the engine when the folder is not `trusted` by Claude Code: it would stop at its trust
+    /// question, which the user has to answer in Claude Code itself.
+    pub(crate) fn lhandoff(&mut self, cmd: &str, trusted: bool) -> Option<Vec<String>> {
+        if !trusted {
+            self.bs.push(B::Sys(format!(
+                "/{cmd} opens Claude Code, which does not trust this folder yet. Run `claude` here once and trust the folder, then try again."
+            )));
+            return None;
+        }
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -2293,7 +2347,7 @@ impl App {
         let mode = PM[self.mode];
         let byp = self.bypok();
         let Some(l) = cl(&mut self.en) else {
-            return vec![];
+            return Some(vec![]);
         };
         #[cfg(unix)]
         {
@@ -2319,7 +2373,7 @@ impl App {
             a.push("--allow-dangerously-skip-permissions".into());
         }
         a.extend(["--permission-mode".to_string(), mode.to_string()]);
-        a
+        Some(a)
     }
 
     /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
@@ -4498,6 +4552,49 @@ mod queue_tests {
         let wrapped = format!("now in the new one ({}\n     {})", &a[..20], &a[20..]);
         assert_eq!(moved(&wrapped, b, |_| true).as_deref(), Some(a));
         assert_eq!(moved("Session color set to: cyan", b, |_| true), None);
+    }
+
+    #[test]
+    fn trust_comes_from_the_folder_its_parents_or_the_repository() {
+        let cfg = json!({"projects": {
+            "/home/u/proj": {"hasTrustDialogAccepted": true},
+            "/home/u/other": {"hasTrustDialogAccepted": false},
+        }});
+        let p = std::path::Path::new;
+        assert!(trusts(&cfg, p("/home/u/proj")));
+        assert!(trusts(&cfg, p("/home/u/proj/src/deep")));
+        assert!(!trusts(&cfg, p("/home/u/other")));
+        assert!(!trusts(&cfg, p("/home/u")));
+        assert!(!trusts(&Value::Null, p("/home/u/proj")));
+        let d = crate::sys::tmpdir("trust").expect("temp folder");
+        let key = d.to_string_lossy().to_string();
+        let up = json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        let repo = d.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("src");
+        assert!(trusts(&up, &d.join("plain")));
+        assert!(!trusts(&up, &repo.join("src")));
+        let wt = d.join("wt");
+        std::fs::create_dir_all(wt.join("src")).expect("worktree");
+        std::fs::write(wt.join(".git"), "gitdir: /home/u/proj/.git/worktrees/wt\n").expect("write");
+        assert!(trusts(&cfg, &wt.join("src")));
+        std::fs::write(wt.join(".git"), "gitdir: /home/u/other/.git/worktrees/wt\n")
+            .expect("write");
+        assert!(!trusts(&cfg, &wt));
+        std::fs::remove_dir_all(&d).expect("cleanup");
+    }
+
+    #[test]
+    fn untrusted_folder_keeps_noname_and_says_why() {
+        let (mut a, _c) = fake();
+        assert!(a.lhandoff("export", false).is_none());
+        assert!(!cl(&mut a.en).expect("engine").dead);
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(t) if t.starts_with("/export") && t.contains("trust")))
+        );
+        assert!(a.lhandoff("export", true).is_some());
+        assert!(cl(&mut a.en).expect("engine").dead);
     }
 
     #[test]

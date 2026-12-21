@@ -45,7 +45,7 @@ fn menu(sc: &str) -> bool {
 
 /// Whether the open menu belongs to the command, not to the folder trust question at start.
 fn panel(sc: &str) -> bool {
-    menu(sc) && !sc.contains("trust this folder") && !sc.contains("trust the files")
+    menu(sc) && !asks_trust(sc)
 }
 
 /// Claude Code's prompt box near the bottom: a `❯` line between two rules. `Some(true)` when it is empty.
@@ -62,7 +62,7 @@ fn bx(sc: &str) -> Option<bool> {
 /// Whether the prompt box left the screen. A panel taller than the window can push its key hints
 /// off screen, so this counts as a panel once the box was shown; text typed into the box does not.
 fn gone(sc: &str) -> bool {
-    bx(sc).is_none() && !sc.contains("trust this folder")
+    bx(sc).is_none() && !asks_trust(sc)
 }
 
 /// The glyphs Claude Code animates in front of the verb of a running turn.
@@ -125,6 +125,17 @@ fn echo(ls: &[&str], cmd: &str) -> Option<usize> {
             .and_then(|r| r.strip_prefix('/'))
             .is_some_and(|r| r == name || r.starts_with(&format!("{name} ")))
     })
+}
+
+/// Whether Claude Code asks whether to trust the folder, which only the user may answer.
+fn asks_trust(sc: &str) -> bool {
+    [
+        "trust this folder",
+        "trust this repository",
+        "trust the files",
+    ]
+    .iter()
+    .any(|p| sc.contains(p))
 }
 
 /// Claude Code's notice for a command it does not know, which it shows without an echo.
@@ -270,6 +281,7 @@ pub(crate) fn relay(c: &mut Command, cmd: &str) -> io::Result<String> {
     let mut g0: Option<Instant> = None;
     let mut ok: Option<Instant> = None;
     let mut ch0 = Instant::now();
+    let mut asked = false;
     let mut buf = [0u8; 4096];
     let r = loop {
         if !matches!(ch.try_wait(), Ok(None)) {
@@ -295,6 +307,7 @@ pub(crate) fn relay(c: &mut Command, cmd: &str) -> io::Result<String> {
         }
         let sc = ps.lock().map(|p| p.screen().contents()).unwrap_or_default();
         if sc != last {
+            asked |= asks_trust(&sc);
             // a turn ran when it is over; its echo may have scrolled off by then
             seen |= panel(&sc) || busy(&sc);
             ch0 = Instant::now();
@@ -348,6 +361,13 @@ pub(crate) fn relay(c: &mut Command, cmd: &str) -> io::Result<String> {
     std::thread::sleep(Duration::from_millis(80));
     while matches!(stdin(&mut buf, 0), Ok(n) if n > 0) {}
     ratatui::crossterm::terminal::disable_raw_mode()?;
+    // Claude Code exited at its trust question before it ever showed its prompt: the user declined
+    if r.is_none() && w0.is_none() && asked {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the folder is not trusted. Run `claude` here once and trust the folder, then try again",
+        ));
+    }
     Ok(r.unwrap_or_else(|| output(&last, cmd)))
 }
 
@@ -413,6 +433,15 @@ mod tests {
         assert!(gone("  Current week\n  ███ 6% used"));
         let trust = "Yes, I trust this folder\nEnter to confirm · Esc to cancel";
         assert!(!panel(trust));
+    }
+
+    #[test]
+    fn the_trust_question_is_recognized() {
+        let q = " Trust this folder?\n /tmp/x\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel";
+        assert!(asks_trust(q));
+        assert!(asks_trust(&q.replace("folder", "repository")));
+        assert!(!panel(&q.replace("folder", "repository")));
+        assert!(!asks_trust(DONE));
     }
 
     #[test]
