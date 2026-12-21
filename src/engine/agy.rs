@@ -32,10 +32,6 @@ impl Proto for Agy {
         build(r)
     }
 
-    fn wants_stderr(&self) -> bool {
-        true
-    }
-
     fn begin(&mut self) {
         *self = Agy::default();
     }

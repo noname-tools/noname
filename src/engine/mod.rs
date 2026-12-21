@@ -87,6 +87,8 @@ pub(crate) enum Ev {
     Sys(String),
     /// End of turn summary: tokens used and seconds taken (`None` counts from the prompt).
     Recap { tok: u64, secs: Option<f32> },
+    /// The run failed: tool calls still running end as failed instead of done.
+    Failed,
     /// The turn is over.
     Done,
     /// A short note at the bottom of the screen.
@@ -995,6 +997,17 @@ impl App {
                 }
             }
             Ev::Retry { why, ms } => self.retry = Some((why, self.t + ms * 30 / 1000)),
+            Ev::Failed => {
+                for b in self.bs.iter_mut() {
+                    if let B::Tl(t) = b
+                        && t.st == St::Run
+                    {
+                        t.st = St::Err;
+                        t.t1 = self.t;
+                        t.sum = "failed".into();
+                    }
+                }
+            }
             Ev::Done => {
                 self.busy = false;
                 self.sb = None;
@@ -1261,5 +1274,26 @@ mod tests {
         a.apply(Ev::Done);
         assert!(!a.busy);
         assert!(matches!(&a.bs[0], B::Tl(t) if t.st == St::Ok));
+    }
+
+    #[test]
+    fn a_failed_run_fails_its_running_tools() {
+        let mut a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
+        a.busy = true;
+        a.apply(Ev::Call {
+            key: "k".into(),
+            call: Call {
+                k: Tk::Bash,
+                nm: "bash".into(),
+                a: "ls".into(),
+                st: St::Run,
+                sum: String::new(),
+                body: vec![],
+            },
+        });
+        a.apply(Ev::Failed);
+        a.apply(Ev::Done);
+        assert!(!a.busy);
+        assert!(matches!(&a.bs[0], B::Tl(t) if t.st == St::Err && t.sum == "failed"));
     }
 }
