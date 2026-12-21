@@ -39,23 +39,27 @@ pub enum Up {
 
 /// Name of the package manager that owns this install, or `None` when noname updates itself.
 pub fn managed() -> Option<&'static str> {
-    let p = std::env::current_exe()
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_lowercase();
+    let p = std::env::current_exe().ok()?;
+    owner(&p.to_string_lossy(), CHANNEL)
+}
+
+/// Package manager that owns a binary at path `p` built for `channel`, or `None` when noname updates itself.
+fn owner(p: &str, channel: &str) -> Option<&'static str> {
+    let p = p.replace('\\', "/").to_lowercase();
     if p.contains("/cellar/") || p.contains("/homebrew/") || p.contains("/linuxbrew/") {
         Some("brew")
     } else if p.contains("/scoop/") {
         Some("scoop")
     } else if p.contains("/winget/") || p.contains("/windowsapps/") {
         Some("winget")
-    } else if CHANNEL == "crates" {
+    } else if p.contains("/node_modules/") {
+        Some("npm")
+    } else if channel == "crates" {
         Some("cargo install noname")
     } else if p.starts_with("/usr/")
         || p.starts_with("/nix/")
         || p.starts_with("/opt/")
-        || CHANNEL == "package"
+        || channel == "package"
     {
         Some("your package manager")
     } else {
@@ -640,6 +644,21 @@ mod tests {
         assert_eq!(
             hex(&Sha256::digest(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn npm_installs_are_owned_by_npm() {
+        let unix = "/home/a/.npm-global/lib/node_modules/@nettersilver/noname-linux-x64/bin/noname";
+        let win = r"C:\Users\A\AppData\Roaming\npm\node_modules\@nettersilver\noname-win32-x64\bin\noname.exe";
+        let usr = "/usr/lib/node_modules/@nettersilver/noname-linux-x64/bin/noname";
+        for p in [unix, win, usr] {
+            assert_eq!(owner(p, "stable"), Some("npm"));
+        }
+        assert_eq!(owner("/home/a/.local/bin/noname", "stable"), None);
+        assert_eq!(
+            owner("/usr/bin/noname", "stable"),
+            Some("your package manager")
         );
     }
 
