@@ -247,6 +247,13 @@ fn dialog(sc: &str) -> Option<u8> {
 /// The most bytes of an unfinished transcript line that are kept; a longer line is dropped.
 const MAXPART: usize = crate::sys::MAXLINE;
 
+/// `x` without control characters other than newline and tab, so a paste cannot end its own bracket.
+fn clean(x: &str) -> String {
+    x.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 fn lines(part: &mut Vec<u8>) -> Vec<String> {
     let Some(cut) = part.iter().rposition(|&b| b == b'\n') else {
         return vec![];
@@ -660,7 +667,6 @@ impl Sess {
     }
 
     fn typein(&mut self, fs: &[PathBuf], t: &str) {
-        let clean = |x: &str| x.replace("\x1b[201~", "");
         let mut b = vec![];
         for f in fs {
             b.push(format!("\x1b[200~{}\x1b[201~", clean(&f.to_string_lossy())));
@@ -935,6 +941,14 @@ mod tests {
         assert_eq!(dialog(c), Some(0));
         let old = format!("Do you want to proceed?\n{}❯ 1. Yes", "line\n".repeat(30));
         assert_eq!(dialog(&old), None);
+    }
+
+    #[test]
+    fn pasted_text_loses_its_escapes() {
+        assert_eq!(
+            clean("a\x1b[200~b\x1b[201~c\r\nd\te\u{9b}"),
+            "a[200~b[201~c\nd\te"
+        );
     }
 
     #[test]
