@@ -3185,16 +3185,33 @@ impl App {
 
     /// Starts claude again in the same session, so it reads its login and settings again.
     pub(crate) fn anew(&mut self) {
-        let sid = self.session_id();
-        if !sid.is_empty() {
+        if let Some(sid) = self.begun() {
             // a command may have changed the session, so the chat is read again
             self.lresume(&sid);
-        } else if let Err(e) = self.respawn() {
+            return;
+        }
+        if let Some(l) = cl(&mut self.en) {
+            l.sid.clear();
+        }
+        if let Err(e) = self.respawn() {
             self.fail(format!(
                 "claude did not start: {}  ·  check that `claude` runs in a terminal",
                 crate::sys::why(&e)
             ));
         }
+    }
+
+    /// The id of this session, when claude has something to resume under it: it writes the file with the
+    /// first message it takes in.
+    fn begun(&self) -> Option<String> {
+        let sid = Some(self.session_id()).filter(|x| !x.is_empty())?;
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // a session from another worktree has its file elsewhere, but it has answers
+        (self.bs.iter().any(|b| matches!(b, B::T(_)))
+            || std::path::Path::new(&format!("{}/{sid}.jsonl", pdir(&cwd))).exists())
+        .then_some(sid)
     }
 
     /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
@@ -5863,6 +5880,19 @@ mod queue_tests {
         a.apply(Ev::User("C".into()));
         a.ev(json!({"type": "_eof"}));
         assert!(matches!(a.bs.last(), Some(B::Err(t)) if t.starts_with("claude exited")));
+    }
+
+    #[test]
+    fn a_session_without_an_answer_is_not_resumed() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        assert_eq!(a.begun(), None);
+        let id = "0123abcd-0000-4000-8000-000000000000";
+        cl(&mut a.en).expect("claude runs").sid = id.into();
+        a.bs.push(B::U("hello".into(), String::new()));
+        assert_eq!(a.begun(), None);
+        a.bs.push(B::T("hi".into()));
+        assert_eq!(a.begun().as_deref(), Some(id));
     }
 
     #[test]

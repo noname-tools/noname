@@ -809,8 +809,11 @@ mod tests {
         std::fs::write(d.join("top/CLAUDE.md"), "x").unwrap();
         let v = memories(&cwd, &user, &d.join("auto"));
         let has = |f: &str, who: &str| {
-            let k = format!("open\t{}", d.join(f).display());
-            v.iter().any(|r| r.2 == k && r.1 == who)
+            let is = |r: &Row| {
+                r.2.strip_prefix("open\t")
+                    .is_some_and(|p| Path::new(p) == d.join(f))
+            };
+            v.iter().any(|r| is(r) && r.1 == who)
         };
         assert!(has(
             "top/work/CLAUDE.md",
@@ -836,9 +839,9 @@ mod tests {
         }
         assert_eq!(seed(&cwd.join("CLAUDE.local.md")), "");
         let v = memories(&cwd, &user, &d.join("auto"));
-        let v: Vec<&str> = v.iter().take(3).map(|r| r.0.as_str()).collect();
-        let hidden = Path::new(".claude").join("CLAUDE.md");
-        assert_eq!(v, ["CLAUDE.md", &hidden.to_string_lossy(), "AGENTS.md"]);
+        let v: Vec<&Path> = v.iter().take(3).map(|r| Path::new(&r.0)).collect();
+        let want = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md"].map(Path::new);
+        assert_eq!(v, want);
 
         let mut a = App::new();
         let f = user.join("CLAUDE.md");
