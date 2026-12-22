@@ -377,6 +377,42 @@ fn cut(v: &mut Vec<Line<'static>>, h: usize) {
 }
 
 #[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn press(a: &mut App, c: K) -> String {
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        };
+        let k = Ke::new(c, M::NONE);
+        if !v.key(&k, a) {
+            a.key(k);
+        }
+        a.inp.clone()
+    }
+
+    #[test]
+    fn the_arrows_walk_past_commands_and_files_in_the_history() {
+        let mut a = App::new();
+        a.hist = vec!["first".into(), "/co".into(), "see @sr".into()];
+        a.fsug = vec!["src/".into(), "src/ui/".into()];
+        assert_eq!(press(&mut a, K::Up), "see @sr");
+        assert_eq!(press(&mut a, K::Up), "/co");
+        assert_eq!(press(&mut a, K::Up), "first");
+        assert_eq!(press(&mut a, K::Down), "/co");
+        // changing it opens the menu again
+        assert!(menu(&a).is_empty());
+        assert_eq!(press(&mut a, K::Char('n')), "/con");
+        assert!(!menu(&a).is_empty());
+        press(&mut a, K::Down);
+        assert_eq!((a.inp.as_str(), a.ms), ("/con", 1));
+    }
+}
+
+#[cfg(test)]
 mod enter_tests {
     use super::enter_text;
 

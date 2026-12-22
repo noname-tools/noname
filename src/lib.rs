@@ -3618,7 +3618,10 @@ impl App {
                 self.drf.take().unwrap_or_default()
             }
         };
-        self.cur = self.nch()
+        self.cur = self.nch();
+        // the menus of a recalled `/` or `@` stay shut until it is changed: they take the arrows
+        self.mhide = Some(self.inp.clone());
+        self.fhide = self.attok().map(|x| x.1);
     }
 
     fn setinp(&mut self, t: String) {

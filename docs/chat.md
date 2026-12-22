@@ -38,7 +38,7 @@ When you quit, noname prints a line with the command that resumes this chat. Mor
 
 ## Writing longer prompts
 
-**History.** `up` on the first line of the input goes back through the prompts you sent before, `down` goes forward again. What you were typing is kept and comes back when you go past the newest entry. In a prompt with several lines, `up` and `down` move between the lines first. The mouse wheel over a multi-line input moves the cursor too.
+**History.** `up` on the first line of the input goes back through the prompts you sent before, `down` goes forward again. What you were typing is kept and comes back when you go past the newest entry. For a command or an `@` path from the history, the menu only opens once you change it. In a prompt with several lines, `up` and `down` move between the lines first. The mouse wheel over a multi-line input moves the cursor too.
 
 **Undo.** `ctrl+z` undoes changes to the input, `ctrl+y` or `ctrl+shift+z` redoes them.
 
