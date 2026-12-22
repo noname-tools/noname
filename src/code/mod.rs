@@ -1308,14 +1308,10 @@ impl Code {
                         if let Some(h) = hits.get(sel) {
                             let p = self.tree.root.join(&h.rel);
                             self.open(&p);
-                            let ql = q.to_lowercase();
                             if let Some(b) = self.cur() {
                                 let x =
                                     b.l.get(h.line)
-                                        .and_then(|l| {
-                                            let ll = l.to_lowercase();
-                                            ll.find(&ql).map(|i| ll[..i].chars().count())
-                                        })
+                                        .and_then(|l| buf::hits(l, &q).first().map(|h| h.0))
                                         .unwrap_or(0);
                                 b.goto((h.line, x));
                             }
@@ -2602,14 +2598,14 @@ mod tests {
     #[test]
     fn searches_text_in_all_files() {
         let s = crate::scratch::Scratch::new("code-grep");
-        std::fs::write(s.join("x.txt"), "one\nNeedle here\n").unwrap();
-        let hits = tree::hits("x.txt:2:  Needle here\nbroken line\n");
+        std::fs::write(s.join("x.txt"), "one\nİ Needle here\n").unwrap();
+        let hits = tree::hits("x.txt:2:  İ Needle here\nbroken line\n");
         assert_eq!(
             hits,
             [Hit {
                 rel: "x.txt".into(),
                 line: 1,
-                text: "Needle here".into()
+                text: "İ Needle here".into()
             }]
         );
         let mut c = Code::new(s.path(), /* solo = */ false);
@@ -2619,7 +2615,7 @@ mod tests {
             sel: 0,
         });
         press(&mut c, K::Enter, M::NONE);
-        assert_eq!(c.tabs[0].cur, (1, 0));
+        assert_eq!(c.tabs[0].cur, (1, 2));
     }
 
     #[test]

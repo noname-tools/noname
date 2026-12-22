@@ -110,6 +110,21 @@ fn mtime(p: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// Where `q` occurs in `s`, ignoring case, as start and end character indexes. The lower-case form
+/// of a character can be longer than the character, so matches are mapped back to `s`.
+pub fn hits(s: &str, q: &str) -> Vec<(usize, usize)> {
+    let low = s.to_lowercase();
+    let at: Vec<usize> = s
+        .chars()
+        .enumerate()
+        .flat_map(|(i, c)| std::iter::repeat_n(i, c.to_lowercase().map(char::len_utf8).sum()))
+        .collect();
+    low.match_indices(&q.to_lowercase())
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(b, m)| (at[b], at[b + m.len() - 1] + 1))
+        .collect()
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -578,11 +593,6 @@ impl Buf {
 
     /// Finds `q` (case-insensitive) after (`fwd`) or before the cursor, wrapping around, and selects it.
     pub fn find(&mut self, q: &str, fwd: bool) -> bool {
-        if q.is_empty() {
-            return false;
-        }
-        let q = q.to_lowercase();
-        let qn = q.chars().count();
         let n = self.l.len();
         let start = self.sel().map_or(self.cur, |s| if fwd { s.1 } else { s.0 });
         for k in 0..=n {
@@ -591,21 +601,16 @@ impl Buf {
             } else {
                 (start.0 + n * 2 - k) % n
             };
-            let low = self.l[y].to_lowercase();
-            let hits: Vec<usize> = low
-                .match_indices(&q)
-                .map(|(b, _)| low[..b].chars().count())
-                .collect();
+            let mut hits = hits(&self.l[y], q).into_iter();
             let hit = if fwd {
-                hits.into_iter()
-                    .find(|&x| k > 0 || x >= start.1)
-                    .filter(|&x| !(k == n && x >= start.1))
+                hits.find(|h| k > 0 || h.0 >= start.1)
+                    .filter(|h| !(k == n && h.0 >= start.1))
             } else {
-                hits.into_iter().rev().find(|&x| k > 0 || x + qn <= start.1)
+                hits.rev().find(|h| k > 0 || h.1 <= start.1)
             };
-            if let Some(x) = hit {
+            if let Some((x, e)) = hit {
                 self.anc = Some((y, x));
-                self.cur = (y, x + qn);
+                self.cur = (y, e);
                 self.want = col(&self.l[y], self.cur.1);
                 return true;
             }
@@ -775,6 +780,21 @@ mod tests {
         assert!(b.find("foo", /* fwd = */ true));
         assert_eq!(b.sel(), Some(((0, 0), (0, 3))));
         assert!(!b.find("nope", /* fwd = */ true));
+    }
+
+    #[test]
+    fn finds_text_after_letters_that_grow_in_lower_case() {
+        let (_s, mut b) = mk("İİ foo İx\n");
+        for (q, want) in [("FOO", (3, 6)), ("İx", (7, 9)), ("i", (0, 1))] {
+            b.goto((0, 0));
+            assert!(b.find(q, /* fwd = */ true));
+            assert_eq!(b.sel(), Some(((0, want.0), (0, want.1))), "{q}");
+        }
+        b.goto((0, 6));
+        assert!(b.find("foo", /* fwd = */ false));
+        assert_eq!(b.sel(), Some(((0, 3), (0, 6))));
+        assert!(!b.find("", /* fwd = */ true));
+        assert_eq!(hits("ΟΔΟΣ Σ", "οδος"), [(0, 4)]);
     }
 
     #[test]
