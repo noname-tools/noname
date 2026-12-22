@@ -737,3 +737,104 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
     }
     extra
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn text(v: &[Line]) -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    }
+
+    /// An app with one panel open, by the panel's title.
+    fn open(which: &str) -> App {
+        let mut a = App::new();
+        a.bs = vec![B::U(
+            "a prompt that is longer than a narrow window".into(),
+            String::new(),
+        )];
+        match which {
+            "rewind" => a.rw = Some((0, Some(0))),
+            "default permission" => a.pp = Some(1),
+            "theme" => a.tp = Some((1, 0)),
+            "background" => a.bp = Some((1, None)),
+            _ => {
+                a.rs = Some((
+                    vec![("id".into(), "an older session".into(), "2h".into())],
+                    0,
+                ))
+            }
+        }
+        a
+    }
+
+    const PICKERS: [&str; 5] = [
+        "rewind",
+        "default permission",
+        "theme",
+        "background",
+        "resume",
+    ];
+
+    #[test]
+    fn every_picker_draws_its_title_and_one_selected_row() {
+        for which in PICKERS {
+            let a = open(which);
+            // 18 is what a window of the minimum width leaves for the chat
+            for w in [18, 40, 200] {
+                let v = text(&panels(&a, w, 24));
+                assert!(v[0].starts_with(which), "{which} at {w}: {v:?}");
+                let on = v.iter().filter(|l| l.starts_with("› ")).count();
+                assert_eq!(on, 1, "{which} at {w}: {v:?}");
+            }
+        }
+    }
+
+    fn screen(a: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).expect("the test backend cannot fail");
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        };
+        t.draw(|f| v.draw(f, a))
+            .expect("the test backend cannot fail");
+        t.backend().to_string()
+    }
+
+    #[test]
+    fn every_picker_keeps_its_selection_on_screen_in_the_smallest_window() {
+        for (w, h) in [(24, 9), (24, 50), (200, 9)] {
+            for which in PICKERS {
+                let mut a = open(which);
+                let s = screen(&a, w, h);
+                (a.rw, a.pp, a.tp, a.bp, a.rs) = (None, None, None, None, None);
+                // the input has the same marker, so the picker has to add one to it
+                let marks = |s: &str| s.matches("› ").count();
+                assert_eq!(
+                    marks(&s),
+                    marks(&screen(&a, w, h)) + 1,
+                    "{which} at {w}x{h}:\n{s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_rewind_prompt_is_cut_to_the_width() {
+        let v = text(&panels(&open("rewind"), 20, 24));
+        assert_eq!(v[1], "› a prompt th…");
+    }
+
+    #[test]
+    fn the_inline_suggestion_needs_the_cursor_at_the_end() {
+        let mut a = App::new();
+        a.inp = "/them".into();
+        a.cur = 5;
+        assert_eq!(ghost(&a).map(|g| g.0).as_deref(), Some("e"));
+        a.cur = 2;
+        assert!(ghost(&a).is_none());
+    }
+}
