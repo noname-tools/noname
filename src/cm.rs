@@ -343,14 +343,18 @@ fn dialog(sc: &str) -> Option<u8> {
         .collect();
     let b = &v[v.len().saturating_sub(16)..];
     let esc = b.iter().any(|l| l.to_lowercase().contains("esc to cancel"));
-    let list = b.iter().any(|l| {
+    let marked = |l: &str, any: bool| {
         l.strip_prefix('❯').map(str::trim_start).is_some_and(|r| {
             (r.chars().next().is_some_and(|c| c.is_ascii_digit()) && r.contains(". "))
-                || (esc && !r.is_empty())
+                || (any && !r.is_empty())
         })
-    });
-    if !list {
-        return None;
+    };
+    // the hint under a menu is the last line, below it there is no prompt box
+    let last = b.last().is_some_and(|l| l.contains("esc to cancel"));
+    if !b.iter().any(|l| marked(l, esc)) {
+        // a question can be taller than what is looked at here, with the marked answer above
+        let tall = last && v.iter().any(|l| marked(l, false)) && menu(sc).is_some();
+        return tall.then_some(2);
     }
     let has = |p: &str| b.iter().any(|l| l.contains(p));
     if has("turn on Code Mode") {
@@ -363,8 +367,6 @@ fn dialog(sc: &str) -> Option<u8> {
     } else if has("Do you want to") {
         Some(2)
     } else {
-        // the hint under a menu is the last line, below it there is no prompt box
-        let last = b.last().is_some_and(|l| l.contains("esc to cancel"));
         (last && menu(sc).is_some()).then_some(2)
     }
 }
@@ -1632,6 +1634,21 @@ pub(crate) mod tests {
         assert!(matches!(&next(&mut s)[..], [Se::Ask(m)] if m.what == "two"));
         s.ps.lock().unwrap().process(READY.as_bytes());
         assert!(matches!(&next(&mut s)[..], [Se::Gone]));
+    }
+
+    #[test]
+    fn a_question_taller_than_a_dialog_is_seen() {
+        let line = "\u{2500}".repeat(80);
+        // what was said above it must not turn it into the dialog that confirms Code Mode
+        let mut sc =
+            format!("> how do I turn on Code Mode\n{line}\n  Ask · Plan\n\n  Which way?\n\n");
+        for i in 1..=4 {
+            let m = if i == 1 { "❯" } else { " " };
+            sc += &format!("  {m} {i}. Option {i}\n       one\n       two\n       three\n");
+        }
+        sc += &format!("    5. Type something else\n{line}\n    6. Chat about this\n\n");
+        sc += "  enter to select · esc to cancel";
+        assert_eq!(dialog(&sc), Some(2));
     }
 
     #[test]
