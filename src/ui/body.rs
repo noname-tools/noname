@@ -709,10 +709,11 @@ pub(crate) fn part(
                     ]));
                 }
                 Some(c) => {
-                    let (t, col) = if c == 'n' {
-                        ("denied", RD())
-                    } else {
-                        ("allowed", GR())
+                    let (t, col) = match c {
+                        'n' => ("denied", RD()),
+                        // taken back by the engine, or nobody is left to answer
+                        'w' => ("withdrawn", MU()),
+                        _ => ("allowed", GR()),
                     };
                     let cmd = fit(&askline(&k.cmd), w.saturating_sub(11 + t.len()));
                     v.push(lr(

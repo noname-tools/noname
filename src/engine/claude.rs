@@ -3692,7 +3692,9 @@ impl App {
         l.pm.clear();
         l.rwp = None;
         self.lgone("stopped: claude was restarted");
-        self.ask = None;
+        if let Some(B::Ask(a)) = self.ask.take().and_then(|i| self.bs.get_mut(i)) {
+            a.ans = Some('w');
+        }
         self.qa = None;
         self.sb = None;
         self.cinfo = Value::Null;
@@ -3989,7 +3991,7 @@ impl App {
             return;
         }
         if let Some(a) = self.bs.iter_mut().rev().find_map(waits) {
-            a.ans = Some('n');
+            a.ans = Some('w');
         }
         self.bs.push(B::Sys("question withdrawn".into()));
     }
@@ -4166,7 +4168,7 @@ impl App {
             if let Some(i) = self.ask.take()
                 && let Some(B::Ask(a)) = self.bs.get_mut(i)
             {
-                a.ans = Some('n');
+                a.ans = Some('w');
             }
         }
         if self.qa.as_ref().is_some_and(|q| q.id == id) {
@@ -4822,7 +4824,7 @@ impl App {
                 if let Some(i) = self.ask.take()
                     && let Some(B::Ask(a)) = self.bs.get_mut(i)
                 {
-                    a.ans = Some('n');
+                    a.ans = Some('w');
                 }
                 self.qa = None;
                 self.sb = None;
@@ -7064,6 +7066,13 @@ mod queue_tests {
         a.csev(crate::cm::Se::Gone);
         assert!(a.qa.is_none());
         assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t == "question withdrawn"));
+        // the box of a command that was still open is not marked as refused
+        a.csev(crate::cm::Se::Ask(menu("rm z", &yes, None, false)));
+        a.csev(crate::cm::Se::Gone);
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Ask(k) if k.ans == Some('w') && k.cmd == "rm z"))
+        );
     }
 
     #[test]
@@ -7419,6 +7428,20 @@ mod queue_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_withdrawn_permission_question_is_not_called_denied() {
+        let (mut a, _c) = fake();
+        a.ev(perm("a"));
+        // answered elsewhere, so claude takes the question back
+        a.ev(json!({"type": "control_cancel_request", "request_id": "a"}));
+        assert!(a.ask.is_none());
+        assert!(
+            matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('w')),
+            "{:?}",
+            a.bs
+        );
     }
 
     #[test]

@@ -1468,7 +1468,7 @@ mod tests {
         a.answer('y');
         assert!(
             a.bs.iter()
-                .any(|b| matches!(b, B::Ask(q) if q.ans == Some('n')))
+                .any(|b| matches!(b, B::Ask(q) if q.ans == Some('w')))
         );
         assert!(
             a.bs.iter()

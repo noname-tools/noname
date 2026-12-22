@@ -93,6 +93,8 @@ On Claude Code the lines under the keys say what `a` allows from then on, and fo
 
 In [Code Mode](extras.md#code-mode) the box has no keys of its own. A [question panel](#questions-from-the-agent) above the input lists the answers instead.
 
+A box says `withdrawn` instead of `allowed` or `denied` when the question was taken back before you answered, for example because it was answered on claude.ai with remote control, or because the agent stopped running.
+
 These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
 
 ### Permission modes

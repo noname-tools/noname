@@ -1137,7 +1137,7 @@ impl App {
                 }
                 // nobody is left to take the answer to an open question
                 if let Some(B::Ask(a)) = self.ask.take().and_then(|i| self.bs.get_mut(i)) {
-                    a.ans = Some('n');
+                    a.ans = Some('w');
                 }
             }
             Ev::Done => {
