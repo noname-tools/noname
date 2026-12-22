@@ -220,9 +220,15 @@ impl Engine for Lv {
             return true;
         }
         #[cfg(unix)]
-        let code = self.cs.as_mut().map(|c| c.int()).is_some();
+        let (code, goes) = match &mut self.cs {
+            Some(c) => {
+                c.int();
+                (true, c.goes_next())
+            }
+            None => (false, false),
+        };
         #[cfg(not(unix))]
-        let code = false;
+        let (code, goes) = (false, false);
         self.ctrl("int", json!({"subtype": "interrupt"}));
         let queued: Vec<Value> = self.pq.drain(..).collect();
         for x in queued {
@@ -232,7 +238,7 @@ impl Engine for Lv {
         if let Some((id, _, _)) = self.areq.take() {
             self.send(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"behavior": "deny", "message": "The user denied this action."}}}));
         }
-        code || self.dead || exited(&mut self.ch)
+        !goes && (code || self.dead || exited(&mut self.ch))
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {
@@ -402,6 +408,11 @@ impl Lv {
 
     /// Notes that esc asked the running turn to end; `lpoll` ends a claude that never does.
     pub(crate) fn cutting(&mut self) {
+        // what a Code Mode session runs after esc is the next turn, not one that ignores it
+        #[cfg(unix)]
+        if self.cs.as_ref().is_some_and(|c| c.busy) {
+            return;
+        }
         self.int = Some(Instant::now());
     }
 
@@ -416,6 +427,14 @@ impl Lv {
     /// Remembers that the prompt in chat block `at` went out as `text`.
     pub(crate) fn sent(&mut self, at: usize, text: &str) {
         self.asked.push((at, bare(text), false));
+    }
+
+    /// Whether the messages that waited at esc run as the next turn.
+    pub(crate) fn goes_next(&self) -> bool {
+        #[cfg(unix)]
+        return self.cs.as_ref().is_some_and(|c| c.goes_next());
+        #[cfg(not(unix))]
+        false
     }
 
     /// Whether a rewind waits for the files to be restored.
@@ -1307,7 +1326,6 @@ fn with_mode(args: &[String], m: &str) -> Vec<String> {
 
 /// The start flags `args` as a Code Mode session takes them, with permission mode `mode` and, where
 /// given, another model and effort.
-#[cfg(unix)]
 fn cm_flags(args: &[String], mode: &str, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
     let mut f = with_mode(&fresh(args), mode);
     if let Some(v) = model {
@@ -3896,6 +3914,24 @@ impl App {
         true
     }
 
+    /// Puts the messages back into the input that an esc took out of a turn without an answer.
+    #[cfg(unix)]
+    pub(crate) fn takeback(&mut self) {
+        let Some(l) = cl(&mut self.en) else { return };
+        let Some(c) = &mut l.cs else { return };
+        let back = std::mem::take(&mut c.back);
+        if back.is_empty() {
+            return;
+        }
+        l.held
+            .splice(0..0, back.into_iter().map(|t| (t, Default::default())));
+        if self.unheld() {
+            self.bs.push(B::Sys(
+                "the message that waited is back in the input".into(),
+            ));
+        }
+    }
+
     #[cfg(unix)]
     fn cmsend(&mut self, txt: &str, im: &[(&'static str, Vec<u8>)]) {
         if !self.busy {
@@ -4322,15 +4358,9 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".into());
-        #[cfg(unix)]
-        let flags = {
-            let args = clr(&self.en).map_or(&[][..], |l| &l.args);
-            let model = Some(model.trim()).filter(|m| !m.is_empty());
-            cm_flags(args, mode, model, None)
-        };
-        // the code agent needs a unix pty, `start` says so
-        #[cfg(not(unix))]
-        let flags: Vec<String> = vec![];
+        let args = clr(&self.en).map_or(&[][..], |l| &l.args);
+        let model = Some(model.trim()).filter(|m| !m.is_empty());
+        let flags = cm_flags(args, mode, model, None);
         let run = match crate::cm::Run::start(&task, &flags, &cwd) {
             Ok(r) => r,
             Err(e) => {
@@ -7318,6 +7348,28 @@ mod queue_tests {
         assert!(l.cs.is_none());
         assert_eq!(l.endcode().as_deref(), Some("x"));
         assert_eq!(l.endcode(), None, "once loaded there is nothing left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn esc_lets_the_waiting_message_go_next_and_a_second_one_gives_it_back() {
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "Working… (esc to interrupt)");
+        cl(&mut a.en).expect("claude runs").cs = Some(s);
+        a.busy = true;
+        a.bs = vec![B::U("next".into(), String::new())];
+        a.cmsend("next", &[]);
+        a.estop();
+        let said = |a: &App, t: &str| a.bs.iter().any(|b| matches!(b, B::Sys(s) if s == t));
+        assert!(a.busy && said(&a, "the waiting message goes next"));
+        assert!(
+            cl(&mut a.en).is_some_and(|l| l.int.is_none()),
+            "no time limit"
+        );
+        a.estop();
+        assert!(!a.busy);
+        assert_eq!(a.inp, "next");
+        assert!(!a.bs.iter().any(|b| matches!(b, B::U(..))));
     }
 
     #[cfg(unix)]

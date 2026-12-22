@@ -814,6 +814,11 @@ pub(crate) struct Sess {
     cold: bool,
     /// Messages typed during a turn that the transcript does not have yet.
     wait: Vec<String>,
+    /// The waiting messages that run as a turn of their own, until it prints something, and whether the
+    /// transcript is past the turn before.
+    goes: Option<(Vec<String>, bool)>,
+    /// The messages an esc took out of such a turn, for the input.
+    pub(crate) back: Vec<String>,
     /// Whether the prompt of the next turn came while the end of this one is still settling.
     more: bool,
     /// Since when a turn should run that Claude Code starts by itself, until its first answer.
@@ -1038,6 +1043,8 @@ impl Sess {
             bad: None,
             cold: false,
             wait: vec![],
+            goes: None,
+            back: vec![],
             more: false,
             next: None,
             cut: None,
@@ -1185,7 +1192,38 @@ impl Sess {
         });
     }
 
+    /// Whether the messages that waited at esc run now.
+    pub(crate) fn goes_next(&self) -> bool {
+        self.busy && self.goes.is_some()
+    }
+
+    /// Ends the turn. Claude Code runs what waits as the next one, so that stays busy.
     pub(crate) fn int(&mut self) {
+        if !self.wait.is_empty()
+            && self.pend.is_none()
+            && let Ok(mut w) = self.w.try_clone()
+        {
+            // behind the messages still being typed, so that they all wait when it arrives
+            self.keys.run(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
+                let _ = feed(&mut w, b"\x1b");
+            });
+            // lint-allow(drop-call-result): the stop file is usually absent, and a stale one would end the next turn
+            let _ = std::fs::remove_file(&self.sig);
+            self.sd = None;
+            self.sl = None;
+            self.bad = None;
+            self.told();
+            self.goes = Some((std::mem::take(&mut self.wait), false));
+            self.act = false;
+            self.more = false;
+            self.next = Some(Instant::now());
+            self.cut = None;
+            return;
+        }
+        // Claude Code puts a prompt without an answer back into its box, which is emptied later
+        self.back = self.goes.take().map(|g| g.0).unwrap_or_default();
         self.esc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.put(b"\x1b");
         self.cold |= self.pend.take().is_some();
@@ -1208,10 +1246,11 @@ impl Sess {
         self.sl = None;
         self.bad = None;
         self.next = (self.more || !self.wait.is_empty()).then(Instant::now);
+        let wait = std::mem::take(&mut self.wait);
+        self.goes = (!wait.is_empty()).then_some((wait, self.more));
         self.more = false;
         self.busy = self.next.is_some();
         self.act = false;
-        self.wait.clear();
         if std::mem::take(&mut self.ask) {
             out.push(Se::Gone);
         }
@@ -1310,6 +1349,7 @@ impl Sess {
             match v["type"].as_str().unwrap_or("") {
                 "assistant" => {
                     self.act = true;
+                    self.goes.take_if(|g| g.1);
                     // the line that started the turn may be a late one of the turn before
                     self.next = self.next.filter(|_| own);
                     let bad = v["isApiErrorMessage"] == true;
@@ -1357,6 +1397,13 @@ impl Sess {
                         && let Some(u) = v["uuid"].as_str()
                     {
                         let t = crate::engine::claude::rtext(&v["message"]);
+                        if let Some(g) = &mut self.goes {
+                            g.1 = true;
+                            // the note of the turn that esc ended, not of the one that runs now
+                            if t.starts_with(CUT) {
+                                continue;
+                            }
+                        }
                         if t.starts_with(CUT) {
                             // an answer of no ends the turn, and Claude Code runs no stop hook for that
                             if self.busy && over(self.cut).unwrap_or(true) {
@@ -1836,6 +1883,8 @@ pub(crate) mod tests {
             bad: None,
             cold: false,
             wait: vec![],
+            goes: None,
+            back: vec![],
             more: false,
             next: None,
             cut: None,
@@ -2056,14 +2105,7 @@ pub(crate) mod tests {
     fn a_second_message_after_esc_does_not_overtake_the_first() {
         use std::io::Read;
         let (mut s, tty) = fake(None, READY);
-        // SAFETY: `t` is a zeroed plain struct and the descriptor is open for both calls
-        unsafe {
-            use std::os::fd::AsRawFd;
-            let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0);
-            libc::cfmakeraw(&mut t);
-            assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
-        }
+        raw(&tty);
         s.int();
         s.send("FIRST", &[]).expect("sent");
         std::thread::sleep(Duration::from_millis(80));
@@ -2077,16 +2119,67 @@ pub(crate) mod tests {
         let g = String::from_utf8_lossy(&got).to_string();
         assert!(g.find("FIRST") < g.find("SECOND"), "typed: {g:?}");
 
-        // esc while the first is on its way keeps the second out
+        // esc while a message is on its way to start a turn keeps it out: the two before it end the
+        // running turn and the one of SECOND, which waited
+        s.int();
+        s.int();
         s.send("THIRD", &[]).expect("sent");
-        s.send("FOURTH", &[]).expect("sent");
         s.int();
         s.send("LAST", &[]).expect("sent");
         while !String::from_utf8_lossy(&got).contains("LAST") {
             let n = f.read(&mut b).unwrap();
             got.extend_from_slice(&b[..n]);
         }
-        assert!(!String::from_utf8_lossy(&got).contains("FOURTH"));
+        let g = String::from_utf8_lossy(&got).to_string();
+        assert!(!g.contains("THIRD\x1b[201~\r"), "typed: {g:?}");
+    }
+
+    /// Lets `tty` pass on every key as it comes, without echo.
+    #[cfg(unix)]
+    fn raw(tty: &std::os::fd::OwnedFd) {
+        // SAFETY: `t` is a zeroed plain struct and the descriptor is open for both calls
+        unsafe {
+            use std::os::fd::AsRawFd;
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0);
+            libc::cfmakeraw(&mut t);
+            assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_that_waits_at_esc_goes_next_and_comes_back_at_a_second_one() {
+        use std::io::Read;
+        for answered in [false, true] {
+            let (mut s, tty) = fake(None, "Working… (esc to interrupt)");
+            raw(&tty);
+            s.send("NEXT", &[]).expect("sent");
+            s.int();
+            assert!(s.busy && s.goes_next() && s.back.is_empty());
+            let mut f = std::fs::File::from(tty);
+            let (mut got, mut b) = (vec![], [0; 64]);
+            while !String::from_utf8_lossy(&got).contains("\r\x1b") {
+                let n = f.read(&mut b).unwrap();
+                got.extend_from_slice(&b[..n]);
+            }
+
+            let user = |t: &str| json!({"type": "user", "uuid": "u", "message": {"content": t}});
+            let mut lines = format!("{}\n{}\n", user(CUT), user("NEXT"));
+            if answered {
+                let a = json!({"type": "assistant", "message": {"content": []}});
+                lines += &format!("{a}\n");
+            }
+            std::fs::write(&s.tr, lines).unwrap();
+            let mut out = vec![];
+            s.read(&mut out);
+            assert!(s.busy, "the note of the ended turn does not end this one");
+            assert!(!out.iter().any(|e| matches!(e, Se::Done(_))));
+            s.int();
+            assert!(!s.busy);
+            let back: &[&str] = if answered { &[] } else { &["NEXT"] };
+            assert_eq!(s.back, back);
+        }
     }
 
     #[test]

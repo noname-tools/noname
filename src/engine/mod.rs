@@ -806,16 +806,24 @@ impl App {
         }
         self.sb = None;
         self.bs.push(B::Sys("interrupted".into()));
+        #[cfg(unix)]
+        self.takeback();
         self.waits();
     }
 
     /// Says that a message still waits, if there is one.
     pub(crate) fn waits(&mut self) {
-        if claude::clr(&self.en).is_some_and(|l| l.holds()) {
-            self.bs.push(B::Sys(
-                "the message that waited goes along with your next one".into(),
-            ));
-        }
+        let Some(l) = claude::clr(&self.en) else {
+            return;
+        };
+        let note = if l.goes_next() {
+            "the waiting message goes next"
+        } else if l.holds() {
+            "the message that waited goes along with your next one"
+        } else {
+            return;
+        };
+        self.bs.push(B::Sys(note.into()));
     }
 
     pub(crate) fn ecmd(&mut self, r: &str) {
