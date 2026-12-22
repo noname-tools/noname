@@ -133,11 +133,15 @@ impl Engine for Lv {
             };
             return self.code_send(&txt, p.imgs, p.mode, p.effort);
         }
-        let c = if p.imgs.is_empty() {
-            Value::String(p.text.to_string())
+        #[cfg(unix)]
+        let (text, imgs) = joined(&self.unwait(p.text, p.imgs));
+        #[cfg(not(unix))]
+        let (text, imgs) = (p.text, p.imgs);
+        let c = if imgs.is_empty() {
+            Value::String(text.to_string())
         } else {
-            let mut c: Vec<Value> = p.imgs.iter().map(|(m, b)| json!({"type": "image", "source": {"type": "base64", "media_type": m, "data": crate::img::b64(b)}})).collect();
-            c.push(json!({"type": "text", "text": p.text}));
+            let mut c: Vec<Value> = imgs.iter().map(|(m, b)| json!({"type": "image", "source": {"type": "base64", "media_type": m, "data": crate::img::b64(b)}})).collect();
+            c.push(json!({"type": "text", "text": text}));
             Value::Array(c)
         };
         Lv::send(
@@ -271,6 +275,39 @@ impl Engine for Lv {
 }
 
 impl Lv {
+    /// What goes out now that the message `txt` with the images `im` is sent: a command alone, else all
+    /// messages up to the next command that waits. The rest of them waits on.
+    #[cfg(unix)]
+    fn unwait(
+        &mut self,
+        txt: &str,
+        im: &[(&'static str, Vec<u8>)],
+    ) -> Vec<(String, crate::engine::Pics)> {
+        let one = (txt.to_string(), im.to_vec());
+        if self.iscmd(txt) {
+            return vec![one];
+        }
+        if !txt.is_empty() || !im.is_empty() {
+            self.held.push(one);
+        }
+        let n = self.held.iter().position(|h| self.iscmd(&h.0));
+        let n = n.map_or(self.held.len(), |n| n.max(1));
+        self.held.drain(..n).collect()
+    }
+
+    /// Whether the message `t` is a slash command and not a path.
+    #[cfg(unix)]
+    fn iscmd(&self, t: &str) -> bool {
+        let Some(w) = t
+            .strip_prefix('/')
+            .and_then(|r| r.split_whitespace().next())
+        else {
+            return false;
+        };
+        !crate::is_path(t)
+            && (self.cmds.iter().any(|c| c.0 == w) || !std::path::Path::new("/").join(w).exists())
+    }
+
     /// Sends `txt` to the Code Mode session, starting it (or a fresh one after a mode change)
     /// with permission mode `mode` and effort `effort` when none runs.
     #[cfg(unix)]
@@ -281,25 +318,18 @@ impl Lv {
         mode: usize,
         effort: &str,
     ) -> Result<(), String> {
+        // without text and images it only sends what waits
+        let new = !txt.is_empty() || !im.is_empty();
         if self.cre && self.cs.as_ref().is_some_and(|c| c.busy) {
             // the running session keeps its old mode and model
-            self.held.push((txt.to_string(), im.to_vec()));
+            if new {
+                self.held.push((txt.to_string(), im.to_vec()));
+            }
             return Ok(());
         }
-        let held = std::mem::take(&mut self.held);
-        let txt = &held
-            .iter()
-            .map(|h| h.0.as_str())
-            .chain([txt])
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let im: Vec<(&str, &[u8])> = held
-            .iter()
-            .flat_map(|h| &h.1)
-            .chain(im)
-            .map(|(m, b)| (*m, b.as_slice()))
-            .collect();
+        let mut out = self.unwait(txt, im);
+        let (txt, im) = &joined(&out);
+        let im: Vec<(&str, &[u8])> = im.iter().map(|(m, b)| (*m, b.as_slice())).collect();
         if self.cre {
             self.cs = None;
         }
@@ -329,10 +359,17 @@ impl Lv {
                 self.cs = Some(c);
                 Ok(())
             }
-            Err(e) => Err(format!(
-                "code mode could not start: {}  ·  /codemode off goes on without it",
-                crate::sys::why(&e)
-            )),
+            Err(e) => {
+                // one on its own is reported as not sent, with older ones it waits
+                if new && out.len() == 1 {
+                    out.clear();
+                }
+                self.held.splice(0..0, out);
+                Err(format!(
+                    "code mode could not start: {}  ·  /codemode off goes on without it",
+                    crate::sys::why(&e)
+                ))
+            }
         }
     }
 
@@ -454,6 +491,17 @@ struct Cmr {
     mid: Value,
     run: crate::cm::Run,
     tid: String,
+}
+
+/// The messages `v` as one.
+#[cfg(unix)]
+fn joined(v: &[(String, crate::engine::Pics)]) -> (String, crate::engine::Pics) {
+    let t: Vec<&str> = v
+        .iter()
+        .map(|h| h.0.as_str())
+        .filter(|t| !t.is_empty())
+        .collect();
+    (t.join("\n"), v.iter().flat_map(|h| &h.1).cloned().collect())
 }
 
 fn init() -> Value {
@@ -1401,6 +1449,11 @@ pub(crate) fn queued(o: &Value) -> Option<(String, String)> {
         .filter(|x| !x.is_empty())
         .unwrap_or_else(|| sv(o, "uuid"));
     Some((id, rtext(&json!({"content": a["prompt"]}))))
+}
+
+/// What a claude that starts over is told of the chat `bs` that stays on screen.
+fn told(bs: &[B]) -> Option<String> {
+    crate::engine::carry_text(&crate::kept_text(bs))
 }
 
 /// How many lines of transcript `f` stay when prompt `u` goes: all up to the message it answered.
@@ -3637,6 +3690,34 @@ impl App {
         self.cmsend(&noimg(&self.expand(&format!("/{r}"))), &self.pics(r));
     }
 
+    /// Takes messages that no claude has got yet out of the chat and puts them back into the input, before
+    /// their session goes away. Gives whether there were any.
+    pub(crate) fn unheld(&mut self) -> bool {
+        #[cfg(unix)]
+        let mut n = cl(&mut self.en).map_or(0, |l| {
+            let v = std::mem::take(&mut l.held);
+            v.iter().filter(|h| !l.iscmd(&h.0)).count()
+        });
+        #[cfg(not(unix))]
+        let mut n = 0;
+        let mut v = VecDeque::new();
+        while n > 0
+            && let Some(i) = self.bs.iter().rposition(|b| matches!(b, B::U(..)))
+            && let B::U(t, _) = self.bs.remove(i)
+        {
+            v.push_front(t);
+            n -= 1;
+        }
+        if v.is_empty() {
+            return false;
+        }
+        if !self.inp.is_empty() {
+            v.push_back(self.inp.clone());
+        }
+        self.setinp(Vec::from(v).join("\n"));
+        true
+    }
+
     #[cfg(unix)]
     fn cmsend(&mut self, txt: &str, im: &[(&'static str, Vec<u8>)]) {
         if !self.busy {
@@ -3716,6 +3797,7 @@ impl App {
                 self.busy = false;
                 self.sb = None;
                 self.fail(m);
+                self.waits();
             }
         }
     }
@@ -3836,7 +3918,7 @@ impl App {
             if let Some(c) = c {
                 let id = c.id.clone();
                 drop(c);
-                self.busy = false;
+                let cut = std::mem::take(&mut self.busy);
                 let cwd = std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
@@ -3844,6 +3926,9 @@ impl App {
                 let ran = std::path::Path::new(&format!("{}/{id}.jsonl", pdir(&cwd))).exists();
                 if let Some(l) = cl(&mut self.en) {
                     l.sid = if ran { id } else { String::new() };
+                }
+                if cut {
+                    self.waits();
                 }
                 if ran && let Err(e) = self.respawn() {
                     self.fail(format!(
@@ -4909,6 +4994,9 @@ impl App {
             .filter(|(k, _)| **k < i)
             .map(|(k, v)| (*k, v.clone()))
             .collect();
+        if new.is_empty() {
+            self.carry = told(&self.bs[..i]);
+        }
         self.lgone("stopped: the conversation was rewound");
         self.en = Some(Box::new(Lv {
             inp,
@@ -6908,6 +6996,134 @@ mod queue_tests {
             .busy = false;
         a.csev(crate::cm::Se::Done(json!({})));
         assert!(!a.busy);
+    }
+
+    #[cfg(unix)]
+    fn holding() -> (App, Child, std::os::fd::OwnedFd) {
+        let (mut a, c) = fake();
+        let (s, tty) = crate::cm::tests::fake(None, "");
+        cl(&mut a.en).expect("claude").cs = Some(s);
+        a.lmode(2);
+        a.busy = true;
+        a.cmsend("HELDTEXT", &[]);
+        assert!(clr(&a.en).is_some_and(|l| l.holds()));
+        (a, c, tty)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_message_goes_along_when_code_mode_is_switched_off() {
+        let (mut a, cat, _tty) = holding();
+        a.stop();
+        a.lcode("off");
+        let l = cl(&mut a.en).expect("claude");
+        assert_eq!(l.unwait("/compact", &[]).len(), 1);
+        assert!(l.holds());
+        let l =
+            a.bs.iter()
+                .filter(|b| matches!(b, B::Sys(t) if t.contains("goes along")));
+        assert_eq!(l.count(), 1, "said once");
+        a.esubmit("NEXT".into());
+        let v = sent(a, cat);
+        let out = Value::from(v).to_string();
+        assert!(out.contains("HELDTEXT\\nNEXT"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_puts_a_waiting_message_back_into_the_input() {
+        let (mut a, _c, _tty) = holding();
+        a.bs.push(B::U("HELDTEXT".into(), String::new()));
+        a.inp = "typed".into();
+        a.adopt(App::new());
+        assert_eq!(a.inp, "HELDTEXT\ntyped");
+        assert!(
+            a.toast
+                .as_ref()
+                .is_some_and(|t| t.0.contains("back in the input"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_message_goes_to_the_next_engine_only_once() {
+        let (mut a, _c, _tty) = holding();
+        a.bs.clear();
+        a.bs.push(B::U("first".into(), String::new()));
+        a.bs.push(B::T("answer".into()));
+        a.bs.push(B::U("HELDTEXT".into(), String::new()));
+        a.stop();
+        a.switch("codex\t");
+        assert_eq!(a.inp, "HELDTEXT");
+        let c = a.carry.clone().unwrap_or_default();
+        assert!(c.contains("first") && !c.contains("HELDTEXT"), "{c}");
+        assert_eq!(a.users().len(), 1);
+    }
+
+    #[test]
+    fn a_session_that_starts_over_is_told_the_chat_that_stays() {
+        let bs = [
+            B::U("old question".into(), String::new()),
+            B::T("old answer".into()),
+        ];
+        let c = told(&bs).unwrap_or_default();
+        assert!(
+            c.contains("old question") && c.contains("old answer"),
+            "{c}"
+        );
+        assert_eq!(told(&[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_mode_that_ends_in_a_turn_says_that_a_message_waits() {
+        let (mut a, _c, _tty) = holding();
+        a.csev(crate::cm::Se::Fail("the session ended".into()));
+        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("goes along")));
+        let (mut a, _c, _tty) = holding();
+        a.bs.clear();
+        a.lcode("off");
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(t) if t.contains("goes along")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn messages_that_wait_go_out_up_to_the_next_command() {
+        let (mut a, _c, _tty) = holding();
+        let l = cl(&mut a.en).expect("claude");
+        l.held.clear();
+        for t in ["one", "/etc/hosts and this", "/compact", "two"] {
+            l.held.push((t.into(), vec![]));
+        }
+        assert_eq!(joined(&l.unwait("", &[])).0, "one\n/etc/hosts and this");
+        assert_eq!(joined(&l.unwait("three", &[])).0, "/compact");
+        assert_eq!(joined(&l.unwait("", &[])).0, "two\nthree");
+        assert!(l.unwait("", &[]).is_empty() && !l.holds());
+        l.held.push(("four".into(), vec![]));
+        assert!(l.cre && l.cs.as_ref().is_some_and(|c| c.busy));
+        assert_eq!(l.code_send("", &[], 0, ""), Ok(()));
+        assert_eq!(l.held.len(), 1, "sending what waits adds nothing to it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_goes_alone_while_a_message_waits() {
+        use std::io::Read;
+        let (mut a, _c, tty) = holding();
+        a.stop();
+        cl(&mut a.en).expect("claude").cre = false;
+        a.cmsend("/compact", &[]);
+        let mut f = std::fs::File::from(tty);
+        let (mut got, mut b) = (vec![], [0; 256]);
+        while !got.windows(6).any(|w| w == b"\x1b[201~") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        let got = String::from_utf8_lossy(&got).to_string();
+        assert!(got.contains("\x1b[200~/compact"), "typed: {got:?}");
     }
 
     #[test]

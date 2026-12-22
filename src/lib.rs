@@ -1292,6 +1292,7 @@ impl App {
     /// Puts the new session `n` into this window. What belongs to the window and not to the chat stays: the
     /// input and its history, the open editor, `/phone` and the jobs running in the background.
     pub(crate) fn adopt(&mut self, mut n: App) {
+        let back = self.unheld();
         macro_rules! keep {
             ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut n.$f);)* };
         }
@@ -1307,6 +1308,9 @@ impl App {
             keep!(br);
         }
         *self = n;
+        if back {
+            self.toast("the message that waited is back in the input");
+        }
     }
 
     /// Mock wall-clock time as `HH:MM`, derived from the tick counter.
@@ -3566,6 +3570,9 @@ impl App {
             self.bs.truncate(i);
             self.q.clear();
             self.busy = false;
+            if self.carry.is_some() || self.en.as_ref().is_some_and(|e| e.blank()) {
+                self.carry = engine::carry_text(&kept_text(&self.bs));
+            }
         }
         self.toast(if self.en.is_some() && mode == 0 {
             "rewound the conversation, files stay as they are"
@@ -5603,7 +5610,7 @@ pub fn modeidx(s: &str) -> Option<usize> {
 
 /// Whether `s` starts with a file path rather than a slash command.
 /// Command names never contain `/` or `.` (`plugin:skill` and `-` are fine).
-fn is_path(s: &str) -> bool {
+pub(crate) fn is_path(s: &str) -> bool {
     s.starts_with('/')
         && s[1..]
             .split_whitespace()

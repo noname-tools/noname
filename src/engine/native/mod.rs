@@ -902,9 +902,17 @@ impl Engine for Native {
     }
 
     fn resume(&mut self, id: &str) {
-        // it may be the session whose last lines are still on their way
+        // its last lines may still be on their way
         self.disk.wait(WRITTEN);
-        match load(&self.dir.join(format!("{id}.jsonl"))) {
+        let f = self.dir.join(format!("{id}.jsonl"));
+        let mut got = load(&f);
+        if self.ctl.is_some() && (self.sid == id || got.is_some()) {
+            // the end of the running turn belongs to its session
+            self.stop();
+            self.disk.wait(WRITTEN);
+            got = load(&f);
+        }
+        match got {
             Some((_, model, msgs)) => self.open(id, model, msgs),
             None => self.note(Ev::Sys(format!("no native session {id}"))),
         }
@@ -912,6 +920,10 @@ impl Engine for Native {
 
     fn session(&self) -> Option<String> {
         (!self.sid.is_empty()).then(|| self.sid.clone())
+    }
+
+    fn blank(&self) -> bool {
+        self.hist.is_empty()
     }
 
     fn rewind(&mut self, back: usize, _kept: &str) -> Result<Option<crate::engine::Cut>, String> {
@@ -1572,5 +1584,89 @@ mod tests {
             always_key("bash", &json!({"command": "ls -l"})),
             "bash:ls -l"
         );
+    }
+
+    fn ok() -> (String, bool) {
+        (
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                .into(),
+            false,
+        )
+    }
+
+    fn wait(a: &mut crate::App) {
+        let t0 = std::time::Instant::now();
+        while a.busy {
+            a.epump();
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(t0.elapsed().as_secs() < 20);
+        }
+    }
+
+    #[test]
+    fn a_rewind_to_the_start_after_a_switch_keeps_the_old_chat() {
+        let d = crate::scratch::Scratch::new("hf2");
+        let (port, got) = http::serve(vec![ok(), ok()]);
+        let mut n = Native::new(vec![]);
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        let mut a = crate::App::with_engine(Box::new(n)).unwrap();
+        a.bs.push(crate::B::U("A-old-question".into(), String::new()));
+        a.bs.push(crate::B::T("A-old-answer".into()));
+        a.carry = Some("User: A-old-question".into());
+        a.mode = 4;
+        a.inp = "first".into();
+        a.submit();
+        wait(&mut a);
+        let one = got.recv().unwrap();
+        let i =
+            a.bs.iter()
+                .rposition(|b| matches!(b, crate::B::U(..)))
+                .unwrap();
+        a.rewind(i, 1);
+        a.inp = "again".into();
+        a.submit();
+        wait(&mut a);
+        let two = got.recv().unwrap();
+        assert!(one.contains("A-old-question"));
+        assert!(two.contains("A-old-question"), "{two}");
+    }
+
+    #[test]
+    fn resuming_the_running_session_keeps_its_turn() {
+        let d = crate::scratch::Scratch::new("hf2r");
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"Step 1\"}}]}\n\n".to_string();
+        let (port, _got) = http::serve(vec![(text, true)]);
+        let mut n = Native::new(vec![]);
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        while !n.poll().iter().any(|e| matches!(e, Ev::Delta { .. })) {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(t0.elapsed().as_secs() < 20);
+        }
+        let id = n.session().unwrap();
+        n.resume(&id);
+        assert_eq!(n.hist.len(), 2, "history after resume: {:?}", n.hist);
+
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        n.resume("no-such-session");
+        assert!(n.ctl.is_some(), "the turn goes on");
+        n.stop();
     }
 }

@@ -586,6 +586,10 @@ impl<P: Proto> Engine for Cli<P> {
         Ok(Some(Box::new(move || P::rewind(&sid, back))))
     }
 
+    fn blank(&self) -> bool {
+        self.tid.is_none()
+    }
+
     fn rewound(&mut self, sid: Option<String>) {
         self.tid = sid;
         self.last = false;
