@@ -45,6 +45,9 @@ impl Ctl {
     }
 }
 
+/// How long a session file that is still being written is waited for.
+const WRITTEN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The native engine.
 pub(crate) struct Native {
     /// `provider/model`.
@@ -66,6 +69,8 @@ pub(crate) struct Native {
     agent: Option<Agent>,
     /// Folder with the session files.
     dir: PathBuf,
+    /// Writes those files, one after another, without holding up the window.
+    disk: crate::sys::Queue,
 }
 
 /// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
@@ -640,6 +645,7 @@ impl Native {
             pend: Arc::new(Mutex::new(vec![])),
             skills: vec![],
             dir: sdir(),
+            disk: crate::sys::Queue::new(),
         };
         if let Some(a) = agent_name {
             n.use_agent(&a);
@@ -741,16 +747,22 @@ impl Native {
         }
         s.push('\n');
         // transcripts hold whatever the tools read, so only the user may read them
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let r = o
-            .open(d.join(format!("{}.jsonl", self.sid)))
-            .and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes()));
-        if let Err(e) = r {
-            self.note(Ev::Sys(format!("session not saved: {e}")));
-        }
+        let f = d.join(format!("{}.jsonl", self.sid));
+        let pend = self.pend.clone();
+        self.disk.run(move || {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            let r = o
+                .open(f)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes()));
+            if let Err(e) = r
+                && let Ok(mut p) = pend.lock()
+            {
+                p.push(Ev::Sys(format!("session not saved: {e}")));
+            }
+        });
     }
 
     /// Lists the models of `p` in the background.
@@ -796,6 +808,7 @@ impl Drop for Native {
         if self.ctl.is_some() {
             self.halt();
         }
+        self.disk.wait(WRITTEN);
     }
 }
 
@@ -885,6 +898,8 @@ impl Engine for Native {
     }
 
     fn resume(&mut self, id: &str) {
+        // it may be the session whose last lines are still on their way
+        self.disk.wait(WRITTEN);
         match load(&self.dir.join(format!("{id}.jsonl"))) {
             Some((_, model, msgs)) => self.open(id, model, msgs),
             None => self.note(Ev::Sys(format!("no native session {id}"))),
@@ -1218,7 +1233,24 @@ mod tests {
             fixed: true,
             agent: None,
             dir: PathBuf::new(),
+            disk: crate::sys::Queue::new(),
         }
+    }
+
+    #[test]
+    fn saving_a_session_does_not_wait_for_the_disk() {
+        let d = crate::scratch::Scratch::new("slowsave");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.sid = "s".into();
+        let (go, gate) = channel::<()>();
+        // a disk that takes until it is told to
+        n.disk.run(move || gate.recv().unwrap());
+        n.save();
+        assert!(!d.join("s.jsonl").exists());
+        go.send(()).unwrap();
+        n.disk.wait(WRITTEN);
+        assert!(d.join("s.jsonl").exists());
     }
 
     #[test]
@@ -1235,6 +1267,7 @@ mod tests {
             effort: "",
         };
         n.send(&p).unwrap();
+        n.disk.wait(WRITTEN);
         let f = d.join(format!("{}.jsonl", n.session().unwrap()));
         assert_eq!(load(&f).unwrap().2.len(), 1);
         if let Some(c) = &n.ctl
@@ -1428,6 +1461,7 @@ mod tests {
             |e| matches!(e, Ev::Delta { text, .. } if text == " step 2"),
         );
         n.stop();
+        n.disk.wait(WRITTEN);
         let f = d.join(format!("{}.jsonl", n.session().unwrap()));
         let last = load(&f).unwrap().2.pop().unwrap();
         assert_eq!(

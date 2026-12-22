@@ -412,7 +412,7 @@ impl Pipe {
     }
 
     /// A pipe to a child that has not read for a while.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn hung() -> Pipe {
         let p = Pipe::new(std::io::sink());
         *p.since.lock().expect("nobody panicked") = Instant::now().checked_sub(PATIENCE * 2);
@@ -437,6 +437,39 @@ impl Write for Pipe {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+/// Runs jobs one after another on a thread, so slow ones keep their order without holding up the window.
+pub(crate) struct Queue(std::sync::mpsc::Sender<Task>);
+
+impl Queue {
+    pub(crate) fn new() -> Queue {
+        let (tx, rx) = std::sync::mpsc::channel::<Task>();
+        std::thread::spawn(move || {
+            for f in rx {
+                f();
+            }
+        });
+        Queue(tx)
+    }
+
+    pub(crate) fn run(&self, f: impl FnOnce() + Send + 'static) {
+        // the thread is only gone when a job panicked, then the next ones run here
+        if let Err(e) = self.0.send(Box::new(f)) {
+            (e.0)();
+        }
+    }
+
+    /// Waits until everything asked for so far is done, at most `d`.
+    pub(crate) fn wait(&self, d: Duration) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // the sender is dropped when the job's turn comes, which ends the wait
+        self.run(move || drop(tx));
+        // lint-allow(drop-call-result): done and timed out both mean that waiting is over
+        let _ = rx.recv_timeout(d);
     }
 }
 
@@ -1330,7 +1363,7 @@ pub fn setclip(t: &str) -> bool {
     let Some((p, a)) = c else {
         return false;
     };
-    let Ok(mut ch) = Command::new(p)
+    let Ok(ch) = Command::new(p)
         .args(a)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -1339,13 +1372,20 @@ pub fn setclip(t: &str) -> bool {
     else {
         return false;
     };
-    if let Some(mut i) = ch.stdin.take() {
-        use std::io::Write;
-        // lint-allow(drop-call-result): the clipboard tool may exit before reading, and launching it is all this reports
-        let _ = i.write_all(t.as_bytes());
-    }
-    std::thread::spawn(move || ch.wait());
+    pour(ch, t.as_bytes().to_vec());
     true
+}
+
+/// Writes `b` into `ch` and reaps it on a thread: a clipboard tool that hangs must not hold up the window.
+fn pour(mut ch: Child, b: Vec<u8>) {
+    std::thread::spawn(move || {
+        if let Some(mut i) = ch.stdin.take() {
+            // lint-allow(drop-call-result): the clipboard tool may exit before reading, and launching it is all setclip reports
+            let _ = i.write_all(&b);
+        }
+        // only reaps the tool, how it ended changes nothing
+        let _ = ch.wait();
+    });
 }
 
 fn u16le(t: &str) -> Vec<u8> {
@@ -1508,6 +1548,9 @@ fn al(a: &[&str]) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
+
+/// Held while a command changes the opacity, so quitting puts it back only after that.
+static OPONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static OPON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -1703,8 +1746,22 @@ pub fn opacity_ok() -> bool {
     tm().is_some()
 }
 
+/// Whether setting the opacity runs a program, which can take a while. Otherwise it is a sequence
+/// written to the terminal, which must come from the thread that draws.
+pub fn opacity_runs() -> bool {
+    let by_seq = |t: &Tm| {
+        matches!(t, Tm::Kt(_))
+            && (std::env::var("KITTY_LISTEN_ON").map_or(true, |v| v.is_empty())
+                || which("kitten").is_none())
+    };
+    tm().is_some_and(|t| !by_seq(&t))
+}
+
 /// Sets the opacity of this terminal to `pct` percent and returns whether that worked. Where needed it saves the old setting first so it can be restored.
 pub fn opacity_apply(pct: u8) -> bool {
+    let _one = OPONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(t) = tm() else { return false };
     let v = pct as f32 / 100.0;
     let ok = match &t {
@@ -1735,6 +1792,9 @@ pub fn opacity_apply(pct: u8) -> bool {
 
 /// Puts the terminal opacity back to what it was before `opacity_apply`.
 pub fn opacity_restore() {
+    let _one = OPONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(t) = tm() else { return };
     let p = OPON.swap(0, std::sync::atomic::Ordering::SeqCst);
     match &t {
@@ -1765,9 +1825,20 @@ pub fn opacity_back() {
         Some(_) => false,
         None => return,
     };
-    if !sh {
-        opacity_restore();
+    if sh {
+        return;
     }
+    if !opacity_runs() {
+        opacity_restore();
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        opacity_restore();
+        let _ = tx.send(());
+    });
+    // lint-allow(drop-call-result): a terminal that does not answer in time must not hold up the exit
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 
 #[cfg(test)]
@@ -1860,6 +1931,43 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dot.join(n)).unwrap(), "new");
         }
         assert_eq!(std::fs::read_dir(&dot).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_tool_that_hangs_holds_nothing_up() {
+        let ch = Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(ch.id()).unwrap();
+        let t = Instant::now();
+        pour(ch, vec![b'x'; 1 << 20]);
+        assert!(t.elapsed() < Duration::from_secs(30));
+        // SAFETY: kill only sends a signal to the pid of our own child
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn queued_jobs_run_in_order_without_holding_up_the_caller() {
+        let q = Queue::new();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = tx.clone();
+        q.run(move || {
+            gate.recv().unwrap();
+            first.send(0).unwrap();
+        });
+        for i in 1..3 {
+            let tx = tx.clone();
+            q.run(move || tx.send(i).unwrap());
+        }
+        q.wait(Duration::from_millis(1));
+        assert!(rx.try_recv().is_err());
+        go.send(()).unwrap();
+        q.wait(Duration::from_secs(30));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]

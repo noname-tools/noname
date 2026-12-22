@@ -37,6 +37,8 @@ type Rwq = (
 
 /// An image that fits and its media type, or the size of one that does not (0: not an image).
 type Shrunk = Result<(Vec<u8>, &'static str), usize>;
+/// The content of image files read in the background, or why there is none.
+type Images = Vec<Result<Vec<u8>, String>>;
 
 /// One rewind choice as shown in the rewind picker.
 pub type RewindItem = (String, String, String);
@@ -777,6 +779,11 @@ pub struct App {
     rwq: Option<Rwq>,
     /// Pasted images being scaled down in the background.
     imq: Vec<std::sync::mpsc::Receiver<Shrunk>>,
+    /// Image files still being read, with the content or the reason why there is none for each.
+    iq: Vec<std::sync::mpsc::Receiver<Images>>,
+    /// The window opacity still to set, and the command that sets one right now.
+    opw: Option<u8>,
+    opq: Option<std::sync::mpsc::Receiver<bool>>,
     /// Suggested next prompt, shown as ghost text in an empty input box.
     pub sug: Option<String>,
     /// Highlighted row of the `/` command menu or the `@` file menu.
@@ -1172,6 +1179,9 @@ impl App {
             brq: None,
             rwq: None,
             imq: vec![],
+            iq: vec![],
+            opw: None,
+            opq: None,
             rq: String::new(),
             bp: None,
             tp: None,
@@ -1266,7 +1276,9 @@ impl App {
         macro_rules! keep {
             ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut n.$f);)* };
         }
-        keep!(t, inp, cur, und, red, uk, hist, pst, imgs, imq, clq, clip);
+        keep!(
+            t, inp, cur, und, red, uk, hist, pst, imgs, imq, iq, clq, clip
+        );
         keep!(open, stodo, code, cv, bgw, ph, wtq, swr, upr, ups, upf);
         keep!(frr, frv, frat, clr, clv, clat);
         #[cfg(feature = "voice")]
@@ -1380,6 +1392,7 @@ impl App {
         self.lpoll();
         self.rwpoll();
         self.impoll();
+        self.oppoll();
         self.swpoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
@@ -1615,6 +1628,10 @@ impl App {
         }
         if self.rwq.is_some() || claude::clr(&self.en).is_some_and(|l| l.rewinding()) {
             self.toast("still rewinding, one moment");
+            return;
+        }
+        if !self.iq.is_empty() {
+            self.toast("still reading the image, esc gives it up");
             return;
         }
         if !self.imq.is_empty() {
@@ -2273,20 +2290,12 @@ impl App {
             return;
         }
         let v = OPAC[i];
-        let ok = if std::env::var("NONAME_MOCK").is_ok() {
-            true
-        } else if v == 100 {
-            sys::opacity_restore();
-            true
-        } else {
-            sys::opacity_apply(v)
-        };
-        if !ok {
-            self.toast("opacity works in kitty, Alacritty, Ptyxis and GNOME Terminal; set it in your terminal's own settings");
-            return;
-        }
         let f = sys::cfgfile("opacity");
         wcfg(&f, v.to_string());
+        if std::env::var("NONAME_MOCK").is_err() {
+            self.opw = Some(v);
+            self.oppoll();
+        }
         let sc = sys::opacity_scope();
         self.toast(if v == 100 || sc.is_empty() {
             format!("opacity  {v}%")
@@ -2776,7 +2785,13 @@ impl App {
                 .filter(|x| !x.is_empty())
                 .unwrap_or(path)
                 .to_string();
-            if abs.is_dir() {
+            // a network folder that does not answer must not hold up the window
+            let at = abs.clone();
+            let Ok(dir) = job(move || at.is_dir()).recv_timeout(Duration::from_millis(100)) else {
+                self.toast(format!("no answer  {name}"));
+                return;
+            };
+            if dir {
                 sys::open_dir(&abs.to_string_lossy());
                 self.toast(format!("folder  {name}"));
             } else {
@@ -3031,18 +3046,75 @@ impl App {
         for x in got {
             self.attached(x);
         }
+        let mut read = vec![];
+        self.iq.retain(|r| match r.try_recv() {
+            Ok(x) => {
+                read.extend(x);
+                false
+            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        self.got_files(read);
     }
 
     fn files(&mut self, v: Vec<std::path::PathBuf>) {
-        for p in v {
-            if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAXIMG) {
-                self.toast(format!("image too large  {}", p.display()));
-                continue;
+        let rx = job(move || {
+            v.into_iter()
+                .map(|p| {
+                    if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAXIMG) {
+                        return Err(format!("image too large  {}", p.display()));
+                    }
+                    // lint-allow(flattened-error): the string is the message shown to the user
+                    std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+                })
+                .collect()
+        });
+        // a small file on a local disk is there before the next frame
+        match rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(v) => self.got_files(v),
+            Err(_) => {
+                self.iq.push(rx);
+                self.toast("reading the image...");
             }
-            match std::fs::read(&p) {
+        }
+    }
+
+    fn got_files(&mut self, v: Images) {
+        for x in v {
+            match x {
                 Ok(b) => self.attach(b),
-                Err(_) => self.toast(format!("cannot read {}", p.display())),
+                Err(e) => self.toast(e),
             }
+        }
+    }
+
+    /// Sets the window opacity asked for last, one command at a time and in the background.
+    fn oppoll(&mut self) {
+        let ok = match self.opq.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(r) => r == Ok(true),
+            None => true,
+        };
+        self.opq = None;
+        if !ok {
+            self.toast(
+                "the window opacity could not be changed; set it in your terminal's own settings",
+            );
+        }
+        let Some(v) = self.opw.take() else { return };
+        let set = move || {
+            if v == 100 {
+                sys::opacity_restore();
+                return true;
+            }
+            sys::opacity_apply(v)
+        };
+        if sys::opacity_runs() {
+            self.opq = Some(job(set));
+        } else if !set() {
+            self.toast(
+                "the window opacity could not be changed; set it in your terminal's own settings",
+            );
         }
     }
 
@@ -3985,6 +4057,10 @@ impl App {
                 self.le = self.t;
                 if self.btw.is_some() {
                     self.btw = None
+                } else if !self.iq.is_empty() {
+                    // a drive that hangs must not hold back the message
+                    self.iq.clear();
+                    self.toast("the image was given up, it did not come")
                 } else if self.busy {
                     self.stop()
                 } else if self.loading().is_some() {
@@ -4344,9 +4420,8 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         hook(p)
     }));
     if std::env::var("NONAME_MOCK").is_err() {
-        if opac() < 100 {
-            sys::opacity_apply(opac());
-        } else {
+        // a lower opacity is set from the running interface, see `App::oppoll`
+        if opac() >= 100 {
             sys::opacity_back();
         }
     }
@@ -4513,6 +4588,11 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         }
         App::live(args)?
     };
+    // a terminal that has no opacity keeps quiet about it unless the user asks for one
+    if std::env::var("NONAME_MOCK").is_err() && opac() < 100 && sys::opacity_ok() {
+        a.opw = Some(opac());
+        a.oppoll();
+    }
     let mut lt = String::new();
     let mut pb = false;
     let mut pv: Option<u64> = None;
@@ -7053,6 +7133,70 @@ mod fix_tests {
         a.attach(vec![0; img::MAX + 1]);
         tick_until(&mut a, |a| a.imq.is_empty());
         assert_eq!(a.toast.as_ref().map(|t| t.0.as_str()), Some("not an image"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_is_slow_to_read_holds_nothing_up() {
+        let d = scratch::Scratch::new("slowimg");
+        let f = d.join("a.png");
+        assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        let w = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                std::fs::write(f, "no image").unwrap();
+            })
+        };
+        let mut a = App::new();
+        let t = Instant::now();
+        a.files(vec![f]);
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        a.inp = "look".into();
+        a.submit();
+        assert_eq!(a.inp, "look");
+        tick_until(&mut a, |a| a.iq.is_empty() && a.imq.is_empty());
+        w.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_never_comes_can_be_given_up() {
+        let d = scratch::Scratch::new("deadimg");
+        let f = d.join("a.png");
+        assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        let mut a = App::new();
+        a.files(vec![f.clone()]);
+        a.inp = "/clear".into();
+        a.submit();
+        assert_eq!(a.inp, "/clear");
+        a.key(KeyEvent::new(KeyCode::Esc, Km::NONE));
+        assert!(a.iq.is_empty());
+        assert_eq!(a.inp, "/clear", "what was typed stays");
+        a.submit();
+        assert_eq!(a.inp, "");
+        // lets the reading thread go
+        std::fs::write(&f, "x").unwrap();
+    }
+
+    #[test]
+    fn an_opacity_step_waits_for_the_running_one() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.opq = Some(rx);
+        a.opw = Some(50);
+        a.step();
+        assert!(a.opq.is_some() && a.opw == Some(50));
+        // nothing is left to set, so no command is started here
+        a.opw = None;
+        tx.send(false).unwrap();
+        a.step();
+        assert!(a.opq.is_none());
+        assert!(a.toast.is_some_and(|t| t.0.contains("opacity")));
     }
 
     #[test]

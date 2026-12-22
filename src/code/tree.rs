@@ -3,11 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 /// Folders that are never listed.
 const SKIP: &[&str] = &[".git", ".hg", ".svn", ".DS_Store"];
 /// Most files the quick-open list collects when git cannot list them.
 const MAXF: usize = 30_000;
+/// How long a new listing is waited for before the view goes on with the old rows.
+const NOW: Duration = Duration::from_millis(60);
 
 /// One visible row of the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +44,9 @@ pub struct Tree {
     /// First row shown.
     pub top: usize,
     open: HashSet<PathBuf>,
+    rx: Option<Receiver<Vec<Row>>>,
+    /// A path to select once the listing has it, unless the selection moved from this row.
+    want: Option<(PathBuf, usize)>,
 }
 
 fn list(d: &Path) -> Vec<(PathBuf, bool)> {
@@ -51,15 +58,17 @@ fn list(d: &Path) -> Vec<(PathBuf, bool)> {
         .filter(|e| !SKIP.contains(&e.file_name().to_string_lossy().as_ref()))
         .map(|e| {
             let p = e.path();
-            let dir = p.is_dir();
+            // only a link needs another look at the disk
+            let dir = match e.file_type() {
+                Ok(t) if !t.is_symlink() => t.is_dir(),
+                _ => p.is_dir(),
+            };
             (p, dir)
         })
         .collect();
-    v.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            let n = |p: &Path| p.file_name().map(|x| x.to_string_lossy().to_lowercase());
-            n(&a.0).cmp(&n(&b.0))
-        })
+    v.sort_by_cached_key(|(p, dir)| {
+        let n = p.file_name().map(|x| x.to_string_lossy().to_lowercase());
+        (!dir, n)
     });
     v
 }
@@ -73,15 +82,46 @@ impl Tree {
             sel: 0,
             top: 0,
             open: HashSet::new(),
+            rx: None,
+            want: None,
         };
         t.build();
         t
     }
 
-    /// Lists the visible rows again, keeping the selected path selected when it still exists.
+    /// Lists the visible rows again, keeping the selected path selected when it still exists. A slow
+    /// listing is left to its thread and taken in by [`Tree::poll`].
     pub fn build(&mut self) {
-        let keep = self.rows.get(self.sel).map(|r| r.path.clone());
-        self.rows = flat(&self.root, &self.open);
+        // one that is still on its way says that the folder is slow to list
+        let slow = self.rx.is_some();
+        let (root, open) = (self.root.clone(), self.open.clone());
+        let rx = crate::job(move || flat(&root, &open));
+        if !slow && let Ok(rows) = rx.recv_timeout(NOW) {
+            self.show(rows);
+        } else {
+            self.rx = Some(rx);
+        }
+    }
+
+    /// Takes in a listing that has arrived and returns whether there was one.
+    pub fn poll(&mut self) -> bool {
+        let Some(Ok(rows)) = self.rx.as_ref().map(Receiver::try_recv) else {
+            return false;
+        };
+        self.show(rows);
+        true
+    }
+
+    /// Whether the rows are still being listed.
+    pub fn loading(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    fn show(&mut self, rows: Vec<Row>) {
+        self.rx = None;
+        let want = self.want.take().filter(|w| w.1 == self.sel).map(|w| w.0);
+        let keep = want.or_else(|| self.rows.get(self.sel).map(|r| r.path.clone()));
+        self.rows = rows;
         self.sel = keep
             .and_then(|k| self.rows.iter().position(|r| r.path == k))
             .unwrap_or(self.sel)
@@ -126,11 +166,14 @@ impl Tree {
 
     /// Opens the folders `v` that still exist, as saved with [`Tree::opened`].
     pub fn set_opened(&mut self, v: impl IntoIterator<Item = PathBuf>) {
-        self.open = v
+        let open: HashSet<PathBuf> = v
             .into_iter()
             .filter(|p| p.is_dir() && p.starts_with(&self.root))
             .collect();
-        self.build();
+        if open != self.open {
+            self.open = open;
+            self.build();
+        }
     }
 
     /// Opens every folder on the way to `p` and selects it.
@@ -146,6 +189,9 @@ impl Tree {
         self.build();
         if let Some(i) = self.rows.iter().position(|r| r.path == p) {
             self.sel = i;
+        }
+        if self.loading() {
+            self.want = Some((p.to_path_buf(), self.sel));
         }
     }
 }
@@ -420,6 +466,25 @@ pub fn score(p: &str, q: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_listing_selects_what_was_revealed() {
+        let s = crate::scratch::Scratch::new("code-late");
+        std::fs::write(s.join("a"), "").unwrap();
+        std::fs::write(s.join("b"), "").unwrap();
+        let mut t = Tree::new(s.path());
+        t.rows.clear();
+        // a listing still on its way, so the next one is not waited for
+        t.rx = Some(std::sync::mpsc::channel().1);
+        t.reveal(&s.join("b"));
+        assert!(t.loading() && t.rows.is_empty());
+        let t0 = std::time::Instant::now();
+        while !t.poll() {
+            assert!(t0.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(t.rows[t.sel].path, s.join("b"));
+    }
 
     #[test]
     fn tree_opens_and_closes_folders() {

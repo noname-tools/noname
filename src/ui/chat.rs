@@ -113,8 +113,11 @@ impl V1 {
     /// the scroll position counts from the bottom, so it takes on the difference. When the lines
     /// themselves moved (a new width, details shown or hidden) it stays as it is.
     fn hold(&mut self, a: &App, was: &Was, mx: usize) {
-        // further up than the chat goes is its top
-        let up = a.scr.get().min(a.smax.get());
+        let up = a.scr.get();
+        if up > a.smax.get() {
+            // the top of the chat, or a place that comes back once all of it is laid out again
+            return;
+        }
         let (org, bt) = (a.org.get(), a.btx.borrow());
         let same = (was.from..)
             .zip(&was.text)
@@ -349,6 +352,38 @@ mod tests {
         a.bs = lines(120);
         let s = screen(&mut v, &mut a, 80, 30);
         assert!(s.concat().contains("- line 119 "), "{s:?}");
+    }
+
+    #[test]
+    fn a_view_far_up_comes_back_after_a_huge_chat_is_laid_out_again() {
+        let mut a = App::new();
+        a.bs = (0..20_000)
+            .map(|i| B::T(format!("answer {i} {}", "word ".repeat(40))))
+            .collect();
+        let mut v = view();
+        let all = |v: &mut V1, a: &mut App| {
+            for _ in 0..5000 {
+                let s = screen(v, a, 100, 30);
+                if !a.prep.get() {
+                    return s;
+                }
+            }
+            panic!("the chat is never laid out");
+        };
+        all(&mut v, &mut a);
+        a.scr.set(a.smax.get() / 2);
+        for _ in 0..60 {
+            all(&mut v, &mut a);
+        }
+        let (at, was) = (a.scr.get(), all(&mut v, &mut a));
+        a.open = !a.open;
+        screen(&mut v, &mut a, 100, 30);
+        assert!(a.smax.get() < at, "only the end is laid out at first");
+        a.open = !a.open;
+        for _ in 0..60 {
+            all(&mut v, &mut a);
+        }
+        assert_eq!(all(&mut v, &mut a), was);
     }
 
     #[test]

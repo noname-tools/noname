@@ -1,6 +1,7 @@
 //! One open file in the code view: its lines, cursor, selection, undo history and the
 //! bookkeeping that notices when something else (usually the agent) changes it on disk.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -55,6 +56,8 @@ pub struct Buf {
     pub ro: bool,
     /// Grows with every change to the text, so views can tell when to recompute what they derive from it.
     pub rev: u64,
+    /// The first line changed since the view last coloured the text, `usize::MAX` when none was.
+    pub low: Cell<usize>,
     /// Whether the selection covers whole lines (vim's `V`).
     pub vline: bool,
     /// Whether the selection includes the character at its end (vim's `v`).
@@ -165,6 +168,7 @@ impl Buf {
             lang: Lang::of(path),
             ro: false,
             rev: 0,
+            low: Cell::new(usize::MAX),
             vline: false,
             vchar: false,
             tabs: false,
@@ -187,6 +191,7 @@ impl Buf {
             Err(_) => (String::from_utf8_lossy(raw).into_owned(), true),
         };
         self.ro = ro;
+        self.low.set(0);
         self.eol = t.is_empty() || t.ends_with('\n');
         self.l.clear();
         self.crlf.clear();
@@ -361,6 +366,7 @@ impl Buf {
         nl.resize(last, self.crlf[a.0]);
         self.crlf.splice(a.0..b.0, nl);
         self.rev += 1;
+        self.low.set(self.low.get().min(a.0));
         Buf::end_of(a, ins)
     }
 
