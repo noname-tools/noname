@@ -645,16 +645,18 @@ impl Vim {
                 self.mode = Mode::Insert;
             }
             '>' | '<' => {
-                for y in a..=z {
-                    if op == '>' {
-                        if !b.l[y].is_empty() {
-                            b.splice((y, 0), (y, 0), "    ");
-                        }
-                    } else {
-                        let n = b.l[y].chars().take(4).take_while(|c| *c == ' ').count();
-                        let n = if b.l[y].starts_with('\t') { 1 } else { n };
-                        b.splice((y, 0), (y, n), "");
-                    }
+                let new: Vec<String> = b.l[a..=z]
+                    .iter()
+                    .map(|l| match op {
+                        '>' if l.is_empty() => String::new(),
+                        '>' => format!("    {l}"),
+                        _ if l.starts_with('\t') => l[1..].to_string(),
+                        _ => l[l.chars().take(4).take_while(|c| *c == ' ').count()..].to_string(),
+                    })
+                    .collect();
+                if new[..] != b.l[a..=z] {
+                    let e = b.len(z);
+                    b.splice((a, 0), (z, e), &new.join("\n"));
                 }
                 b.goto((a, indent(b, a)));
                 return Act::Done;
@@ -932,6 +934,20 @@ mod tests {
         keys(&mut v, &mut b, "r");
         v.key(&mut b, &Ke::new(K::Tab, M::NONE), 20);
         assert_eq!(b.l, ["\tbc"]);
+    }
+
+    #[test]
+    fn indenting_lines_is_one_undo_step() {
+        assert_eq!(after("a\n\n\tc\n", "3>>"), ["    a", "", "    \tc"]);
+        assert_eq!(after("a\nb\nc\n", "3>>u"), ["a", "b", "c"]);
+        assert_eq!(after("  a\n\tb\n     c\n", "3<<"), ["a", "b", " c"]);
+        assert_eq!(
+            after("  a\n\tb\n     c\n", "3<<u"),
+            ["  a", "\tb", "     c"]
+        );
+        let (_s, mut b) = buf("a\nb\n");
+        keys(&mut Vim::new(), &mut b, "2<<");
+        assert!(!b.dirty);
     }
 
     #[test]
