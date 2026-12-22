@@ -61,6 +61,9 @@ pub(crate) struct Lv {
     cms: Vec<Cmr>,
     #[cfg(unix)]
     cs: Option<crate::cm::Sess>,
+    /// Whether Code Mode took messages the headless claude has not loaded.
+    #[cfg(unix)]
+    unseen: bool,
     #[cfg_attr(windows, allow(dead_code))]
     cre: bool,
 }
@@ -341,6 +344,7 @@ impl Lv {
             self.cs = None;
         }
         if let Some(c) = &mut self.cs {
+            self.unseen = true;
             return c.send(txt, &im);
         }
         self.cre = false;
@@ -356,6 +360,7 @@ impl Lv {
             Ok(c) => {
                 self.sid = c.id.clone();
                 self.cs = Some(c);
+                self.unseen = true;
                 Ok(())
             }
             Err(e) => {
@@ -370,6 +375,15 @@ impl Lv {
                 ))
             }
         }
+    }
+
+    /// Ends the Code Mode session, if one runs, and returns the session the headless claude has to load
+    /// again: a code session that ended by itself leaves turns behind that it has not seen either.
+    #[cfg(unix)]
+    fn endcode(&mut self) -> Option<String> {
+        let live = self.cs.take().map(|c| c.id.clone());
+        let unseen = std::mem::take(&mut self.unseen);
+        live.or_else(|| unseen.then(|| self.sid.clone()))
     }
 
     /// The permission mode that "always allow" switches to for the open question, if it does.
@@ -2907,6 +2921,8 @@ impl App {
             cms: vec![],
             #[cfg(unix)]
             cs: None,
+            #[cfg(unix)]
+            unseen: false,
             cre: false,
         }));
         a.ctrl("init", init());
@@ -3750,6 +3766,10 @@ impl App {
         (l.int, l.felled) = (None, false);
         l.args = a;
         l.ld = l.sid.clone();
+        #[cfg(unix)]
+        {
+            l.unseen = false;
+        }
         l.dead = false;
         l.areq = None;
         l.stale.clear();
@@ -4076,10 +4096,7 @@ impl App {
         setcodemode(on);
         if !on {
             self.cgone();
-            let c = cl(&mut self.en).and_then(|l| l.cs.take());
-            if let Some(c) = c {
-                let id = c.id.clone();
-                drop(c);
+            if let Some(id) = cl(&mut self.en).and_then(Lv::endcode) {
                 let cut = std::mem::take(&mut self.busy);
                 let cwd = std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
@@ -5233,6 +5250,8 @@ impl App {
             cms: vec![],
             #[cfg(unix)]
             cs: None,
+            #[cfg(unix)]
+            unseen: false,
             cre: false,
         }));
         self.tb = 0;
@@ -5916,6 +5935,8 @@ mod queue_tests {
             cms: vec![],
             #[cfg(unix)]
             cs: None,
+            #[cfg(unix)]
+            unseen: false,
             cre: false,
         }));
         a.w0 = 0.0;
@@ -7281,6 +7302,22 @@ mod queue_tests {
             "--disallowedTools Bash --add-dir=/x --mcp-config m.json --append-system-prompt be brief \
              --permission-mode plan --model b --effort low"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_code_session_is_still_loaded_again_when_code_mode_ends() {
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "");
+        let l = cl(&mut a.en).expect("claude runs");
+        l.cs = Some(s);
+        l.sid = "x".into();
+        a.cmsend("hi", &[]);
+        a.csev(crate::cm::Se::Fail("The code mode session exited.".into()));
+        let l = cl(&mut a.en).expect("claude runs");
+        assert!(l.cs.is_none());
+        assert_eq!(l.endcode().as_deref(), Some("x"));
+        assert_eq!(l.endcode(), None, "once loaded there is nothing left");
     }
 
     #[cfg(unix)]
