@@ -1,6 +1,7 @@
 //! The chat body: turns the app's blocks into wrapped, styled lines and groups runs of similar tool calls.
 
 use crate::*;
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 thread_local! {
@@ -58,21 +59,38 @@ fn same_err(x: &B, y: &B) -> bool {
         && (x.a == y.a || x.body.len() > 1)
 }
 
-pub(crate) fn groups(a: &App) -> Vec<Option<(usize, Vec<usize>)>> {
-    let n = a.bs.len();
-    let mut g: Vec<Option<(usize, Vec<usize>)>> = (0..n).map(|_| None).collect();
+/// Whether `x` and `y` belong together when one follows the other.
+pub(crate) fn alike(x: &B, y: &B) -> bool {
+    (gok(x) && gok(y)) || (bok(x) && bok(y)) || same_err(x, y)
+}
+
+/// Calls like `b` in a row from which on they show as one.
+pub(crate) fn few(b: &B) -> usize {
+    if bok(b) { BASHRUN } else { 2 }
+}
+
+/// Whether the output of `t` shows below it.
+pub(crate) fn shows(a: &App, t: &noname::Tool) -> bool {
+    t.st != St::Run && (t.k == Tk::Edit || t.st == St::Err || a.open)
+}
+
+/// For each of the blocks `r` the run of similar calls it belongs to, as its first block; that one
+/// also lists the others.
+fn groups(a: &App, r: Range<usize>) -> Vec<Option<(usize, Vec<usize>)>> {
+    let (o, n) = (r.start, r.end);
+    let mut g: Vec<Option<(usize, Vec<usize>)>> = r.map(|_| None).collect();
     if a.open {
         return g;
     }
-    let mut i = 0;
+    let mut i = o;
     while i < n {
         let b0 = &a.bs[i];
-        let min = if bok(b0) { BASHRUN } else { 2 };
+        let min = few(b0);
         let mut m = vec![i];
         let mut j = i + 1;
         while j < n {
             let b = &a.bs[j];
-            if (gok(b0) && gok(b)) || (bok(b0) && bok(b)) || same_err(b0, b) {
+            if alike(b0, b) {
                 m.push(j);
             } else if !hid(a, j, b) {
                 break;
@@ -81,9 +99,9 @@ pub(crate) fn groups(a: &App) -> Vec<Option<(usize, Vec<usize>)>> {
         }
         if m.len() >= min {
             for &x in &m {
-                g[x] = Some((i, vec![]));
+                g[x - o] = Some((i, vec![]));
             }
-            g[i] = Some((i, m));
+            g[i - o] = Some((i, m));
         }
         i = j;
     }
@@ -186,26 +204,75 @@ pub(crate) fn gline(a: &App, ix: &[usize], w: usize) -> Vec<Line<'static>> {
     v
 }
 
+/// What kind of block `b` is, which decides the free lines in front of it.
+pub(crate) fn kind(b: &B) -> u8 {
+    match b {
+        B::U(..) => 1,
+        B::T(_) => 2,
+        B::Th(_) => 3,
+        B::Tl(_) => 4,
+        B::Ask(_) => 7,
+        B::Sys(_) | B::Qa(..) => 5,
+        B::Rc(..) => 6,
+    }
+}
+
+/// The last user message when it still flies in.
+pub(crate) fn flying(a: &App) -> Option<usize> {
+    let fly = a.ts > 0 && a.hist.last().is_some_and(|h| !h.starts_with('/'));
+    fly.then(|| a.bs.iter().rposition(|b| matches!(b, B::U(..))))
+        .flatten()
+}
+
+/// Late enough for every animation that started before to be over.
+const OVER: u64 = 1 << 40;
+
+/// The whole conversation as lines, for tests that look at the text.
+#[cfg(test)]
 pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
     LK.with(|l| l.borrow_mut().clear());
     ASKED.set((0, 0));
+    let mut v = part(
+        a,
+        w,
+        0..a.bs.len(),
+        None,
+        flying(a),
+        /* calm = */ false,
+    );
+    v.extend(foot(a));
+    v
+}
+
+/// The blocks `r` as lines of width `w`. `pv` is the kind of the visible block in front of them and
+/// `fly` the message that flies in. With `calm` every animation of a finished block is over. Their links
+/// go to `LK` and the open permission question to `ASKED`, both counted from the first line here.
+pub(crate) fn part(
+    a: &App,
+    w: usize,
+    r: Range<usize>,
+    pv: Option<u8>,
+    fly: Option<usize>,
+    calm: bool,
+) -> Vec<Line<'static>> {
+    let now = if calm { OVER } else { a.t };
     let m = mdt();
     let live = Md {
         live: true,
         ..mdt()
     };
     let mut v: Vec<Line<'static>> = vec![];
-    let mut pk = 0u8;
+    let mut pk = pv.unwrap_or(0);
     let mut tl0 = 0usize;
-    let lu = a.bs.iter().rposition(|b| matches!(b, B::U(..)));
-    let fly = a.ts > 0 && a.hist.last().is_some_and(|h| !h.starts_with('/'));
-    let gs = groups(a);
-    for (i, b) in a.bs.iter().enumerate() {
+    let gs = groups(a, r.clone());
+    let from = r.start;
+    let top = |v: &[Line]| pv.is_none() && v.is_empty();
+    for (i, b) in a.bs.iter().enumerate().take(r.end).skip(from) {
         if hid(a, i, b) {
             continue;
         }
         let mut rep = 1;
-        if let Some((s0, ix)) = &gs[i] {
+        if let Some((s0, ix)) = &gs[i - from] {
             if *s0 != i {
                 continue;
             }
@@ -213,10 +280,10 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 rep = ix.len();
             }
         }
-        if let Some((_, ix)) = &gs[i]
+        if let Some((_, ix)) = &gs[i - from]
             && rep == 1
         {
-            if !v.is_empty() && (pk != 4 || v.len() > tl0 + 1) {
+            if !top(&v) && (pk != 4 || v.len() > tl0 + 1) {
                 v.push(Line::default());
             }
             pk = 4;
@@ -224,17 +291,8 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
             v.extend(gline(a, ix, w));
             continue;
         }
-        let k = match b {
-            B::U(..) => 1,
-            B::T(_) => 2,
-            B::Th(_) => 3,
-            B::Tl(_) => 4,
-            B::Ask(_) => 7,
-            B::Sys(_) | B::Qa(..) => 5,
-            B::Rc(..) => 6,
-        };
-        if !v.is_empty() && k != 6 && (k != pk || k == 1 || k == 2 || (k == 4 && v.len() > tl0 + 1))
-        {
+        let k = kind(b);
+        if !top(&v) && k != 6 && (k != pk || k == 1 || k == 2 || (k == 4 && v.len() > tl0 + 1)) {
             v.push(Line::default());
             if k == 1 {
                 v.push(Line::default());
@@ -249,8 +307,8 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 } else {
                     std::borrow::Cow::Borrowed(s.as_str())
                 };
-                let el = if fly && lu == Some(i) {
-                    a.t.saturating_sub(a.ts) * 3
+                let el = if fly == Some(i) {
+                    now.saturating_sub(a.ts) * 3
                 } else {
                     u64::MAX / 2
                 };
@@ -317,14 +375,14 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 let (c, col) = sy(t.k);
                 let sd = i as u64 * 7 + 3;
                 let ea = if t.t0 > 0 {
-                    a.t.saturating_sub(t.t0)
+                    now.saturating_sub(t.t0)
                 } else {
-                    a.t
+                    now
                 };
                 let ef = if t.t0 > 0 {
-                    a.t.saturating_sub(t.t1)
+                    now.saturating_sub(t.t1)
                 } else {
-                    a.t
+                    now
                 };
                 let mut l = vec![pad(2)];
                 if t.st == St::Run {
@@ -400,7 +458,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                     }
                 }
                 if t.st == St::Err {
-                    let el = a.t.saturating_sub(t.t1);
+                    let el = now.saturating_sub(t.t1);
                     let mut sp: Vec<Span<'static>> = line
                         .spans
                         .into_iter()
@@ -484,7 +542,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                         }
                     }
                 }
-                let show = t.st != St::Run && (t.k == Tk::Edit || t.st == St::Err || a.open);
+                let show = shows(a, t);
                 let auto = t.k == Tk::Edit || t.st == St::Err;
                 let base = if auto {
                     if t.t0 > 0 { t.t1 } else { 0 }
@@ -494,10 +552,10 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 let kk = if auto && a.open {
                     usize::MAX
                 } else {
-                    a.t.saturating_sub(base) as usize + 1
+                    now.saturating_sub(base) as usize + 1
                 };
                 if show {
-                    let el = a.t.saturating_sub(base);
+                    let el = now.saturating_sub(base);
                     let nd = t.body.iter().filter(|x| matches!(x, Ln::D(..))).count() as u64;
                     let fx = t.k == Tk::Edit && !a.open;
                     let (mut jd, mut ja) = (0u64, 0u64);
@@ -682,7 +740,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
             }
             B::Rc(x, t0) => {
-                let el = a.t.saturating_sub(*t0) * 2;
+                let el = now.saturating_sub(*t0) * 2;
                 let mut sp = vec![pad(2)];
                 sp.extend(decode(x, el, a.t, i as u64 + 900, st(FA()), &gd()));
                 v.push(Line::from(sp));
@@ -697,6 +755,26 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
             }
         }
+    }
+    v
+}
+
+/// The line under the conversation while the agent thinks or waits to try again.
+pub(crate) fn foot(a: &App) -> Vec<Line<'static>> {
+    let mut v = vec![];
+    // a short session is there before anybody could read the line
+    if let Some((pct, _)) = a
+        .loading()
+        .filter(|x| x.1 > std::time::Duration::from_millis(200))
+    {
+        let mut sp = vec![pad(2)];
+        sp.extend(noise(8, a.t, 98, &gd()));
+        sp.push(Span::styled(
+            format!("  reading the older messages  {pct}%"),
+            st(MU()),
+        ));
+        sp.push(Span::styled("  ·  esc to skip", st(FA())));
+        v.push(Line::from(sp));
     }
     if a.busy
         && a.ask.is_none()
@@ -742,22 +820,6 @@ pub(crate) fn reads(l: &Line, t: &str) -> bool {
         }
     }
     rest.is_empty()
-}
-
-/// Makes `bt` the plain text of the body lines `bl`, one string per line. Lines that did not
-/// change since the last frame keep their string, so a long chat does not reallocate every frame.
-pub(crate) fn sync_text(bt: &mut Vec<String>, bl: &[Line]) {
-    bt.truncate(bl.len());
-    for (i, l) in bl.iter().enumerate() {
-        if let Some(t) = bt.get_mut(i) {
-            if !reads(l, t) {
-                t.clear();
-                l.spans.iter().for_each(|sp| t.push_str(&sp.content));
-            }
-        } else {
-            bt.push(l.spans.iter().map(|sp| sp.content.as_ref()).collect());
-        }
-    }
 }
 
 #[cfg(test)]

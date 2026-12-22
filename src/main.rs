@@ -13,6 +13,7 @@ struct V1 {
     lt: u64,
     sf: f32,
     bg: Option<noname::bg::Bg>,
+    sh: Sheet,
 }
 
 impl Clone for V1 {
@@ -22,6 +23,7 @@ impl Clone for V1 {
             lt: self.lt,
             sf: self.sf,
             bg: None,
+            sh: Sheet::default(),
         }
     }
 }
@@ -34,6 +36,7 @@ fn main() -> std::io::Result<()> {
         lt: 0,
         sf: 0.0,
         bg: None,
+        sh: Sheet::default(),
     })
 }
 
@@ -256,6 +259,7 @@ mod tests {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         };
         let ke = |c| Ke::new(c, M::NONE);
         let qa = || noname::Qa {
@@ -303,6 +307,7 @@ mod tests {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         };
         let mut a = App::new();
         a.busy = true;
@@ -324,6 +329,7 @@ mod tests {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         };
         let mut a = App::new();
         a.inp = "/".into();
@@ -428,30 +434,6 @@ mod fit_tests {
 }
 
 #[cfg(test)]
-mod text_tests {
-    use super::*;
-
-    #[test]
-    fn body_text_follows_the_lines_and_keeps_unchanged_strings() {
-        let l = |s: &str| {
-            Line::from(vec![
-                Span::raw(s[..1].to_string()),
-                Span::raw(s[1..].to_string()),
-            ])
-        };
-        let mut bt = vec![];
-        sync_text(&mut bt, &[l("ab"), l("cd"), l("ef")]);
-        assert_eq!(bt, ["ab", "cd", "ef"]);
-        let kept = bt[0].as_ptr();
-        sync_text(&mut bt, &[l("ab"), l("xy")]);
-        assert_eq!(bt, ["ab", "xy"]);
-        assert_eq!(bt[0].as_ptr(), kept);
-        sync_text(&mut bt, &[l("ab"), l("xy"), l("zz"), l("ww")]);
-        assert_eq!(bt, ["ab", "xy", "zz", "ww"]);
-    }
-}
-
-#[cfg(test)]
 mod bench {
     use super::*;
     use ratatui::backend::TestBackend;
@@ -470,6 +452,7 @@ mod bench {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         };
         let mut term = ratatui::Terminal::new(TestBackend::new(200, 50))
             .expect("the test backend cannot fail");
@@ -489,7 +472,7 @@ mod bench {
     #[ignore = "timing, not a check"]
     // lint-allow(test-without-assertion): a manual benchmark that prints timings; frame times depend on the machine, so there is nothing stable to assert
     fn frame_cost_by_session_length() {
-        for n in [10, 100, 500, 1000] {
+        for n in [10, 100, 500, 1000, 12_500] {
             eprintln!("{n:>5} turns: {:?} per frame", frame_cost(n));
         }
     }

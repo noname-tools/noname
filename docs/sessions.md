@@ -38,6 +38,8 @@ Inside noname, type `/resume` or `/continue` to open a picker with your older se
 
 You can also skip the picker with `/resume ID`.
 
+A long session opens right away. A line at the bottom shows how much of the older messages is read, and you can type and send in the meantime. `esc` leaves them out: they are not shown then, but Claude still knows them.
+
 The picker also works with Codex and opencode, which list the sessions of the current folder (title and age). Other engines have no list: `/resume ID` sets the session that your next message continues.
 
 ## Starting fresh with /clear

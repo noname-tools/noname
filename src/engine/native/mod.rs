@@ -685,8 +685,7 @@ impl Native {
         if let Some(c) = &self.ctl {
             c.stop.store(true, Ordering::Relaxed);
             if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
-                crate::engine::claude::untrack_pid(ch.id() as i32);
-                crate::engine::claude::reap_pub(&mut ch);
+                crate::engine::claude::bury(&mut ch, || ());
             }
         }
         self.take_hist();

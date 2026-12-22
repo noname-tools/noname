@@ -188,18 +188,6 @@ pub fn wsegs2(segs: &[(String, Style)], w0: usize, w: usize) -> Vec<Vec<Span<'st
     ls
 }
 
-/// The last `h` lines of `v`, moved up by the scroll offset `scr`, which is clamped to what fits.
-pub fn tail(v: Vec<Line<'static>>, h: usize, scr: &mut usize) -> Vec<Line<'static>> {
-    let n = v.len();
-    if n <= h {
-        *scr = 0;
-        return v;
-    }
-    *scr = (*scr).min(n - h);
-    let s = n - h - *scr;
-    v.into_iter().skip(s).take(h).collect()
-}
-
 /// Input box layout for width `w` as (start, end) character indices of each visual line.
 pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
     let w = w.max(2);

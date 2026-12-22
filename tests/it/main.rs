@@ -1,5 +1,8 @@
 //! Integration tests through the public library API (one test binary, as the rulebook asks).
 
+#[cfg(target_os = "linux")]
+mod term;
+
 use noname::img;
 use ratatui::style::Style;
 
