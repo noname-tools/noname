@@ -877,26 +877,15 @@ impl Engine for Native {
                 Reply::Toast("asking for the model list...".into())
             }
             "providers" => {
-                let v: Vec<String> = prov::names()
-                    .iter()
-                    .filter_map(|n| prov::get(n))
-                    .map(|p| {
-                        let k = if p.key.is_empty() {
-                            "no key needed"
-                        } else if prov::key(&p).is_ok() {
-                            "key set"
-                        } else {
-                            "no key"
-                        };
-                        format!("{:<11} {:<52} {k}", p.name, p.url)
-                    })
-                    .collect();
-                self.note(Ev::Reply(format!(
-                    "```\n{}\n```\n{}",
-                    v.join("\n"),
-                    providers_hint(&crate::engine::reg::dir())
-                )));
-                Reply::Toast("providers".into())
+                // a key command may take long or ask for a password
+                let pend = self.pend.clone();
+                std::thread::spawn(move || {
+                    let t = providers_text();
+                    if let Ok(mut q) = pend.lock() {
+                        q.push(Ev::Reply(t));
+                    }
+                });
+                Reply::Toast("checking the provider keys...".into())
             }
             "agent" if arg.is_empty() => Reply::Toast(match &self.agent {
                 Some(a) => format!("agent {}  ·  /agent NAME switches, /agents lists", a.name),
@@ -959,6 +948,29 @@ impl Engine for Native {
     fn set_env(&mut self, dirs: Vec<PathBuf>) {
         self.skills = dirs;
     }
+}
+
+/// The providers with their addresses and whether each has its key.
+fn providers_text() -> String {
+    let v: Vec<String> = prov::names()
+        .iter()
+        .filter_map(|n| prov::get(n))
+        .map(|p| {
+            let k = if p.key.is_empty() {
+                "no key needed"
+            } else if prov::key(&p).is_ok() {
+                "key set"
+            } else {
+                "no key"
+            };
+            format!("{:<11} {:<52} {k}", p.name, p.url)
+        })
+        .collect();
+    format!(
+        "```\n{}\n```\n{}",
+        v.join("\n"),
+        providers_hint(&crate::engine::reg::dir())
+    )
 }
 
 /// How to add or change a provider: a file in the engines folder `dir`.

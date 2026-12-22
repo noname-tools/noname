@@ -64,8 +64,10 @@ pub(crate) fn tabs(claude: &[(String, String)]) -> Vec<Tab> {
     use super::reg::{self, Kind};
     let mut v: Vec<Tab> = vec![];
     for e in reg::all() {
-        if !reg::avail(&e.kind) || matches!(&e.kind, Kind::Cli(c) if c == "claude" && e.name != *c)
-        {
+        let ok = reg::avail(&e.kind, || {
+            VERSION.fetch_add(1, Ordering::Relaxed);
+        });
+        if ok == Some(false) || matches!(&e.kind, Kind::Cli(c) if c == "claude" && e.name != *c) {
             continue;
         }
         let rows = match &e.kind {
@@ -73,7 +75,7 @@ pub(crate) fn tabs(claude: &[(String, String)]) -> Vec<Tab> {
             Kind::Cli(c) if c == "opencode" => opencode_rows(),
             Kind::Cli(_) => vec![row(&e.name, "", "default", "its own setting")],
             Kind::Acp(_) => vec![row(&format!("acp:{}", e.name), "", "default", "over ACP")],
-            Kind::Api(p) => api_rows(&e.name, p),
+            Kind::Api(p) => api_rows(&e.name, p, ok.is_some()),
         };
         let title = if v.iter().any(|(t, _)| *t == e.name) {
             format!("{} acp", e.name)
@@ -121,10 +123,13 @@ fn opencode_rows() -> Vec<(String, String, String)> {
     rows
 }
 
-fn api_rows(name: &str, p: &prov::Prov) -> Vec<(String, String, String)> {
+/// The rows of provider `p`; its list is only fetched once its key is `known`.
+fn api_rows(name: &str, p: &prov::Prov, known: bool) -> Vec<(String, String, String)> {
     let q = p.clone();
     let tab = name.to_string();
-    fetch(name, move || list(&q));
+    if known {
+        fetch(name, move || list(&q));
+    }
     let mut ms = listed(&tab);
     if !p.model.is_empty() && !ms.contains(&p.model) {
         ms.insert(0, p.model.clone());

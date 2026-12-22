@@ -213,15 +213,17 @@ pub(crate) fn file_text(name: &str) -> Option<String> {
 }
 
 /// Whether the engine can run here: its CLI is installed, or its API has a URL and a key.
-pub(crate) fn avail(k: &Kind) -> bool {
-    match k {
+/// `None` while a key command still runs; `done` is called when it has ended.
+pub(crate) fn avail(k: &Kind, done: impl FnOnce() + Send + 'static) -> Option<bool> {
+    Some(match k {
         Kind::Cli(c) => crate::sys::which(c).is_some(),
         Kind::Acp(c) => c
             .split_whitespace()
             .next()
             .is_some_and(|b| crate::sys::which(b).is_some()),
-        Kind::Api(p) => !p.url.is_empty() && prov::key(p).is_ok(),
-    }
+        Kind::Api(p) if p.url.is_empty() => false,
+        Kind::Api(p) => return prov::ready(p, done),
+    })
 }
 
 /// The engine and model `/noname` starts with, as the picker's `ENGINE\tMODEL` key, or `None`
