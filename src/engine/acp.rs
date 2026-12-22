@@ -668,13 +668,12 @@ fn files(t: &Value) -> Vec<&str> {
     v
 }
 
-/// Whether the tool call `t` names a file the own agent asks about even in accept edits.
+/// Whether the tool call `t` names a file the own agent asks about even in accept edits, or no file
+/// at all, so that nobody can tell.
 fn beyond(t: &Value) -> bool {
     let inp = input(&t["rawInput"], &PATHS);
-    files(t)
-        .into_iter()
-        .chain(inp.as_deref())
-        .any(|p| super::native::tools::guarded(p).is_some())
+    let mut v = files(t).into_iter().chain(inp.as_deref()).peekable();
+    v.peek().is_none() || v.any(|p| super::native::tools::guarded(p).is_some())
 }
 
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
@@ -1054,7 +1053,7 @@ mod tests {
         a.feed(
             json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
                 "sessionId": "s1",
-                "toolCall": {"toolCallId": format!("c{id}"), "title": title, "kind": kind},
+                "toolCall": {"toolCallId": format!("c{id}"), "title": title, "kind": kind, "locations": [{"path": "src/lib.rs"}]},
                 "options": [
                     {"optionId": "once", "name": "Allow", "kind": "allow_once"},
                     {"optionId": "no", "name": "Reject", "kind": "reject_once"},
@@ -1168,10 +1167,13 @@ mod tests {
             json!({"kind": "edit", "content": [{"type": "diff", "path": "/etc/hosts", "oldText": "a", "newText": "b"}]}),
             json!({"kind": "edit", "rawInput": {"filePath": "/etc/hosts"}}),
             json!({"kind": "move", "locations": [{"path": "src/lib.rs"}, {"path": ".git/config"}]}),
+            json!({"kind": "edit", "title": "change what .git holds"}),
         ];
         for mut call in calls {
             call["toolCallId"] = json!("c1");
-            call["title"] = json!("change");
+            if call["title"].is_null() {
+                call["title"] = json!("change");
+            }
             let (mut a, s) = agent(1);
             ready(&mut a);
             a.feed(json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
