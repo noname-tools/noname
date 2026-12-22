@@ -1631,7 +1631,7 @@ impl App {
             return;
         }
         if !self.iq.is_empty() {
-            self.toast("still reading the image, one moment");
+            self.toast("still reading the image, esc gives it up");
             return;
         }
         if !self.imq.is_empty() {
@@ -4057,6 +4057,10 @@ impl App {
                 self.le = self.t;
                 if self.btw.is_some() {
                     self.btw = None
+                } else if !self.iq.is_empty() {
+                    // a drive that hangs must not hold back the message
+                    self.iq.clear();
+                    self.toast("the image was given up, it did not come")
                 } else if self.busy {
                     self.stop()
                 } else if self.loading().is_some() {
@@ -4584,7 +4588,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         }
         App::live(args)?
     };
-    if std::env::var("NONAME_MOCK").is_err() && opac() < 100 {
+    // a terminal that has no opacity keeps quiet about it unless the user asks for one
+    if std::env::var("NONAME_MOCK").is_err() && opac() < 100 && sys::opacity_ok() {
         a.opw = Some(opac());
         a.oppoll();
     }
@@ -7156,6 +7161,26 @@ mod fix_tests {
         assert_eq!(a.inp, "look");
         tick_until(&mut a, |a| a.iq.is_empty() && a.imq.is_empty());
         w.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_never_comes_can_be_given_up() {
+        let d = scratch::Scratch::new("deadimg");
+        let f = d.join("a.png");
+        assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        let mut a = App::new();
+        a.files(vec![f.clone()]);
+        a.inp = "/clear".into();
+        a.submit();
+        assert_eq!(a.inp, "/clear");
+        a.key(KeyEvent::new(KeyCode::Esc, Km::NONE));
+        assert!(a.iq.is_empty());
+        assert_eq!(a.inp, "/clear", "what was typed stays");
+        a.submit();
+        assert_eq!(a.inp, "");
+        // lets the reading thread go
+        std::fs::write(&f, "x").unwrap();
     }
 
     #[test]

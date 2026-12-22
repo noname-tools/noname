@@ -1825,9 +1825,20 @@ pub fn opacity_back() {
         Some(_) => false,
         None => return,
     };
-    if !sh {
-        opacity_restore();
+    if sh {
+        return;
     }
+    if !opacity_runs() {
+        opacity_restore();
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        opacity_restore();
+        let _ = tx.send(());
+    });
+    // lint-allow(drop-call-result): a terminal that does not answer in time must not hold up the exit
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 
 #[cfg(test)]
