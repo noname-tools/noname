@@ -556,7 +556,7 @@ impl Code {
                 lsp::Event::Diags(p, d) => {
                     self.diags.insert(p, d);
                 }
-                lsp::Event::Items(p, at, items) => self.got_items(&p, at, items),
+                lsp::Event::Items(p, at, line, items) => self.got_items(&p, at, &line, items),
                 lsp::Event::Def(p, at) => {
                     if let Some(b) = self.tabs.get(self.act) {
                         self.jumps.push((b.path.clone(), b.cur));
@@ -609,11 +609,22 @@ impl Code {
         (y, x - n)
     }
 
-    fn got_items(&mut self, p: &Path, at: Pos, items: Vec<Item>) {
+    /// Shows the answer to a request made at `at`, when `line` was the text of that line.
+    fn got_items(&mut self, p: &Path, at: Pos, line: &str, items: Vec<Item>) {
         let Some(b) = self.tabs.get(self.act) else {
             return;
         };
         if b.path != p || b.cur.0 != at.0 || b.cur.1 < at.1 || items.is_empty() {
+            return;
+        }
+        let was: Vec<char> = line.chars().collect();
+        let now: Vec<char> = b.l[at.0].chars().collect();
+        // only more of the word may have been typed since, or accepting would replace other text
+        let typed = now.get(at.1..b.cur.1);
+        if !typed.is_some_and(|t| t.iter().all(|c| c.is_alphanumeric() || *c == '_'))
+            || was.get(..at.1) != now.get(..at.1)
+            || was.get(at.1..) != now.get(b.cur.1..)
+        {
             return;
         }
         let ws = Code::word_start(b);
@@ -2442,7 +2453,7 @@ mod tests {
             let p = c.tabs[0].path.clone();
             c.act = 0;
             c.tabs[0].goto((2, 4));
-            c.got_items(&p, (2, 4), vec![item("push"), item("pop")]);
+            c.got_items(&p, (2, 4), "foo.", vec![item("push"), item("pop")]);
             assert!(c.fresh().is_some());
         };
         let (s, mut c) = view("a\nb\nfoo.\n");
@@ -2476,10 +2487,30 @@ mod tests {
             text: "[\"my-prop\"]".into(),
             ..item("my-prop")
         };
-        c.got_items(&p, (0, 4), vec![it]);
+        c.got_items(&p, (0, 4), "obj.old;", vec![it]);
         press(&mut c, K::Char('m'), M::NONE);
         press(&mut c, K::Tab, M::NONE);
         assert_eq!(c.tabs[0].l[0], "obj[\"my-prop\"];");
+    }
+
+    #[test]
+    fn a_late_completion_list_replaces_no_other_text() {
+        let line = "x = obj.(keep_me)";
+        let (_s, mut c) = view("x = obj.(keep_me)\n");
+        let p = c.tabs[0].path.clone();
+        c.tabs[0].goto((0, 8));
+        press(&mut c, K::End, M::NONE);
+        let it = Item {
+            over: Some((8, 0)),
+            filter: String::new(),
+            ..item("len")
+        };
+        c.got_items(&p, (0, 8), line, vec![it, item("zzz")]);
+        assert!(c.comp.is_none());
+        c.tabs[0].goto((0, 8));
+        press(&mut c, K::Char('l'), M::NONE);
+        c.got_items(&p, (0, 8), line, vec![item("len"), item("last")]);
+        assert!(c.comp.is_some());
     }
 
     #[test]
@@ -2702,6 +2733,7 @@ mod tests {
         c.got_items(
             &tp,
             (0, 16),
+            "fn main() { v.pu }",
             vec![it("len"), it("push"), it("push_str"), it("pop")],
         );
         let shown: Vec<&str> = c
