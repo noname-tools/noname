@@ -102,6 +102,14 @@ fn act(name: &str, i: &Value) -> String {
     }
 }
 
+/// The settings that make Claude Code touch `sig` when a turn ends. A turn that ends with an API
+/// error fires `StopFailure` and never `Stop`.
+fn hooks(sig: &std::path::Path) -> Value {
+    let hk = format!("touch '{}'", sig.to_string_lossy().replace('\'', "'\\''"));
+    let h = json!([{"hooks": [{"type": "command", "command": hk}]}]);
+    json!({"hooks": {"Stop": h, "StopFailure": h}})
+}
+
 #[cfg(unix)]
 type Pty = (
     std::process::Child,
@@ -118,8 +126,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
-    let hk = format!("touch '{}'", sig.to_string_lossy().replace('\'', "'\\''"));
-    let st = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": hk}]}]}});
+    let st = hooks(sig);
     let (rows, cols) = (50u16, 200u16);
     let (mut m, mut s) = (0, 0);
     let w = libc::winsize {
@@ -209,6 +216,8 @@ pub(crate) struct Run {
     seen: Instant,
     sh: u64,
     dlg: Option<(u8, Instant)>,
+    /// Whether the last answer was an API error.
+    bad: bool,
 }
 
 const LIM: Duration = Duration::from_secs(100 * 60);
@@ -317,6 +326,7 @@ impl Run {
             seen: Instant::now(),
             sh: 0,
             dlg: None,
+            bad: false,
         })
     }
 
@@ -354,6 +364,7 @@ impl Run {
             if v["type"] != "assistant" {
                 continue;
             }
+            self.bad = v["isApiErrorMessage"] == true;
             let Some(cs) = v["message"]["content"].as_array() else {
                 continue;
             };
@@ -425,7 +436,11 @@ impl Run {
             let w = sd.elapsed().as_millis();
             if (!self.txt.is_empty() && w >= 250) || w > 1500 {
                 self.fin = true;
-                out.push(Ev::Done(self.answer()));
+                out.push(if self.bad {
+                    Ev::Fail(self.answer())
+                } else {
+                    Ev::Done(self.answer())
+                });
             }
             return out;
         }
@@ -472,6 +487,7 @@ impl Run {
                 _ if crate::engine::claude::exited(&mut self.ch) && !self.sig.exists() => {
                     f(format!("The code agent exited early.\n\n{}", self.tail()))
                 }
+                _ if self.bad && self.seen.elapsed() >= HOLD && quiet(&sc) => f(self.answer()),
                 _ if self.seen.elapsed() >= IDLE => f(format!(
                     "The code agent made no progress for {} minutes and was stopped. It may be waiting at a prompt.\n\n{}",
                     IDLE.as_secs() / 60,
@@ -527,6 +543,10 @@ pub(crate) struct Sess {
     t0: Instant,
     us: Vec<(String, Value)>,
     pub(crate) tok: u64,
+    /// When the last answer was an API error: when it came.
+    bad: Option<Instant>,
+    /// Whether the first message was interrupted before Claude Code was ready for input.
+    cold: bool,
 }
 
 fn tagged(s: &str, t: &str) -> Option<String> {
@@ -542,6 +562,11 @@ fn idle(sc: &str) -> bool {
             .lines()
             .any(|l| l.trim_start().starts_with('❯') && !l.contains(". "))
         && sc.contains("shift+tab")
+}
+
+/// Whether the prompt waits for input and no turn runs.
+fn quiet(sc: &str) -> bool {
+    idle(sc) && !sc.contains("esc to interrupt")
 }
 
 fn sum(us: &[(String, Value)]) -> Value {
@@ -647,6 +672,8 @@ impl Sess {
             t0: Instant::now(),
             us: vec![],
             tok: 0,
+            bad: None,
+            cold: false,
         })
     }
 
@@ -663,10 +690,15 @@ impl Sess {
         self.act = false;
         self.t0 = Instant::now();
         self.us.clear();
+        self.bad = None;
         self.sl = slash(t);
         // lint-allow(result-to-default): when the images cannot be saved the text is still sent
         let fs = save(&self.dir, &mut self.nimg, imgs).unwrap_or_default();
-        self.typein(&fs, t);
+        if std::mem::take(&mut self.cold) {
+            self.pend = Some((fs, t.to_string()));
+        } else {
+            self.typein(&fs, t);
+        }
     }
 
     fn typein(&mut self, fs: &[PathBuf], t: &str) {
@@ -711,6 +743,9 @@ impl Sess {
 
     pub(crate) fn int(&mut self) {
         self.put(b"\x1b");
+        self.cold |= self.pend.take().is_some();
+        self.sl = None;
+        self.bad = None;
         self.busy = false;
         self.ask = false;
     }
@@ -725,6 +760,7 @@ impl Sess {
     fn end(&mut self, out: &mut Vec<Se>) {
         self.sd = None;
         self.sl = None;
+        self.bad = None;
         self.busy = false;
         self.ask = false;
         self.turns += 1;
@@ -771,8 +807,11 @@ impl Sess {
             match v["type"].as_str().unwrap_or("") {
                 "assistant" => {
                     self.act = true;
+                    let bad = v["isApiErrorMessage"] == true;
+                    self.bad = bad.then(Instant::now);
                     let u = &v["message"]["usage"];
-                    if u.is_object() {
+                    // an API error carries zeros, which would empty the context meter
+                    if u.is_object() && !bad {
                         let id = v["message"]["id"].as_str().unwrap_or("").to_string();
                         match self.us.iter_mut().find(|x| x.0 == id) {
                             Some(x) => x.1 = u.clone(),
@@ -859,12 +898,16 @@ impl Sess {
                 self.end(&mut out);
                 return out;
             }
-            if e >= Duration::from_secs(4) && idle(&sc) && !sc.contains("esc to interrupt") {
+            if e >= Duration::from_secs(4) && quiet(&sc) {
                 self.end(&mut out);
                 return out;
             }
         }
         let sc = self.screen();
+        if self.busy && self.bad.is_some_and(|t| t.elapsed() >= HOLD) && quiet(&sc) {
+            self.end(&mut out);
+            return out;
+        }
         let d = dialog(&sc);
         let held = match (d, self.dlg) {
             (Some(k), Some((j, t))) if k == j => t.elapsed() >= HOLD,
@@ -987,6 +1030,105 @@ mod tests {
         let s = sum(&u);
         assert_eq!(s["input_tokens"], 5);
         assert_eq!(s["cache_read_input_tokens"], 9);
+    }
+
+    #[test]
+    fn a_turn_that_ends_with_an_api_error_touches_the_stop_file_too() {
+        let h = hooks(std::path::Path::new("/tmp/it's/stop"));
+        let c = &h["hooks"]["Stop"][0]["hooks"][0]["command"];
+        assert_eq!(c, "touch '/tmp/it'\\''s/stop'");
+        assert_eq!(h["hooks"]["StopFailure"], h["hooks"]["Stop"]);
+    }
+
+    /// A session on a terminal of its own that shows `screen`, with `sleep` in place of Claude Code.
+    #[cfg(unix)]
+    fn fake(pend: Option<(Vec<PathBuf>, String)>, screen: &str) -> (Sess, std::os::fd::OwnedFd) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (mut m, mut s) = (0, 0);
+        // SAFETY: both pointers are valid for the call, the others may be null
+        let r = unsafe {
+            libc::openpty(
+                &mut m,
+                &mut s,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(r, 0);
+        // SAFETY: openpty just opened both descriptors and nothing else owns them
+        let (m, s) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        let mut p = vt100::Parser::new(50, 200, 0);
+        p.process(screen.as_bytes());
+        let dir = crate::sys::tmpdir("cstest").unwrap();
+        let x = Sess {
+            ch: std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+            w: std::fs::File::from(m.try_clone().unwrap()),
+            _m: m,
+            ps: std::sync::Arc::new(std::sync::Mutex::new(p)),
+            sig: dir.join("stop"),
+            tr: dir.join("t.jsonl"),
+            dir,
+            pos: 0,
+            part: vec![],
+            id: "x".into(),
+            busy: true,
+            ask: false,
+            turns: 0,
+            lp: Instant::now(),
+            sd: None,
+            dlg: None,
+            dead: false,
+            pend,
+            nimg: 0,
+            sl: None,
+            act: false,
+            t0: Instant::now(),
+            us: vec![],
+            tok: 7,
+            bad: None,
+            cold: false,
+        };
+        (x, s)
+    }
+
+    #[cfg(unix)]
+    const READY: &str = "\x1b[2J\x1b[H❯ \r\n  shift+tab to cycle";
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_before_the_start_drops_the_first_message() {
+        let (mut s, _tty) = fake(Some((vec![], "delete everything".into())), "starting");
+        s.int();
+        assert!(!s.busy && s.pend.is_none());
+        s.send("something else", &[]);
+        assert_eq!(
+            s.pend.as_ref().map(|p| p.1.as_str()),
+            Some("something else")
+        );
+        s.ps.lock().unwrap().process(READY.as_bytes());
+        std::thread::sleep(Duration::from_millis(200));
+        s.poll();
+        assert!(s.pend.is_none() && s.busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_api_error_ends_the_turn_without_a_stop_file() {
+        let (mut s, _tty) = fake(None, READY);
+        std::fs::write(&s.tr, "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":0},\"content\":[{\"type\":\"text\",\"text\":\"API Error: 529 overloaded\"}]}}\n").unwrap();
+        let t = Instant::now();
+        let mut evs = vec![];
+        while s.busy && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(160));
+            evs.extend(s.poll());
+        }
+        assert!(!s.busy);
+        assert!(matches!(&evs[..], [Se::Ev(_), Se::Done(_)]));
+        assert_eq!(s.tok, 7);
     }
 
     #[test]
