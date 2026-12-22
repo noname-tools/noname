@@ -1,12 +1,11 @@
 //! HTTP through the system `curl`, like the self-updater, so noname needs no TLS stack.
-//! URL and headers go to curl as a config on stdin, so API keys never show up in the process
-//! list or on disk. The body goes through a file only the user can read, because curl caps a
-//! config line at a few megabytes and a long session with images is bigger.
+//! URL, headers and body go to curl on stdin, so neither API keys nor the conversation ever show
+//! up in the process list or on disk. The body follows the config: curl reads the config line by
+//! line, and its last line makes curl take the rest of stdin as the body.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -22,12 +21,8 @@ fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// The curl config for one request; `body` is the file holding the request body.
-pub(crate) fn config(
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&std::path::Path>,
-) -> String {
+/// What curl reads on stdin for one request: its config, then `body` if there is one.
+pub(crate) fn config(url: &str, headers: &[(String, String)], body: Option<&str>) -> String {
     let mut c = format!(
         "url = {}\nsilent\nshow-error\nno-buffer\nwrite-out = \"\\n{MARK}%{{http_code}}\\n\"\n",
         q(url)
@@ -37,56 +32,11 @@ pub(crate) fn config(
     }
     if let Some(b) = body {
         c.push_str("header = \"Content-Type: application/json\"\n");
-        c.push_str(&format!(
-            "data-binary = {}\n",
-            q(&format!("@{}", b.display()))
-        ));
+        // a config line has a size limit, which a long session with images exceeds
+        c.push_str("data-binary = \"@-\"\n");
+        c.push_str(b);
     }
     c
-}
-
-/// A request body on disk, readable only by the user and removed when dropped.
-struct Body(PathBuf);
-
-impl Body {
-    fn new(v: &Value) -> Result<Body, String> {
-        Body::new_in(&std::env::temp_dir(), v)
-    }
-
-    /// Writes the body to a new file in `dir`. The file must not exist yet, so a file or link
-    /// another user placed under the expected name in a shared temp folder is never written.
-    fn new_in(dir: &std::path::Path, v: &Value) -> Result<Body, String> {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        for _ in 0..1000 {
-            let n = N.fetch_add(1, Ordering::Relaxed);
-            let p = dir.join(format!("noname-req-{}-{n}.json", std::process::id()));
-            let mut f = match o.open(&p) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("request body {}: {e}", p.display())),
-            };
-            let b = Body(p);
-            f.write_all(v.to_string().as_bytes())
-                // lint-allow(flattened-error): the message is shown in the chat, which takes text
-                .map_err(|e| format!("request body {}: {e}", b.0.display()))?;
-            return Ok(b);
-        }
-        Err(format!(
-            "request body: no free file name in {}",
-            dir.display()
-        ))
-    }
-}
-
-impl Drop for Body {
-    fn drop(&mut self) {
-        // lint-allow(drop-call-result): cleanup in drop has nowhere to report a failure
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn spawn(cfg: String) -> Result<Child, String> {
@@ -154,8 +104,7 @@ pub(crate) fn stream(
     stop: &AtomicBool,
     mut line: impl FnMut(&str),
 ) -> Result<u16, String> {
-    let b = Body::new(body)?;
-    let mut ch = spawn(config(url, headers, Some(&b.0)))?;
+    let mut ch = spawn(config(url, headers, Some(&body.to_string())))?;
     let out = ch.stdout.take().ok_or("curl has no stdout")?;
     if let Ok(mut r) = run.lock() {
         *r = Some(ch);
@@ -203,6 +152,43 @@ pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, Str
     Ok(b.to_string())
 }
 
+/// A server for tests, on this machine: gives one request after another its text of `answers`,
+/// and leaves the connection open after one marked `true`. Returns its port and the bodies it got.
+#[cfg(test)]
+pub(crate) fn serve(answers: Vec<(String, bool)>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::BufRead;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = l.local_addr().expect("the port").port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (text, open) in answers {
+            let mut s = std::io::BufReader::new(l.accept().expect("a request").0);
+            let (mut line, mut len) = (String::new(), 0);
+            while line != "\r\n" {
+                line.clear();
+                s.read_line(&mut line).expect("a header line");
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().expect("a length");
+                }
+            }
+            let mut b = vec![0; len];
+            s.read_exact(&mut b).expect("the body");
+            tx.send(String::from_utf8(b).expect("UTF-8"))
+                .expect("the test waits for it");
+            write!(
+                s.get_mut(),
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{text}"
+            )
+            .expect("the answer goes out");
+            // blocks until curl hangs up
+            if open && let Err(e) = s.read(&mut [0]) {
+                eprintln!("curl hung up: {e}");
+            }
+        }
+    });
+    (port, rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,11 +198,11 @@ mod tests {
         let c = config(
             "https://x/v1",
             &[("Authorization".into(), "Bearer a\"b".into())],
-            Some(std::path::Path::new("/tmp/b.json")),
+            Some(r#"{"k":1}"#),
         );
         assert!(c.contains("url = \"https://x/v1\"\n"));
         assert!(c.contains("header = \"Authorization: Bearer a\\\"b\"\n"));
-        assert!(c.contains("data-binary = \"@/tmp/b.json\"\n"));
+        assert!(c.ends_with("data-binary = \"@-\"\n{\"k\":1}"));
         assert!(c.contains("write-out = \"\\nnoname-http-status: %{http_code}\\n\"\n"));
     }
 
@@ -231,36 +217,16 @@ mod tests {
     }
 
     #[test]
-    fn the_body_file_is_private_and_goes_away() {
-        let b = Body::new(&serde_json::json!({"k": "secret"})).unwrap();
-        let p = b.0.clone();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"k":"secret"}"#);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        drop(b);
-        assert!(!p.exists());
-    }
-
-    #[test]
-    fn the_body_file_never_reuses_an_existing_file() {
-        let d = crate::scratch::Scratch::new("body");
-        let pid = std::process::id();
-        for n in 0..64 {
-            std::fs::write(d.join(format!("noname-req-{pid}-{n}.json")), "theirs").unwrap();
-        }
-        let b = Body::new_in(d.path(), &serde_json::json!({"k": 1})).unwrap();
-        assert_eq!(std::fs::read_to_string(&b.0).unwrap(), r#"{"k":1}"#);
-        for n in 0..64 {
-            let f = d.join(format!("noname-req-{pid}-{n}.json"));
-            if f != b.0 {
-                assert_eq!(std::fs::read_to_string(f).unwrap(), "theirs");
-            }
-        }
+    fn a_big_body_arrives_whole() {
+        let (port, got) = serve(vec![("fine\n".into(), false)]);
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let body = serde_json::json!({"k": "a \"b\" \\ \u{1a}ü\n".repeat(300_000)});
+        let mut ls = vec![];
+        let run = Arc::new(Mutex::new(None));
+        let stop = AtomicBool::new(false);
+        let r = stream(&url, &[], &body, &run, &stop, |l| ls.push(l.to_string()));
+        assert_eq!(r, Ok(200));
+        assert_eq!(ls[0], "fine");
+        assert!(got.recv().unwrap() == body.to_string());
     }
 }
