@@ -1418,6 +1418,13 @@ fn fork(cfg: &str, dir: &str, sid: &str, ls: &[&str]) -> io::Result<String> {
     Ok(id)
 }
 
+/// The text of the transcript at `p`. A crash or a full disk can cut the last line inside a letter,
+/// which must not hide the session.
+fn transcript_text(p: impl AsRef<std::path::Path>) -> io::Result<String> {
+    Ok(String::from_utf8(std::fs::read(p)?)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 /// Copies session `sid` up to the prompt `u` and returns the copy's id, or nothing when the session
 /// starts with that prompt. The copy is what makes the cut hold: whatever resumes it, be it Code Mode,
 /// a handoff or a restart, never sees the messages after it.
@@ -1432,7 +1439,7 @@ fn cut(sid: &str, u: &str) -> io::Result<String> {
         return Err(lost());
     }
     let dir = pdir(&std::env::current_dir()?.to_string_lossy());
-    let f = std::fs::read_to_string(format!("{dir}/{sid}.jsonl"))?;
+    let f = transcript_text(format!("{dir}/{sid}.jsonl"))?;
     let Some(n) = keeps(&f, u) else {
         return Err(lost());
     };
@@ -1449,9 +1456,7 @@ pub(crate) fn twin(sid: &str) -> io::Result<String> {
         return Err(io::Error::other("this session cannot be copied"));
     }
     let dir = pdir(&std::env::current_dir()?.to_string_lossy());
-    // a line that was cut off in the middle of a character stops nothing
-    let f = std::fs::read(format!("{dir}/{sid}.jsonl"))?;
-    let f = String::from_utf8_lossy(&f);
+    let f = transcript_text(format!("{dir}/{sid}.jsonl"))?;
     fork(&claude_dir(), &dir, sid, &f.lines().collect::<Vec<_>>())
 }
 
@@ -2489,7 +2494,7 @@ fn past(
                 return None;
             }
             // lint-allow(swallowed-error): an unreadable session file is left out of the list
-            let (title, n, br) = summary(&std::fs::read_to_string(&p).ok()?)?;
+            let (title, n, br) = summary(&transcript_text(&p).ok()?)?;
             let age = super::age(now.duration_since(m).map_or(0, |d| d.as_secs()));
             let mut meta = format!("{age}  ·  {n} messages");
             if !br.is_empty() {
@@ -5499,6 +5504,20 @@ mod model_tests {
 #[cfg(test)]
 mod arg_tests {
     use super::*;
+
+    #[test]
+    fn a_session_cut_inside_a_letter_stays_in_the_resume_list() {
+        let d = crate::scratch::Scratch::new("cut-letter");
+        let mut b = b"{\"type\":\"user\",\"message\":{\"content\":\"my long chat\"}}\n".to_vec();
+        b.extend_from_slice(b"{\"type\":\"assistant\",\"message\":{\"content\":\"\xc3");
+        std::fs::write(d.join("0123abcd.jsonl"), b).unwrap();
+        assert_eq!(past(d.path(), "").unwrap().count(), 1);
+        assert!(
+            transcript_text(d.join("0123abcd.jsonl"))
+                .unwrap()
+                .contains("my long chat")
+        );
+    }
 
     #[test]
     fn a_mode_flag_sets_the_mode_in_the_footer() {
