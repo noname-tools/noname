@@ -77,6 +77,8 @@ struct Comp {
     shown: Vec<usize>,
     sel: usize,
     at: Pos,
+    /// File, revision and cursor the list was made for; it is void once one of them differs.
+    of: (PathBuf, u64, Pos),
 }
 
 /// Git marks of a file and the buffer revision they were computed for.
@@ -589,6 +591,7 @@ impl Code {
             shown: Vec::new(),
             sel: 0,
             at: ws,
+            of: (b.path.clone(), b.rev, b.cur),
         });
         self.refilter();
     }
@@ -632,9 +635,18 @@ impl Code {
         });
         c.shown = v.into_iter().map(|x| x.1).collect();
         c.sel = 0;
+        c.of = (b.path.clone(), b.rev, b.cur);
         if c.shown.is_empty() || (c.shown.len() == 1 && c.items[c.shown[0]].text == pre) {
             self.comp = None;
         }
+    }
+
+    /// The completion list, unless the tab, its text or the cursor changed since it was made.
+    fn fresh(&self) -> Option<&Comp> {
+        let b = self.tabs.get(self.act)?;
+        self.comp
+            .as_ref()
+            .filter(|c| c.of.0 == b.path && (c.of.1, c.of.2) == (b.rev, b.cur))
     }
 
     fn accept(&mut self) {
@@ -653,6 +665,9 @@ impl Code {
     }
 
     fn ckey(&mut self, k: &Ke) -> bool {
+        if self.fresh().is_none() {
+            self.comp = None;
+        }
         let Some(c) = &mut self.comp else {
             return false;
         };
@@ -841,6 +856,12 @@ impl Code {
             filter: l.into(),
             sort: String::new(),
         };
+        let Some(b) = self.cur() else {
+            return;
+        };
+        b.goto((e, ind + 2));
+        b.goto((at.0, at.1 + 2));
+        let of = (p, b.rev, b.cur);
         self.comp = Some(Comp {
             items: vec![
                 it("chars", "fn(&self) -> Chars<'_>"),
@@ -851,11 +872,8 @@ impl Code {
             shown: vec![0, 1, 2, 3],
             sel: 0,
             at,
+            of,
         });
-        if let Some(b) = self.cur() {
-            b.goto((e, ind + 2));
-            b.goto((at.0, at.1 + 2));
-        }
     }
 
     fn follow(&mut self) {
@@ -1936,7 +1954,7 @@ impl Code {
     }
 
     fn draw_comp(&self, f: &mut Frame, at: Position) {
-        let Some(c) = &self.comp else {
+        let Some(c) = self.fresh() else {
             return;
         };
         let a = f.area();
@@ -2284,6 +2302,75 @@ mod tests {
 
     fn press(c: &mut Code, code: K, m: M) -> Out {
         c.key(Ke::new(code, m))
+    }
+
+    /// A view with `a.txt` holding `t` open; its language server is off and its state stays in the scratch folder.
+    fn view(t: &str) -> (crate::scratch::Scratch, Code) {
+        let s = crate::scratch::Scratch::new("code-tab");
+        std::fs::write(s.join("a.txt"), t).unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        c.ls = false;
+        c.sf = s.join("state.json").to_string_lossy().into_owned();
+        c.open(&s.join("a.txt"));
+        (s, c)
+    }
+
+    /// Writes `t` to `p` the way another program would, with a later modification time.
+    fn rewrite(p: &Path, t: &str) {
+        std::fs::write(p, t).unwrap();
+        let at = std::time::SystemTime::now() + Duration::from_secs(2);
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(at).unwrap();
+    }
+
+    fn click(c: &mut Code, column: u16) {
+        c.hits.tabs = Rect::new(0, 0, 80, 1);
+        c.mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: M::NONE,
+        });
+    }
+
+    fn item(l: &str) -> Item {
+        Item {
+            label: l.into(),
+            detail: String::new(),
+            text: l.into(),
+            filter: l.into(),
+            sort: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_completion_list_ends_with_its_text() {
+        let list = |c: &mut Code| {
+            let p = c.tabs[0].path.clone();
+            c.act = 0;
+            c.tabs[0].goto((2, 4));
+            c.got_items(&p, (2, 4), vec![item("push"), item("pop")]);
+            assert!(c.fresh().is_some());
+        };
+        let (s, mut c) = view("a\nb\nfoo.\n");
+        std::fs::write(s.join("b.txt"), "x\n").unwrap();
+        c.open(&s.join("b.txt"));
+        list(&mut c);
+        press(&mut c, K::Char('.'), M::ALT);
+        assert!(c.fresh().is_none());
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs[1].l, ["", "x"]);
+        list(&mut c);
+        click(&mut c, 9);
+        press(&mut c, K::Tab, M::NONE);
+        assert_eq!(c.act, 1);
+        assert_eq!(c.tabs[0].l[2], "foo.");
+        list(&mut c);
+        rewrite(&s.join("a.txt"), "z\n");
+        c.pt = Instant::now() - POLL;
+        c.tick();
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs[0].l, ["z", ""]);
     }
 
     #[test]
