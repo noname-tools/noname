@@ -4059,7 +4059,11 @@ fn tool_result(c: &Value, m: &Value) -> Ev {
 /// Fills in tool call `t` from tool result `c` with metadata `m`.
 fn fin(t: &mut Tool, c: &Value, m: &Value, now: u64) {
     let err = c["is_error"] == true;
-    let txt = rtext(c);
+    let mut txt = rtext(c);
+    if t.k == Tk::Bash && txt.is_empty() {
+        // a command run from a Code Mode script has its output only in the structured result
+        txt = [sv(m, "stdout"), sv(m, "stderr")].join("\n");
+    }
     t.t1 = now;
     if t.t0 == 0 {
         t.t0 = now;
@@ -4137,6 +4141,44 @@ fn fin(t: &mut Tool, c: &Value, m: &Value, now: u64) {
             };
             t.body = ls.iter().take(12).map(|l| Ln::P(one(l, 200))).collect();
         }
+    }
+}
+
+#[cfg(test)]
+mod script_output_tests {
+    use super::*;
+
+    fn run(c: &Value, m: &Value) -> Tool {
+        let mut t = mk("Bash", &json!({"command": "make"}));
+        fin(&mut t, c, m, 1);
+        t
+    }
+
+    #[test]
+    fn a_script_command_shows_its_structured_output() {
+        let t = run(
+            &json!({"content": "", "is_error": false}),
+            &json!({"stdout": "one\ntwo", "stderr": "warn"}),
+        );
+        assert_eq!((t.body.len(), t.sum.as_str()), (3, "warn"));
+    }
+
+    #[test]
+    fn a_silent_script_command_stays_empty() {
+        let t = run(
+            &json!({"content": "", "is_error": false}),
+            &json!({"stdout": "", "stderr": ""}),
+        );
+        assert_eq!((t.body.len(), t.sum.as_str()), (0, "ok"));
+    }
+
+    #[test]
+    fn a_direct_command_keeps_its_result_text() {
+        let t = run(
+            &json!({"content": "shown", "is_error": false}),
+            &json!({"stdout": "raw\nraw", "stderr": ""}),
+        );
+        assert_eq!((t.body.len(), t.sum.as_str()), (1, "shown"));
     }
 }
 
