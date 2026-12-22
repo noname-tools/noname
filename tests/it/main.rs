@@ -30,6 +30,17 @@ fn tests_stay_out_of_the_users_folders() {
 }
 
 #[test]
+fn help_is_printed_without_starting_a_chat() {
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_noname"))
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && t.starts_with("Usage: noname"), "{t}");
+}
+
+#[test]
 fn base64_pads_like_the_standard() {
     assert_eq!(img::b64(b""), "");
     assert_eq!(img::b64(b"M"), "TQ==");

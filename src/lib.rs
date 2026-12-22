@@ -489,6 +489,22 @@ const NOCLIP: &str = if cfg!(any(windows, target_os = "macos")) {
     "no wl-copy/xclip"
 };
 
+/// The answer to `noname --help`.
+const USAGE: &str = "\
+Usage: noname [NAME] [OPTIONS]
+       noname code [PATH]
+
+  NAME                  start in the environment NAME, like --env NAME
+  -c, --continue        continue the last chat in this folder
+  -r, --resume ID       resume a session, ENGINE:ID for another engine
+  --env NAME            start in the environment NAME
+  --profile NAME        use the Claude config folder ~/.claude-NAME
+  --codemode            turn Code Mode on for this run
+  -V, --version         print the version
+  -h, --help            print this help
+
+Everything else goes to the engine: `claude --help` lists what Claude Code takes.";
+
 /// noname's keys, the answer to `/help`.
 pub(crate) const HELP: &str = "enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]";
 
@@ -4542,6 +4558,10 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && (args[1] == "--version" || args[1] == "-V") {
         println!("noname {} ({})", upd::VERSION, upd::short());
+        return Ok(());
+    }
+    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        println!("{USAGE}");
         return Ok(());
     }
     if args.len() > 1 && args[1] == "--dump" {

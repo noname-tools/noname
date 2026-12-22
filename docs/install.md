@@ -71,7 +71,7 @@ cargo install noname
 
 `cargo binstall noname` also works and downloads the prebuilt binary instead.
 
-When a package manager installed noname, it does not update itself. You update it the same way you installed it, see [Updates](#updates).
+When a package manager installed noname, it does not update itself. You update it the same way you installed it, see [Updates](#updates). `cargo binstall` is the exception: it installs the release binary, which updates itself.
 
 ### Packages and Docker
 
