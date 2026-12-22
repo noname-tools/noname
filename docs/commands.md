@@ -20,6 +20,9 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/tasks`, `/bashes` | Shows background shells, monitors, agents and workflows. | All |
 | `/copy` | Copies the last answer to the clipboard. | All |
 | `/copy code` | Copies the last code block of the last answer. | All |
+| `/export` | Copies the chat to the clipboard or saves it as Markdown, as you pick. | All |
+| `/export FILE` | Saves the chat to `FILE`. A file that is already there is never replaced. | All |
+| `/rewind` | Lists your messages, to go back to one of them, like `esc` twice. See [chat.md](chat.md). | All |
 | `/code` | Opens the code editor over the chat, like `ctrl+e`. It is not in the command menu. See [editor.md](editor.md). | All |
 | `/theme` | Opens the theme picker. | All |
 | `/theme NAME` | Switches to theme `NAME`. `catppuccin` works for `mocha` and `tokyo` for `tokyo-night`. See [looks.md](looks.md). | All |
@@ -41,6 +44,15 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/profile NAME` | Switches to `~/.claude-NAME` for this run and creates it if needed. `/profile default` goes back to `~/.claude`. Names use letters, digits, `-` and `_`. Only before the first message. | Claude Code |
 | `/permissions` | Opens a window with Claude Code's rules: what it may do without asking, what it always asks, what it never does, and which other folders it may work in. See [chat.md](chat.md#permission-rules). | Claude Code |
 | `/add-dir PATH` | Lets Claude work in another folder too. Opens the same window with the folder filled in. | Claude Code |
+| `/memory` | Lists the memory files (`CLAUDE.md`, `CLAUDE.local.md`, rules and what Claude noted itself). `enter` opens one in the [code editor](editor.md) and makes it if it is not there yet. | Claude Code |
+| `/skills` | Lists your skills and commands. `enter` puts one into the input. | Claude Code |
+| `/hooks` | Lists the hooks in your settings files. `enter` opens the file. | Claude Code |
+| `/plugin` | Lists your plugins. `enter` turns one on or off. | Claude Code |
+| `/plugin COMMAND` | Runs `claude plugin COMMAND` in the background and shows what it says, for example `/plugin install NAME`. | Claude Code |
+| `/branch`, `/branch NAME` | Copies this session and goes on in the copy, with the name you give. The old session stays as it is. | Claude Code |
+| `/release-notes` | Shows what is new in the last three versions of Claude Code. | Claude Code |
+| `/keybindings` | Opens the key file of Claude Code's own screen in the code editor. | Claude Code |
+| `/logout` | Signs out from your Anthropic account, after a question. | Claude Code |
 | `/clear-folder PATH` | Sets the folder that `/clear` moves session files to. Give a full path, `~/` works. | Claude Code |
 | `/codemode` | Turns Claude Code's Code Mode on or off for this run. `/codemode on` and `/codemode off` set it, no argument toggles it. Linux and macOS only. | Claude Code |
 | `/quit`, `/exit` | Closes noname. | All |
@@ -53,30 +65,23 @@ A command marked "Claude Code" gives the note `/NAME is not available with ENGIN
 
 On Claude Code, the command menu lists the commands your Claude Code reports, including your own commands and skills. noname sends them to Claude Code and shows the result in the chat. This covers commands like `/compact`, `/context` and `/help`. Until Claude Code has reported its list, the menu shows a short built-in list.
 
-Some commands only work in interactive Claude Code. For these, noname opens Claude Code in the same terminal:
+Some commands only work in Claude Code's own screen:
 
 | Command | What it does |
 |---|---|
 | `/login` | sign in or switch Anthropic accounts |
-| `/logout` | sign out from your Anthropic account |
-| `/branch` | branch the conversation at this point |
-| `/export` | export the conversation to a file or the clipboard |
-| `/hooks` | manage hook configurations |
-| `/ide` | manage IDE integrations |
-| `/keybindings` | edit Claude Code keybindings |
-| `/memory` | edit Claude memory files |
-| `/plugin` | manage Claude Code plugins |
 | `/privacy-settings` | view and update privacy settings |
-| `/release-notes` | view Claude Code release notes |
-| `/rewind` | restore code or conversation to an earlier point |
 | `/sandbox` | configure the bash sandbox |
-| `/statusline` | set up Claude Code's status line |
-| `/terminal-setup` | set up terminal key bindings |
-| `/vim` | toggle vim editing in Claude Code |
+| `/upgrade` | upgrade your plan |
+| `/feedback`, `/bug` | send feedback or report a bug |
+| `/teleport` | resume a cloud session here |
+| `/install-github-app`, `/web-setup`, `/remote-env` | set up cloud sessions and GitHub |
+| `/chrome`, `/desktop`, `/mobile` | connect the other Claude apps |
+| `/passes`, `/stickers` | share a free week, look at stickers |
 
-They show up in the menu with "opens Claude Code" at the end of the description.
+They show up in the menu with "opens Claude Code" at the end of the description. noname never leaves without asking: a small window says that Claude Code opens and how many background tasks would stop. `enter` opens it, `esc` stays in noname.
 
-This is what happens:
+This is what happens then:
 
 1. noname stops its own Claude Code process, so only one program writes the session.
 2. It starts interactive Claude Code on the same session, with the same model and permission mode, and runs the command.
@@ -85,7 +90,11 @@ This is what happens:
 
 If an answer is still running, noname asks you to try again when the turn is done.
 
-If Claude Code answers another command with "isn't available in this environment", noname opens interactive Claude Code for it in the same way and remembers it for the rest of the run. With Code Mode on, commands that Claude Code did not list go to interactive Claude Code too.
+`/statusline`, `/terminal-setup`, `/tui` and `/ide` only change Claude Code's own screen. noname says so and what helps instead.
+
+A command or skill of your own with the name of one of these always wins.
+
+If Claude Code answers another command with "isn't available in this environment", noname asks in the same way and remembers it for the rest of the run. With Code Mode on, this also happens for commands that Claude Code did not list.
 
 ## Commands from other engines
 

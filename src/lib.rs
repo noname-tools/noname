@@ -11,6 +11,7 @@ mod engine;
 pub mod free;
 pub mod img;
 mod md;
+mod own;
 pub mod perms;
 mod phone;
 mod proj;
@@ -841,6 +842,8 @@ pub struct App {
     ph: Option<phone::Ph>,
     /// Move or delete of the session files `/clear` left behind, running in the background.
     pub swr: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Commands of Claude Code that noname runs in the background.
+    own: Vec<own::Later>,
     /// Stats tab of the settings panel: the session log scan, running in the background.
     pub sts: Option<std::sync::mpsc::Receiver<serde_json::Value>>,
     /// Clipboard read for a paste, running in the background (PowerShell or osascript can take a second).
@@ -945,7 +948,7 @@ pub struct App {
 /// State of a list picker.
 #[derive(Clone, Default)]
 pub struct Pk {
-    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider), 8 the same picker saving the engine to start with.
+    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider), 8 the same picker saving the engine to start with, 9 a list of a command in `own`.
     pub kind: u8,
     /// Title of the picker.
     pub title: String,
@@ -1216,6 +1219,7 @@ impl App {
             clr: None,
             ph: None,
             swr: None,
+            own: vec![],
             sts: None,
             clq: None,
             clv: None,
@@ -1294,7 +1298,7 @@ impl App {
         keep!(
             t, inp, cur, und, red, uk, hist, pst, imgs, imq, iq, clq, clip
         );
-        keep!(open, stodo, code, cv, bgw, ph, wtq, swr, upr, ups, upf);
+        keep!(open, stodo, code, cv, bgw, ph, wtq, swr, own, upr, ups, upf);
         keep!(frr, frv, frat, clr, clv, clat);
         #[cfg(feature = "voice")]
         keep!(vrec, vjob);
@@ -1434,6 +1438,7 @@ impl App {
         self.frpoll();
         self.clpoll();
         self.rspoll();
+        self.ownpoll();
         if let Some(Ok(b)) = self.brq.as_ref().map(|r| r.try_recv()) {
             self.br = b;
             self.brq = None;
@@ -2468,6 +2473,14 @@ impl App {
             self.copylast(a0.trim() == "code");
             return;
         }
+        if matches!(c0, "rewind" | "checkpoint") && !self.listed(c0) {
+            self.rwopen();
+            return;
+        }
+        if c0 == "export" && !self.listed(c0) {
+            self.export(a0.trim());
+            return;
+        }
         if self.en.is_some() {
             self.ecmd(r);
             return;
@@ -3004,6 +3017,7 @@ impl App {
                 self.pk = None;
                 self.lprofile(&key);
             }
+            9 => self.ownpick(&key),
             3 => {
                 let lines = difflines(self.diff.as_ref(), &key);
                 if let Some(p) = &mut self.pk {
@@ -4794,8 +4808,9 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         }
         if a.edit {
             a.edit = false;
-            if let Some(t) = editor(&a.inp) {
-                a.setinp(t.trim_end_matches('\n').to_string());
+            match editor(&a.inp) {
+                Ok(t) => a.setinp(t.trim_end_matches('\n').to_string()),
+                Err(m) => a.fail(m),
             }
             blank(term)?;
             pv = None;
@@ -5800,11 +5815,13 @@ fn pick_env(asked: Option<String>, fallback: Option<String>, solo: bool) -> Opti
     asked.or(fallback.filter(|x| !x.is_empty()))
 }
 
-fn editor(s: &str) -> Option<String> {
+/// Opens the text `s` in the user's editor and returns it as it was saved there.
+fn editor(s: &str) -> Result<String, String> {
     let f = sys::tmp_write(
         &format!("noname-prompt-{}.md", std::process::id()),
         s.as_bytes(),
-    )?;
+    )
+    .ok_or("your editor did not open: no file could be made in the temporary folder  ·  check that the disk is not full")?;
     let ed = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| {
@@ -5817,16 +5834,54 @@ fn editor(s: &str) -> Option<String> {
             }
         });
     let mut v = ed.split_whitespace();
-    let ok = handoff(|| {
-        std::process::Command::new(v.next().unwrap_or("vi"))
-            .args(v)
-            .arg(&f)
-            .status()
-            .is_ok_and(|x| x.success())
-    });
-    let r = if ok { readopt(&f) } else { None };
-    rmfile(&f);
-    r
+    let p = v.next().unwrap_or("vi");
+    let r = handoff(|| std::process::Command::new(p).args(v).arg(&f).status());
+    edited(p, &f, s, r)
+}
+
+/// The text in `f` after the editor `p` ended with `r`. When that went wrong and the text is no longer
+/// the old one, it stays in a file.
+fn edited(
+    p: &str,
+    f: &std::path::Path,
+    old: &str,
+    r: io::Result<std::process::ExitStatus>,
+) -> Result<String, String> {
+    let bad = match r {
+        Ok(x) if x.success() => None,
+        Ok(x) => Some(format!("your editor {p} ended with an error ({x})")),
+        Err(e) => Some(format!(
+            "your editor {p} did not start: {}  ·  set VISUAL or EDITOR to one you have",
+            sys::why(&e)
+        )),
+    };
+    let now = std::fs::read_to_string(f);
+    let bad = match (bad, now) {
+        (None, Ok(t)) => {
+            rmfile(f);
+            return Ok(t);
+        }
+        (Some(m), Ok(t)) if t == old => {
+            rmfile(f);
+            return Err(format!("{m}  ·  the input is as it was"));
+        }
+        (Some(m), _) => m,
+        (None, Err(e)) => format!(
+            "the text of your editor could not be read: {}",
+            sys::why(&e)
+        ),
+    };
+    if !f.exists() {
+        return Err(format!("{bad}  ·  the input is as it was"));
+    }
+    // the next edit starts with a new file of this name
+    let kept = f.with_file_name(format!("noname-kept-{}.md", cm::uuid()));
+    let at = if std::fs::rename(f, &kept).is_ok() {
+        kept.as_path()
+    } else {
+        f
+    };
+    Err(format!("{bad}  ·  what you wrote is in {}", at.display()))
 }
 
 /// Gives the terminal to `f` (an editor or interactive Claude Code) and takes it back afterwards.
@@ -7005,6 +7060,34 @@ mod fix_tests {
                 "{f}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_was_written_in_a_failing_editor_is_kept() {
+        use std::os::unix::process::ExitStatusExt;
+        let d = scratch::Scratch::new("editor");
+        let f = d.join("p.md");
+        let end = |c: i32| Ok(std::process::ExitStatus::from_raw(c << 8));
+        std::fs::write(&f, "new").unwrap();
+        assert_eq!(edited("vi", &f, "old", end(0)), Ok("new".into()));
+        assert!(!f.exists());
+        std::fs::write(&f, "old").unwrap();
+        let m = edited("vi", &f, "old", end(1)).unwrap_err();
+        assert!(m.ends_with("the input is as it was") && !f.exists(), "{m}");
+        std::fs::write(&f, "old").unwrap();
+        let none = Err(io::ErrorKind::NotFound.into());
+        let m = edited("nosuch", &f, "old", none).unwrap_err();
+        assert!(
+            m.starts_with("your editor nosuch did not start: it does not exist"),
+            "{m}"
+        );
+        std::fs::write(&f, "new").unwrap();
+        let m = edited("vi", &f, "old", end(1)).unwrap_err();
+        let kept = m.rsplit("what you wrote is in ").next().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "new");
+        let m = edited("vi", &f, "old", end(0)).unwrap_err();
+        assert!(m.ends_with("the input is as it was"), "{m}");
     }
 
     #[test]

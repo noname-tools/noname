@@ -140,13 +140,13 @@ These commands only exist when Claude is the engine.
 
 ### Commands that open Claude Code
 
-Some Claude Code commands only work in its own interactive screen, for example `/login`, `/hooks`, `/plugin`, `/memory` and `/export`. In the `/` menu they are marked "opens Claude Code".
+Some Claude Code commands only work in its own interactive screen, for example `/login`, `/sandbox` and `/upgrade`. In the `/` menu they are marked "opens Claude Code". Many others, such as `/memory`, `/hooks`, `/plugin` and `/export`, work in noname itself, see [commands.md](commands.md).
 
-When you run one, noname hands the terminal to the real Claude Code with this session, model and permission mode, and runs the command there. On Linux and macOS you come back to noname by yourself once the command is done. On Windows you come back when you leave Claude Code. noname then restarts its engine, so a new login or setting applies, and shows what the command printed.
+When you run one, noname first asks whether to open Claude Code and says which background tasks would stop. Then it hands the terminal to the real Claude Code with this session, model and permission mode, and runs the command there. On Linux and macOS you come back to noname by yourself once the command is done. On Windows you come back when you leave Claude Code. noname then restarts its engine, so a new login or setting applies, and shows what the command printed.
 
 This only works between turns. While Claude is working, noname asks you to try again when the turn is done.
 
-If Claude Code answers another command with "isn't available in this environment", noname remembers that and opens Claude Code for that command from then on.
+If Claude Code answers another command with "isn't available in this environment", noname remembers that and asks the same question for that command from then on.
 
 ## Code Mode
 
