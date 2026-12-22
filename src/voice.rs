@@ -581,18 +581,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stopping_does_not_wait_for_a_slow_recorder() {
-        let ch = Command::new("sh")
-            .args(["-c", "trap '' INT; exec sleep 3"])
+        let mut ch = Command::new("sh")
+            .args(["-c", "trap '' INT; echo; exec sleep 8"])
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut out = ch.stdout.take().expect("piped");
+        std::io::Read::read_exact(&mut out, &mut [0]).expect("the trap is set");
         let r = Rec {
             t: Instant::now(),
             ch,
         };
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let t = Instant::now();
         drop(r.finish(&MODELS[0]));
-        assert!(t.elapsed().as_millis() < 2000, "{:?}", t.elapsed());
+        // one that waited would sit out the 5 s that `reap` gives the recorder
+        assert!(t.elapsed().as_millis() < 4000, "{:?}", t.elapsed());
     }
 
     #[test]

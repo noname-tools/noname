@@ -2637,26 +2637,27 @@ mod tests {
         };
         run("git", &["init", "-q"]);
         std::fs::create_dir_all(s.join(".git/info")).unwrap();
-        // git waits here until somebody writes: a listing that takes 1.5 s
+        // git waits here until somebody writes: a listing that takes until the keys are through
         let x = s.join(".git/info/exclude");
         if x.exists() {
             std::fs::remove_file(&x).unwrap();
         }
         run("mkfifo", &[&x.to_string_lossy()]);
+        let (go, gate) = std::sync::mpsc::channel::<()>();
         let w = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
+            let free = gate.recv_timeout(Duration::from_secs(60)).is_ok();
             drop(std::fs::File::options().write(true).open(&x).unwrap());
             std::fs::remove_file(&x).unwrap();
+            free
         });
         let mut c = Code::new(s.path(), /* solo = */ true);
         c.ls = false;
-        let t0 = Instant::now();
         press(&mut c, K::Char('p'), M::CONTROL);
         press(&mut c, K::Char('e'), M::NONE);
         press(&mut c, K::Enter, M::NONE);
-        let took = t0.elapsed();
         assert!(matches!(c.prompt, Some(Prompt::Open { .. })));
-        w.join().unwrap();
+        assert!(go.send(()).is_ok());
+        assert!(w.join().unwrap(), "the keys waited for git");
         let hit = |c: &Code| matches!(&c.prompt, Some(Prompt::Open { hits, .. }) if hits.iter().any(|h| h == "engine.rs"));
         let t0 = Instant::now();
         while !hit(&c) && t0.elapsed() < Duration::from_secs(30) {
@@ -2664,7 +2665,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(hit(&c), "the file never shows up");
-        assert!(took < Duration::from_millis(1000), "the keys took {took:?}");
     }
 
     #[test]

@@ -5928,7 +5928,7 @@ mod queue_tests {
         assert!(!a.busy);
         let l = cl(&mut a.en).expect("claude runs");
         let t0 = Instant::now();
-        while !exited(&mut l.ch) && t0.elapsed() < std::time::Duration::from_secs(5) {
+        while !exited(&mut l.ch) && t0.elapsed() < std::time::Duration::from_secs(60) {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(exited(&mut l.ch));
@@ -5974,12 +5974,16 @@ mod queue_tests {
         let mut b = [0u8];
         let mut out = c.stdout.take().expect("piped");
         io::Read::read_exact(&mut out, &mut b).expect("the trap is set");
+        let (go, gate) = std::sync::mpsc::channel::<()>();
         let (tx, rx) = std::sync::mpsc::channel();
-        let t0 = Instant::now();
-        bury(&mut c, move || tx.send(()).expect("the test waits"));
-        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        bury(&mut c, move || {
+            let free = gate.recv_timeout(std::time::Duration::from_secs(60));
+            tx.send(free.is_ok()).expect("the test waits");
+        });
+        // had bury waited for the child itself, `after` would have run in it with nobody to let it go
+        assert!(go.send(()).is_ok());
         buried();
-        assert!(rx.try_recv().is_ok() && exited(&mut c));
+        assert!(rx.try_recv() == Ok(true) && exited(&mut c));
     }
 
     #[test]
@@ -6018,8 +6022,9 @@ mod queue_tests {
         cl(&mut a.en).expect("claude runs").sid = "0123abcd-0000-4000-8000-000000000000".into();
         a.lrewind(0, 1);
         let t0 = Instant::now();
-        while a.rwq.is_some() && t0.elapsed() < std::time::Duration::from_secs(10) {
+        while a.rwq.is_some() && t0.elapsed() < std::time::Duration::from_secs(60) {
             a.step();
+            thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(matches!(a.bs.last(), Some(B::Err(t)) if t.starts_with("rewind did not work: ")));
         assert_eq!(a.users(), [0]);

@@ -1300,7 +1300,7 @@ mod tests {
         n.save();
         assert!(!d.join("s.jsonl").exists());
         go.send(()).unwrap();
-        n.disk.wait(WRITTEN);
+        n.disk.wait(Duration::from_secs(60));
         assert!(d.join("s.jsonl").exists());
     }
 

@@ -419,17 +419,16 @@ mod tests {
         let _g = crate::ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
         let file = d.join("file");
         std::fs::write(&file, "x").unwrap();
-        assert!(!add(&file.join("list"), "Three"));
-        save_in(&file.join("map"), "0123abcd", "Three");
-        let said = crate::errs().clone();
-        for f in ["file/list", "file/map"] {
-            let f = f.replace('/', std::path::MAIN_SEPARATOR_STR);
-            assert!(
+        assert!(crate::heard(|| {
+            assert!(!add(&file.join("list"), "Three"));
+            save_in(&file.join("map"), "0123abcd", "Three");
+            let said = crate::errs().clone();
+            ["file/list", "file/map"].iter().all(|f| {
+                let f = f.replace('/', std::path::MAIN_SEPARATOR_STR);
                 said.iter()
-                    .any(|m| m.starts_with("the project was not saved: ") && m.ends_with(&f)),
-                "{said:?}"
-            );
-        }
+                    .any(|m| m.starts_with("the project was not saved: ") && m.ends_with(&f))
+            })
+        }));
     }
 
     #[test]

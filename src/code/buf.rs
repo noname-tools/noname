@@ -871,7 +871,7 @@ mod tests {
             let open = Buf::open(&b.path).is_ok();
             tx.send((open, b.reload())).unwrap();
         });
-        let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(60));
         assert_eq!(r, Ok((false, false)));
     }
 

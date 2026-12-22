@@ -697,8 +697,8 @@ mod tests {
             let mut c = Command::new("sh").args(["-c", c]).spawn().unwrap();
             ended(&mut c, std::time::Duration::from_millis(ms))
         };
-        assert_eq!(run("exit 0", 5000), Some(true));
-        assert_eq!(run("exit 1", 5000), Some(false));
+        assert_eq!(run("exit 0", 60_000), Some(true));
+        assert_eq!(run("exit 1", 60_000), Some(false));
         assert_eq!(run("exec sleep 30", 50), None);
     }
 

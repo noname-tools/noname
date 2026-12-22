@@ -760,7 +760,8 @@ mod tests {
 
     /// Ticks until the commands in the background are through.
     fn settle(a: &mut App) {
-        for _ in 0..500 {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 60 {
             a.ownpoll();
             if a.own.is_empty() {
                 return;

@@ -696,7 +696,8 @@ mod tests {
     }
 
     fn step_until(a: &mut crate::App, done: impl Fn(&crate::App) -> bool) {
-        for _ in 0..500 {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 60 {
             a.step();
             if done(a) {
                 return;

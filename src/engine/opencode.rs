@@ -831,11 +831,15 @@ mod tests {
         assert!(ok && o.contains("0 tests"));
         let (ok, _, e) = output(me(&["--noname-no-such-flag"]), "me", long).unwrap();
         assert!(!ok && e.contains("noname-no-such-flag"));
-        let late = output(
-            me(&["--exact", "noname-no-such-test"]),
-            "me",
-            Duration::ZERO,
-        );
+        // one that is still running for sure when the time is up, however late the look at it
+        let (cmd, args) = if cfg!(windows) {
+            ("ping", ["-n", "100", "127.0.0.1"].as_slice())
+        } else {
+            ("sleep", ["100"].as_slice())
+        };
+        let mut slow = Command::new(cmd);
+        slow.args(args);
+        let late = output(slow, "me", Duration::ZERO);
         assert_eq!(late.unwrap_err(), "me did not answer in 0s");
     }
 

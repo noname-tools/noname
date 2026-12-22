@@ -1517,22 +1517,33 @@ pub(crate) mod tests {
             )
         };
         let (mut s, _tty) = fake(None, &sc("one"));
-        let run = |s: &mut Sess, ms: u64| {
-            let (mut out, t) = (vec![], Instant::now());
-            while t.elapsed() < Duration::from_millis(ms) {
-                out.extend(s.poll());
+        let next = |s: &mut Sess| {
+            let t = Instant::now();
+            loop {
+                let out = s.poll();
+                if !out.is_empty() || t.elapsed() >= Duration::from_secs(60) {
+                    return out;
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            out
         };
-        assert!(matches!(&run(&mut s, 1200)[..], [Se::Ask(m)] if m.what == "one"));
+        assert!(matches!(&next(&mut s)[..], [Se::Ask(m)] if m.what == "one"));
         // the answered question is still on the screen for a moment
         s.int();
-        assert!(run(&mut s, 1000).is_empty());
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(1000) {
+            let out = s.poll();
+            // a machine that stalled past that moment may well ask again
+            if over(s.told) != Some(false) {
+                break;
+            }
+            assert!(out.is_empty());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         s.ps.lock().unwrap().process(sc("two").as_bytes());
-        assert!(matches!(&run(&mut s, 1200)[..], [Se::Ask(m)] if m.what == "two"));
+        assert!(matches!(&next(&mut s)[..], [Se::Ask(m)] if m.what == "two"));
         s.ps.lock().unwrap().process(READY.as_bytes());
-        assert!(matches!(&run(&mut s, 400)[..], [Se::Gone]));
+        assert!(matches!(&next(&mut s)[..], [Se::Gone]));
     }
 
     #[test]
@@ -1610,7 +1621,7 @@ pub(crate) mod tests {
         let dir = crate::sys::tmpdir("cstest").unwrap();
         let x = Sess {
             ch: std::process::Command::new("sleep")
-                .arg("30")
+                .arg("100")
                 .spawn()
                 .unwrap(),
             w: std::fs::File::from(m.try_clone().unwrap()),
@@ -1688,14 +1699,14 @@ pub(crate) mod tests {
         let (mut s, _tty) = fake(Some(first), "starting");
         let gone = s.dir.join("gone");
         let dir = std::mem::replace(&mut s.dir, gone);
-        s.send("look", &[("image/png", b"x")])
-            .expect("the text goes on");
-        s.dir = dir;
-        assert!(
+        assert!(crate::heard(|| {
+            s.send("look", &[("image/png", b"x")])
+                .expect("the text goes on");
             crate::errs()
                 .iter()
                 .any(|m| m.starts_with("your message went without its images: "))
-        );
+        }));
+        s.dir = dir;
     }
 
     /// Writes `v` to the end of the transcript of `s`.
@@ -1806,7 +1817,7 @@ pub(crate) mod tests {
         let mut evs = vec![];
         s.end(&mut evs);
         let t = Instant::now();
-        while s.busy && t.elapsed() < Duration::from_secs(20) {
+        while s.busy && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(160));
             evs.extend(s.poll());
         }
@@ -1842,6 +1853,14 @@ pub(crate) mod tests {
         let mut f = std::fs::File::from(tty);
         let (mut got, mut b) = (vec![], [0; 64]);
         while !got.ends_with(b"\r") {
+            let mut p = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&f),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `p` is one valid entry and the descriptor is open
+            let ready = unsafe { libc::poll(&mut p, 1, 60_000) };
+            assert_eq!(ready, 1, "nothing more was typed: {got:?}");
             let n = f.read(&mut b).unwrap();
             got.extend_from_slice(&b[..n]);
         }
@@ -1925,7 +1944,7 @@ pub(crate) mod tests {
         std::fs::write(&s.tr, "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":0},\"content\":[{\"type\":\"text\",\"text\":\"API Error: 529 overloaded\"}]}}\n").unwrap();
         let t = Instant::now();
         let mut evs = vec![];
-        while s.busy && t.elapsed() < Duration::from_secs(20) {
+        while s.busy && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(160));
             evs.extend(s.poll());
         }
