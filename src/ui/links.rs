@@ -69,7 +69,8 @@ pub(crate) fn links(bl: &[Line], a: usize, b: usize, w: usize) -> Vec<(usize, u1
         // a table: every column is its own narrow text, cut at its own right edge
         for j in 0..=sg.len() {
             let x0 = if j == 0 { 0 } else { sg[j - 1] + 2 };
-            let x1 = sg.get(j).map(|&x| x - 1);
+            // bars one space apart have no column between them: it is empty, not negative
+            let x1 = sg.get(j).map(|&x| (x - 1).max(x0));
             let sub: Vec<Line> = (k..e).map(|i| cut(&bl[i], x0, x1)).collect();
             let cw = x1
                 .map(|x1| x1 - x0)
