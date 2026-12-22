@@ -51,21 +51,38 @@ const MAXFILE: u64 = 64 << 20;
 const SKIP: [&str; 6] = [".git", "node_modules", "target", ".venv", "dist", "build"];
 
 /// A command line run by the platform shell.
-pub(crate) fn shell(c: &str) -> Command {
+///
+/// # Errors
+///
+/// On Windows, when the command has several lines: `cmd` would run only the first.
+pub(crate) fn shell(c: &str) -> Result<Command, &'static str> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // cmd does not understand Rust's \" quoting, so the line goes in unchanged
         let mut x = Command::new("cmd");
-        x.arg("/C").raw_arg(c);
-        x
+        x.raw_arg(cmd_args(c)?);
+        Ok(x)
     }
     #[cfg(not(windows))]
     {
         let mut x = Command::new("sh");
         x.args(["-c", c]);
-        x
+        Ok(x)
     }
+}
+
+/// What `cmd` gets to run the line `c`. With `/S` it takes off exactly the outer pair of quotes and
+/// keeps every quote inside; `/D` leaves out the AutoRun commands of the registry.
+#[cfg(any(windows, test))]
+fn cmd_args(c: &str) -> Result<String, &'static str> {
+    let c = c.trim();
+    if c.contains(['\n', '\r']) {
+        return Err(
+            "this shell is cmd, which runs only the first line of a command  ·  join the lines with && or write a script file and run it",
+        );
+    }
+    Ok(format!("/D /S /C \"{c}\""))
 }
 
 /// The tool definitions in OpenAI's `tools` format.
@@ -332,7 +349,10 @@ fn edit(a: &Value) -> Out {
 fn bash(a: &Value, stop: &AtomicBool) -> Out {
     let c = sv(a, "command");
     let secs = a["timeout"].as_u64().unwrap_or(120).clamp(1, 1800);
-    let mut cmd = shell(&c);
+    let mut cmd = match shell(&c) {
+        Ok(cmd) => cmd,
+        Err(e) => return Out::err(e.to_string()),
+    };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -673,6 +693,14 @@ mod tests {
         let d = crate::scratch::Scratch::new("guarded");
         assert!(guarded(&d.join("a.txt").to_string_lossy()).is_some());
         assert!(guarded(&crate::sys::cfgfile("engines/x")).is_some());
+    }
+
+    #[test]
+    fn cmd_gets_one_quoted_line() {
+        let c = r#""C:\a b\x.exe" "y z""#;
+        assert_eq!(cmd_args(c), Ok(format!("/D /S /C \"{c}\"")));
+        assert_eq!(cmd_args("echo a\r\n"), Ok(r#"/D /S /C "echo a""#.into()));
+        assert!(cmd_args("echo a\necho b").unwrap_err().contains("&&"));
     }
 
     #[cfg(unix)]

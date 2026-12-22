@@ -271,6 +271,7 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
         std::env::var(v).map_err(|_| format!("{}: set {v} for the API key", p.name))?
     } else if let Some(c) = k.strip_prefix("cmd:") {
         let o = super::tools::shell(c)
+            .map_err(|e| format!("{}: key command failed: {e}", p.name))?
             .output()
             .map_err(|e| format!("{}: key command failed: {}", p.name, crate::sys::why(&e)))?;
         if !o.status.success() {
