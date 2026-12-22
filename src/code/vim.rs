@@ -281,19 +281,18 @@ impl Vim {
 
     /// Handles key `k` for buffer `b`; `h` is the height of the text area for page moves.
     pub fn key(&mut self, b: &mut Buf, k: &Ke, h: usize) -> Act {
-        // a click or an editor key may have left the cursor behind the line, but a selection
-        // made with the mouse stays as it is
-        if b.anc.is_none() {
-            self.onchar(b);
-        }
+        // a click or an editor key may have left the cursor behind the line
+        self.onchar(b);
         let a = self.press(b, k, h);
         self.onchar(b);
         a
     }
 
     /// Outside of insert mode the cursor stays on a character, not behind the last one.
+    /// A selection made with the mouse stays as it is, or a copy would miss its last character.
     fn onchar(&self, b: &mut Buf) {
-        if self.mode != Mode::Insert && b.cur.1 > 0 && b.cur.1 >= b.len(b.cur.0) {
+        let mouse = b.anc.is_some() && self.mode == Mode::Normal;
+        if self.mode != Mode::Insert && !mouse && b.cur.1 > 0 && b.cur.1 >= b.len(b.cur.0) {
             // `want` stays, so `j` after `$` still aims for the end
             b.cur.1 = b.len(b.cur.0).saturating_sub(1);
         }

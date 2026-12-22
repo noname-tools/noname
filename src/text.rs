@@ -440,6 +440,60 @@ mod tests {
     }
 
     #[test]
+    fn every_character_has_a_width() {
+        let odd = [
+            "a",
+            "\u{e9}",
+            "e\u{301}",
+            "\u{301}",
+            "\u{200d}",
+            "\u{200b}",
+            "\u{feff}",
+            "\u{ad}",
+            "\r",
+            "\n",
+            "\t",
+            "\u{85}",
+            "\u{7f}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f1e8}\u{1f1ed}",
+            "\u{1f1e8}",
+            "\u{2764}\u{fe0f}",
+            "\u{fe0f}",
+            "\u{1f3fd}",
+            "\u{65e5}",
+            "\u{1100}\u{1161}\u{11a8}",
+            "\u{0e33}",
+            "\u{202e}",
+            "\u{2028}",
+            "\u{600}",
+            " ",
+        ];
+        let mut x = 7u64;
+        for _ in 0..2_000 {
+            let mut s = String::new();
+            for _ in 0..6 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                s += odd[(x >> 33) as usize % odd.len()];
+            }
+            let v = charw(&s);
+            assert_eq!(v.len(), s.chars().count(), "{s:?}");
+            let n = s.chars().count();
+            for w in [2, 3, 5, 8] {
+                for cur in 0..=n {
+                    let (ls, (cx, cy)) = inwrap(&s, cur, w);
+                    assert!(
+                        cy < ls.len().max(1) + 1 && cx <= w.max(2),
+                        "{s:?} {cur} {w} {cy} {cx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_characters_stay_inside_the_input() {
         let v = inwrap(" [image #1]\u{65e5} /", 0, 11).0;
         assert!(v.iter().all(|l| l.width() <= 11), "{v:?}");
