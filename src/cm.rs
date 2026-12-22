@@ -117,17 +117,11 @@ type Pty = (
     std::sync::Arc<std::sync::Mutex<vt100::Parser>>,
 );
 
+/// A new pty as (master, slave). Both are close-on-exec, so only the child given the slave as its
+/// standard streams holds this pty, not every program started later.
 #[cfg(unix)]
-fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
-    use std::fs::File;
-    use std::io::Read;
+fn pty_pair(rows: u16, cols: u16) -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::sync::{Arc, Mutex};
-
-    let st = hooks(sig);
-    let (rows, cols) = (50u16, 200u16);
     let (mut m, mut s) = (0, 0);
     let w = libc::winsize {
         ws_row: rows,
@@ -135,6 +129,8 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: `m` and `s` are valid for writes, the name and termios arguments may be null, and
+    // `w` lives for the call.
     if unsafe {
         libc::openpty(
             &mut m,
@@ -147,8 +143,26 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
     {
         return Err(io::Error::last_os_error());
     }
-    let m = unsafe { OwnedFd::from_raw_fd(m) };
-    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    // SAFETY: fcntl on two descriptors openpty just returned; it only sets a flag.
+    unsafe {
+        libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    // SAFETY: openpty succeeded, so both are open descriptors that nothing else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) })
+}
+
+#[cfg(unix)]
+fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    let st = hooks(sig);
+    let (rows, cols) = (50u16, 200u16);
+    let (m, s) = pty_pair(rows, cols)?;
     let mut c = Command::new(crate::sys::bin("claude"));
     for k in STRIP {
         c.env_remove(k);
@@ -1369,6 +1383,22 @@ impl Drop for Run {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pty_is_not_passed_on_to_later_programs() {
+        use std::os::fd::AsRawFd;
+        let (m, s) = pty_pair(24, 80).unwrap();
+        for fd in [m.as_raw_fd(), s.as_raw_fd()] {
+            // SAFETY: F_GETFD only reads the flags of an open descriptor
+            let f = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_eq!(f & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        }
+        // the child still gets its end: the standard streams are copies without the flag
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "test -t 0"]).stdin(s.try_clone().unwrap());
+        assert!(c.status().unwrap().success());
+    }
 
     #[test]
     fn dialogs_need_the_menu() {

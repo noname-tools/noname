@@ -64,6 +64,22 @@ pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// `p` without the `\\?\` prefix `canonicalize` puts on Windows paths, which breaks file URIs,
+/// `cmd` working folders and the comparison with paths other programs name. Paths that only exist
+/// with the prefix, such as a volume by its id, keep it.
+pub(crate) fn unverbatim(p: PathBuf) -> PathBuf {
+    let Some(r) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    if let Some(share) = r.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match r.as_bytes() {
+        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => PathBuf::from(r),
+        _ => p,
+    }
+}
+
 /// The file that saving to `p` replaces: `p` itself or, when `p` is a link, the file it points to,
 /// even one that is not there yet.
 fn target(p: &std::path::Path) -> std::io::Result<PathBuf> {
@@ -895,8 +911,10 @@ pub fn open(path: &str, line: &str) {
         c.arg(path);
         c
     } else if cfg!(windows) {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut c = Command::new("explorer");
-        c.arg(path.replace('/', "\\"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut c, quoted(path));
         c
     } else {
         let mut c = Command::new("xdg-open");
@@ -1269,6 +1287,13 @@ fn quiet(c: &mut Command) -> &mut Command {
         .stderr(std::process::Stdio::null())
 }
 
+/// `path` as `explorer` takes it: a bare comma would separate two arguments, and Windows file names
+/// cannot hold a quote.
+#[cfg(any(windows, test))]
+fn quoted(path: &str) -> String {
+    format!("\"{}\"", path.replace('/', "\\"))
+}
+
 fn reveal(path: &str) {
     if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
@@ -1281,7 +1306,7 @@ fn reveal(path: &str) {
     {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("explorer");
-        c.raw_arg(format!("/select,\"{}\"", path.replace('/', "\\")));
+        c.raw_arg(format!("/select,{}", quoted(path)));
         quiet(&mut c);
         detach(&mut c);
     }
@@ -1341,9 +1366,28 @@ pub fn utc_offset() -> i64 {
         i64::from(tm.tm_gmtoff)
     }
     #[cfg(windows)]
-    {
-        0
+    // SAFETY: both are valid, zeroed SYSTEMTIMEs that the calls fill in.
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let mut l: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        let mut u = l;
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+        let clock = |t: windows_sys::Win32::Foundation::SYSTEMTIME| {
+            [t.wDayOfWeek, t.wHour, t.wMinute, t.wSecond].map(i64::from)
+        };
+        offset(clock(l), clock(u))
     }
+}
+
+/// Seconds from the clock `u` to the clock `l`, each as day of the week, hour, minute and second,
+/// read at about the same moment less than a day apart.
+#[cfg(any(windows, test))]
+fn offset(l: [i64; 4], u: [i64; 4]) -> i64 {
+    let day = (l[0] - u[0] + 8).rem_euclid(7) - 1;
+    let secs = |t: [i64; 4]| t[1] * 3600 + t[2] * 60 + t[3];
+    // offsets are whole quarter hours, the two reads may be a moment apart
+    (day * 86_400 + secs(l) - secs(u) + 450).div_euclid(900) * 900
 }
 
 /// The current local month, counted from 0 (January) to 11 (December).
@@ -1885,6 +1929,36 @@ mod tests {
         assert_eq!(why(&own), "claude not found, install it");
         let os = std::io::Error::from_raw_os_error(2);
         assert_eq!(why(&os), "it does not exist");
+    }
+
+    #[test]
+    fn explorer_gets_a_path_with_commas_in_quotes() {
+        assert_eq!(quoted("C:/me/a,b c.txt"), r#""C:\me\a,b c.txt""#);
+    }
+
+    #[test]
+    fn the_offset_of_local_time_spans_days_and_weeks() {
+        assert_eq!(offset([2, 14, 0, 0], [2, 12, 0, 0]), 7200);
+        // Sunday in local time, still Saturday in UTC, and the other way round
+        assert_eq!(offset([0, 1, 30, 0], [6, 23, 30, 0]), 7200);
+        assert_eq!(offset([6, 20, 0, 0], [0, 3, 0, 0]), -7 * 3600);
+        assert_eq!(offset([3, 1, 0, 0], [2, 11, 0, 0]), 14 * 3600);
+        // Nepal, read across a second
+        assert_eq!(offset([2, 17, 44, 59], [2, 12, 0, 0]), 20_700);
+        assert_eq!(offset([2, 8, 29, 59], [2, 12, 0, 0]), -12_600);
+    }
+
+    #[test]
+    fn unverbatim_drops_the_prefix_of_resolved_windows_paths() {
+        for (p, want) in [
+            (r"\\?\C:\me\a.rs", r"C:\me\a.rs"),
+            (r"\\?\UNC\srv\share\a.rs", r"\\srv\share\a.rs"),
+            (r"\\?\Volume{1a}\a.rs", r"\\?\Volume{1a}\a.rs"),
+            (r"C:\me\a.rs", r"C:\me\a.rs"),
+            ("/home/me/a.rs", "/home/me/a.rs"),
+        ] {
+            assert_eq!(unverbatim(PathBuf::from(p)), PathBuf::from(want), "{p}");
+        }
     }
 
     #[cfg(unix)]

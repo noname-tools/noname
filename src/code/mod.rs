@@ -174,7 +174,8 @@ struct Hits {
 impl Code {
     /// A code view rooted at `root`; `solo` means it runs without a chat (`noname code`).
     pub fn new(root: &Path, solo: bool) -> Code {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root =
+            crate::sys::unverbatim(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
         Code {
             tree: Tree::new(&root),
             tabs: Vec::new(),
@@ -224,7 +225,7 @@ impl Code {
     /// Opens the file at `p` in a tab, or switches to its tab when it is already open.
     pub fn open(&mut self, p: &Path) {
         self.confirm = None;
-        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let p = crate::sys::unverbatim(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         if let Some(i) = self.tabs.iter().position(|b| b.path == p) {
             self.act = i;
         } else {
@@ -404,7 +405,12 @@ impl Code {
         if all["vim"].as_bool() == Some(true) {
             self.vim = Some(vim::Vim::new());
         }
-        let v = &all["roots"][self.tree.root.to_string_lossy().as_ref()];
+        let root = self.tree.root.to_string_lossy();
+        // older versions saved Windows paths with the prefix of resolved paths
+        let v = all["roots"]
+            .get(root.as_ref())
+            .unwrap_or(&all["roots"][format!(r"\\?\{root}")]);
+        let saved = |s: &str| crate::sys::unverbatim(PathBuf::from(s));
         let num = |x: &serde_json::Value| {
             x.as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -412,10 +418,10 @@ impl Code {
         };
         if let Some(open) = v["open"].as_array() {
             self.tree
-                .set_opened(open.iter().filter_map(|p| p.as_str()).map(PathBuf::from));
+                .set_opened(open.iter().filter_map(|p| p.as_str()).map(saved));
         }
         for t in v["tabs"].as_array().into_iter().flatten() {
-            let Some(p) = t["path"].as_str().map(PathBuf::from) else {
+            let Some(p) = t["path"].as_str().map(saved) else {
                 continue;
             };
             if !p.is_file() || self.tabs.iter().any(|b| b.path == p) {
@@ -2861,6 +2867,20 @@ mod tests {
             let (_s, c) = vim_view("one\ntwo\nthree\n", ks);
             assert_eq!(c.tabs[0].l, want, "{ks}");
         }
+    }
+
+    #[test]
+    fn tabs_saved_under_a_prefixed_windows_root_come_back() {
+        let s = crate::scratch::Scratch::new("code-keep-prefix");
+        std::fs::write(s.join("b.rs"), "x\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.sf = s.join("state.json").to_string_lossy().into_owned();
+        let key = format!(r"\\?\{}", c.tree.root.display());
+        let tab = serde_json::json!({"path": c.tree.root.join("b.rs")});
+        let all = serde_json::json!({"roots": {key: {"tabs": [tab]}}});
+        std::fs::write(&c.sf, all.to_string()).unwrap();
+        c.restore();
+        assert_eq!(c.tabs.len(), 1);
     }
 
     #[test]

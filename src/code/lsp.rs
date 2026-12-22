@@ -98,10 +98,11 @@ pub fn server(lang: &str) -> Option<Vec<&'static str>> {
 /// A file path as a `file://` URI.
 pub fn uri(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    let s = if s.starts_with('/') {
-        s
-    } else {
-        format!("/{s}")
+    // the server of a network share is the host part of the URI
+    let s = match s.strip_prefix("//") {
+        Some(share) => share.to_string(),
+        None if s.starts_with('/') => s,
+        None => format!("/{s}"),
     };
     let mut o = String::from("file://");
     for b in s.bytes() {
@@ -134,7 +135,11 @@ pub fn path(u: &str) -> Option<PathBuf> {
     }
     let s = String::from_utf8(b).ok()?;
     if cfg!(windows) {
-        return Some(PathBuf::from(s.trim_start_matches('/')));
+        return Some(PathBuf::from(if s.starts_with('/') {
+            s.trim_start_matches('/').to_string()
+        } else {
+            format!("//{s}")
+        }));
     }
     Some(PathBuf::from(s))
 }
@@ -185,7 +190,13 @@ fn trust_file() -> String {
 
 /// Whether the folder `root` was trusted with [`trust`].
 pub fn trusted(root: &Path) -> bool {
-    std::fs::read_to_string(trust_file()).is_ok_and(|s| s.lines().any(|l| Path::new(l) == root))
+    std::fs::read_to_string(trust_file()).is_ok_and(|s| s.lines().any(|l| names(l, root)))
+}
+
+/// Whether line `l` of the trust list is the folder `root`. Older versions wrote Windows folders
+/// with the prefix of resolved paths.
+fn names(l: &str, root: &Path) -> bool {
+    crate::sys::unverbatim(l.into()) == root
 }
 
 /// Forgets that the folder `root` was trusted.
@@ -202,7 +213,7 @@ pub fn untrust(root: &Path) -> std::io::Result<()> {
     };
     let keep: String = s
         .lines()
-        .filter(|l| Path::new(l) != root)
+        .filter(|l| !names(l, root))
         .map(|l| format!("{l}\n"))
         .collect();
     std::fs::write(f, keep)
@@ -266,6 +277,14 @@ fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
     });
 }
 
+/// The command line `cmd` with its program looked up as `which` does: npm installs servers as
+/// `.cmd` files on Windows, which a bare name does not find.
+fn program(cmd: &[&str]) -> Command {
+    let mut c = Command::new(crate::sys::bin(cmd[0]));
+    c.args(&cmd[1..]);
+    c
+}
+
 impl Lsp {
     /// Starts the server `cmd` for the project at `root` and sends `initialize`.
     ///
@@ -273,9 +292,8 @@ impl Lsp {
     ///
     /// Fails when the server cannot be started.
     pub fn start(cmd: &[&str], root: &Path) -> std::io::Result<Lsp> {
-        let mut c = Command::new(cmd[0]);
-        c.args(&cmd[1..])
-            .current_dir(root)
+        let mut c = program(cmd);
+        c.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -671,6 +689,30 @@ mod tests {
         let u = uri(p);
         assert_eq!(u, want);
         assert_eq!(path(&u).unwrap(), p);
+    }
+
+    #[test]
+    fn a_server_starts_from_the_path_which_found() {
+        let sh = if cfg!(windows) { "cmd" } else { "sh" };
+        let c = program(&[sh, "--stdio"]);
+        assert!(Path::new(c.get_program()).is_absolute());
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--stdio"]);
+    }
+
+    #[test]
+    fn a_network_share_is_the_host_of_its_uri() {
+        let u = uri(Path::new(r"\\srv\share\a b.rs"));
+        assert_eq!(u, "file://srv/share/a%20b.rs");
+        if cfg!(windows) {
+            assert_eq!(path(&u).unwrap(), Path::new(r"\\srv\share\a b.rs"));
+        }
+    }
+
+    #[test]
+    fn folders_trusted_with_the_windows_prefix_stay_trusted() {
+        assert!(names(r"\\?\C:\me\p", Path::new(r"C:\me\p")));
+        assert!(names("/home/me/p", Path::new("/home/me/p")));
+        assert!(!names("/home/me/p", Path::new("/home/me/q")));
     }
 
     #[test]
