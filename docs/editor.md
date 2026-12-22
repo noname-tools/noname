@@ -65,6 +65,8 @@ A tab with unsaved changes shows `●`. noname asks before it throws work away, 
 - `ctrl+q` in `noname code` with unsaved tabs: `ctrl+q` again quits without saving.
 - `ctrl+s` when the file changed on disk since you opened it: `ctrl+s` again overwrites it.
 
+A file you may not write, such as a read-only one, is not saved over.
+
 Files that are not valid UTF-8 open read-only. Files over 8 MB, binary files, pipes and devices do not open. Saving keeps a byte order mark and the file's own line endings, also when it mixes them; a new line gets the ending of the line above.
 
 ### Tabs are remembered

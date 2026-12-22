@@ -246,13 +246,23 @@ impl Buf {
     ///
     /// # Errors
     ///
-    /// Fails when the file is read-only here, changed on disk, or cannot be written.
+    /// Fails when the file is read-only here or on disk, changed on disk, or cannot be written.
     pub fn save(&mut self, force: bool) -> std::io::Result<()> {
         if self.ro {
             return Err(std::io::Error::other("not valid UTF-8, opened read-only"));
         }
         if !force && self.disk_changed() {
             return Err(std::io::Error::other("changed on disk"));
+        }
+        // the rename in write_keep would also replace a file that must not be written
+        if let Ok(m) = std::fs::metadata(&self.path)
+            && m.is_file()
+        {
+            if m.permissions().readonly() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            // the mode may let others write it but not this user; opening changes nothing
+            std::fs::OpenOptions::new().append(true).open(&self.path)?;
         }
         write_keep(&self.path, self.text().as_bytes())?;
         self.mtime = mtime(&self.path);
@@ -739,6 +749,19 @@ mod tests {
         for t in ["\u{feff}", "\u{feff}\n"] {
             assert_eq!(mk(t).1.text(), t);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_s, mut b) = mk("keep\n");
+        std::fs::set_permissions(&b.path, PermissionsExt::from_mode(0o444)).unwrap();
+        b.insert("x");
+        let e = b.save(/* force = */ true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(&b.path).unwrap(), "keep\n");
+        assert!(b.dirty);
     }
 
     #[test]
