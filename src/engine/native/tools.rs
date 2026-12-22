@@ -163,7 +163,7 @@ fn real(p: &Path) -> Option<PathBuf> {
 /// outside the working folder, in a `.git` or in noname's config folder, where a change reaches
 /// beyond the project's own files. `None` for any other file.
 pub(crate) fn guarded(p: &str) -> Option<String> {
-    let Some(f) = real(Path::new(p)) else {
+    let Some(f) = real(Path::new(&crate::sys::untilde(p))) else {
         return Some(p.to_string());
     };
     let inside = |d: &Path| real(d).is_some_and(|d| f.starts_with(d));
@@ -682,6 +682,7 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         assert_eq!(guarded(&here.join("a.txt").to_string_lossy()), None);
         for p in [
+            "~/a.txt",
             "../a.txt",
             "src/../../a.txt",
             "new/../../a.txt",

@@ -87,7 +87,7 @@ Before the agent does something that changes your machine, like editing a file o
 | `n` | deny |
 | `a` | always allow: allow it and don't ask again for this kind of action |
 
-On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
+On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text, and it says when a command is to run outside Claude Code's sandbox. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
 
 In [Code Mode](extras.md#code-mode) the box has no keys of its own. A [question panel](#questions-from-the-agent) above the input lists the answers instead.
 

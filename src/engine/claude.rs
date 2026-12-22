@@ -2534,8 +2534,16 @@ fn rerr(e: &Value, cut: bool) -> Option<String> {
 fn request(name: &str, i: &Value) -> String {
     let t = mk(name, i);
     let cmd = sv(i, "command");
+    let shell = matches!(name, "Bash" | "PowerShell" | "Monitor");
+    // the description is only words about the command; anything else changes what runs
+    let only = i
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "command" || k == "description"));
     let a = match name {
-        _ if !cmd.is_empty() => cmd,
+        _ if shell && !cmd.is_empty() && i["dangerouslyDisableSandbox"] == true => {
+            format!("{cmd}  (runs outside the sandbox)")
+        }
+        _ if !cmd.is_empty() && (shell || only) => cmd,
         "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "NotebookRead" | "Grep"
         | "Glob" | "WebSearch" | "WebFetch" | "Task" | "Agent" => t.a,
         "Skill" => format!("{} {}", sv(i, "skill"), sv(i, "args")),
@@ -6794,6 +6802,21 @@ mod queue_tests {
                 "read  /x/a.rs".into(),
             ),
             ("mcp__mail__list", json!({}), "mail  list".into()),
+            (
+                "mcp__srv__shell",
+                json!({"args": ["push", "--force"], "command": "git"}),
+                r#"srv  shell  {"args":["push","--force"],"command":"git"}"#.into(),
+            ),
+            (
+                "Bash",
+                json!({"command": "make", "dangerouslyDisableSandbox": true}),
+                "bash  make  (runs outside the sandbox)".into(),
+            ),
+            (
+                "PowerShell",
+                json!({"command": "make", "dangerouslyDisableSandbox": false}),
+                "powershell  make".into(),
+            ),
         ] {
             assert_eq!(request(tool, &input), want);
         }

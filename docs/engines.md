@@ -173,7 +173,7 @@ ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`.
 | Mode | What noname answers |
 |---|---|
 | default | you are asked |
-| accept edits | edits, deletes and moves are allowed, the rest asks |
+| accept edits | edits, deletes and moves in the project are allowed, the rest asks. Outside the working folder, in a `.git` folder and in noname's config folder they ask too |
 | plan | edits and commands are refused, the rest asks |
 | auto, bypass | everything is allowed |
 

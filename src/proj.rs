@@ -104,14 +104,6 @@ fn rm(p: impl AsRef<Path>) {
     }
 }
 
-fn expand(p: &str) -> String {
-    match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
-        Some(r) => format!("{}/{r}", sys::home()),
-        None if p == "~" => sys::home(),
-        None => p.to_string(),
-    }
-}
-
 /// The known projects as (name, other spellings), read from `text` (the projects file).
 pub(crate) fn parse(text: &str) -> Vec<(String, Vec<String>)> {
     let mut v: Vec<(String, Vec<String>)> = vec![];
@@ -135,7 +127,7 @@ pub(crate) fn parse(text: &str) -> Vec<(String, Vec<String>)> {
         if let Some(n) = l.strip_prefix('-') {
             skip.push(n.trim().to_lowercase());
         } else if let Some(g) = l.strip_prefix("scan ") {
-            let g = expand(g.trim().trim_end_matches('*'));
+            let g = sys::untilde(g.trim().trim_end_matches('*'));
             let (dir, pre) = match g.rfind(['/', '\\']) {
                 Some(i) => (&g[..i.max(1)], &g[i + 1..]),
                 None => (".", g.as_str()),

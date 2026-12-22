@@ -436,7 +436,7 @@ impl Acp {
         let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
         let auto = match self.mode {
             3 | 4 => Some('y'),
-            1 if edit => Some('y'),
+            1 if edit && !beyond(&t) => Some('y'),
             2 if edit || kind == "execute" => Some('n'),
             _ => None,
         };
@@ -641,6 +641,34 @@ fn input(ri: &Value, keys: &[&str]) -> Option<String> {
 const COMMAND: [&str; 2] = ["command", "cmd"];
 /// Where a tool input without a command may say what it is about.
 const ABOUT: [&str; 6] = ["path", "filePath", "file_path", "pattern", "query", "url"];
+/// Where a tool input may name the file it changes.
+const PATHS: [&str; 3] = ["path", "filePath", "file_path"];
+
+/// The files the tool call `t` names in its locations and diffs, each once.
+fn files(t: &Value) -> Vec<&str> {
+    let mut v = vec![];
+    let named = [&t["locations"], &t["content"]];
+    for p in named
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|x| x["path"].as_str())
+    {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
+}
+
+/// Whether the tool call `t` names a file the own agent asks about even in accept edits.
+fn beyond(t: &Value) -> bool {
+    let inp = input(&t["rawInput"], &PATHS);
+    files(t)
+        .into_iter()
+        .chain(inp.as_deref())
+        .any(|p| super::native::tools::guarded(p).is_some())
+}
 
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
 /// cut: the whole title and the whole command, else all paths, else what the input holds.
@@ -650,13 +678,7 @@ fn question(t: &Value) -> String {
         x => x,
     };
     let ri = &t["rawInput"];
-    let paths: Vec<&str> = t["locations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l["path"].as_str())
-        .map(short)
-        .collect();
+    let paths: Vec<&str> = files(t).into_iter().map(short).collect();
     let a = input(ri, &COMMAND)
         .or_else(|| (!paths.is_empty()).then(|| paths.join("\n")))
         .or_else(|| input(ri, &ABOUT))
@@ -1129,6 +1151,31 @@ mod tests {
             answered(&s),
             json!({"outcome": "selected", "optionId": "no"})
         );
+    }
+
+    #[test]
+    fn accept_edits_asks_about_files_beyond_the_project() {
+        let calls = [
+            json!({"kind": "delete", "locations": [{"path": "/etc/hosts"}]}),
+            json!({"kind": "edit", "content": [{"type": "diff", "path": "/etc/hosts", "oldText": "a", "newText": "b"}]}),
+            json!({"kind": "edit", "rawInput": {"filePath": "/etc/hosts"}}),
+            json!({"kind": "move", "locations": [{"path": "src/lib.rs"}, {"path": ".git/config"}]}),
+        ];
+        for mut call in calls {
+            call["toolCallId"] = json!("c1");
+            call["title"] = json!("change");
+            let (mut a, s) = agent(1);
+            ready(&mut a);
+            a.feed(json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": call,
+                "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}]}}));
+            let ask = a.ask.map(|i| match &a.bs[i] {
+                B::Ask(k) => k.cmd.clone(),
+                _ => String::new(),
+            });
+            let ask = ask.unwrap_or_else(|| panic!("no question: {}", answered(&s)));
+            assert!(ask.contains("/etc/hosts") || ask.contains(".git"), "{ask}");
+        }
     }
 
     #[test]
