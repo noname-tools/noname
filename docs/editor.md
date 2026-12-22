@@ -207,7 +207,7 @@ Keys that vim does not use, like `ctrl+s`, `ctrl+p` or `f12`, keep working as us
 | `x` `X` | delete the character under / before the cursor |
 | `D` `C` | delete / change to the end of the line |
 | `J` | join with the next line |
-| `r` + a character | replace the character |
+| `r` + a character | replace the character, `enter` breaks the line there |
 | `p` `P` | paste after / before |
 | `u` `ctrl+r` | undo / redo |
 | `v` `V` | visual mode, by character / by line |

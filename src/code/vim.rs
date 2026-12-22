@@ -306,6 +306,15 @@ impl Vim {
             }
             _ if ct || k.modifiers.contains(M::ALT) => return Act::Pass,
             K::Char(c) => c,
+            // These take the next key as a character, so no other key stands for a motion here.
+            _ if matches!(self.pre, Some('r' | 'f' | 'F' | 't' | 'T')) => match k.code {
+                K::Enter => '\n',
+                K::Tab => '\t',
+                _ => {
+                    self.clear();
+                    return Act::Done;
+                }
+            },
             K::Left => 'h',
             K::Right => 'l',
             K::Up => 'k',
@@ -483,6 +492,10 @@ impl Vim {
             'r' => {
                 let (y, x) = b.cur;
                 if x + n <= b.len(y) {
+                    if ch == '\n' {
+                        b.splice((y, x), (y, x + n), "\n");
+                        return Act::Done;
+                    }
                     b.splice((y, x), (y, x + n), &ch.to_string().repeat(n));
                     b.goto((y, x + n - 1));
                 }
@@ -902,6 +915,23 @@ mod tests {
         assert_eq!(after("1\n2\n3\n4\n5\n6\n7\n", "2d3d"), ["7"]);
         assert_eq!(after("abc\n", "l2d0"), ["bc"]);
         assert_eq!(after("a b c d\n", "2d\x1bdw"), ["b c d"]);
+    }
+
+    #[test]
+    fn a_replacing_key_is_taken_as_typed() {
+        assert_eq!(after("abc\n", "lr\r"), ["a", "c"]);
+        assert_eq!(after("abcd\n", "l2r\rx"), ["a", ""]);
+        assert_eq!(after("abc\njj\n", "f\rx"), ["bc", "jj"]);
+        let (_s, mut b) = buf("abc\n");
+        let mut v = Vim::new();
+        for c in [K::Left, K::Down, K::End, K::Backspace, K::Delete] {
+            keys(&mut v, &mut b, "r");
+            assert_eq!(v.key(&mut b, &Ke::new(c, M::NONE), 20), Act::Done);
+            assert_eq!(b.l, ["abc"], "{c:?}");
+        }
+        keys(&mut v, &mut b, "r");
+        v.key(&mut b, &Ke::new(K::Tab, M::NONE), 20);
+        assert_eq!(b.l, ["\tbc"]);
     }
 
     #[test]
