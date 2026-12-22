@@ -249,7 +249,7 @@ noname also respects these common variables:
 
 ## What noname reads from other tools
 
-noname runs other tools and reads some of their files. The only files of theirs it changes on its own are Claude's session files, when `/clear` is set to `move` or `delete`.
+noname runs other tools and reads some of their files. The only files of theirs it changes on its own are Claude's session files, when `/clear` is set to `move` or `delete`. Other changes happen only when you ask for them, with `/permissions`, `/memory` or `/keybindings`.
 
 ### Claude Code
 
@@ -260,9 +260,14 @@ Claude's folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when that is set. With a 
 | `projects/` | the session files: noname lists them in the `/resume` picker and counts them for `/stats` |
 | `sessions/` | Claude Code's note of each running claude: with `/clear` set to `move` or `delete`, a session that another window still has open keeps its files |
 | `stats-cache.json` | Claude Code's own usage count, the starting point for `/stats` |
+| `settings.json`, and `.claude/settings.json` and `.claude/settings.local.json` in your project | `/permissions` shows and changes their rules, `/hooks` lists their hooks |
+| `CLAUDE.md`, `rules/` and the memory notes | `/memory` lists them and makes a missing one when you open it |
+| `keybindings.json` | `/keybindings` opens it and makes it if it is not there |
+| `cache/changelog.md` | read for `/release-notes` |
+| `~/.claude.json` | read to see whether Claude Code trusts the folder, before noname hands the screen over to it |
 | `~/.claude-<name>/` | each such folder is a profile, see [sessions.md](sessions.md#claude-profiles) |
 
-Your Claude Code settings, `CLAUDE.md`, hooks, skills and MCP servers are read by Claude Code itself, not by noname.
+Claude Code itself reads your settings, `CLAUDE.md`, hooks, skills and MCP servers and acts on them.
 
 ### Codex
 

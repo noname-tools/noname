@@ -127,7 +127,7 @@ Voice works on Linux and Windows, not on macOS. On Linux it records with the fir
 
 ## Claude-only commands
 
-These commands only exist when Claude is the engine.
+These commands only exist when Claude is the engine. These are some of them, [commands.md](commands.md) lists all.
 
 | Command | What it does |
 |---|---|

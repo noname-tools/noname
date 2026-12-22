@@ -10,7 +10,7 @@ These commands are handled by noname itself. "All" means they work the same with
 |---|---|---|
 | `/noname` | Opens the noname settings. See [settings.md](settings.md). | All |
 | `/model` | Opens the model picker, with a tab for each engine or provider. Picking a model on another engine switches to it, and the chat comes along. | All |
-| `/model NAME` | Switches the Claude model right away. `NAME` can be the model id, its display name, or the start of it, such as `opus` or `sonnet`. A name noname does not know goes to Claude Code as it is. | Claude Code, native (see below) |
+| `/model NAME` | Switches the Claude model right away. `NAME` can be the model id, its display name, or the start of it, such as `opus` or `sonnet`. A name noname does not know goes to Claude Code as it is. | Claude Code, Codex, native (see below) |
 | `/effort` | Opens the effort picker. | Claude Code |
 | `/effort LEVEL` | Sets the effort: `low`, `medium`, `high`, `xhigh` or `max`. | Claude Code |
 | `/clear`, `/new` | Starts a new session with an empty context. With Claude Code, what happens to the old session's files is up to **session files on /clear** in [settings](settings.md#sessions). | All |
@@ -22,8 +22,8 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/copy code` | Copies the last code block of the last answer. | All |
 | `/export` | Copies the chat to the clipboard or saves it as Markdown, as you pick. | All |
 | `/export FILE` | Saves the chat to `FILE`. A file that is already there is never replaced. | All |
-| `/rewind` | Lists your messages, to go back to one of them, like `esc` twice. See [chat.md](chat.md). | All |
-| `/code` | Opens the code editor over the chat, like `ctrl+e`. It is not in the command menu. See [editor.md](editor.md). | All |
+| `/rewind`, `/checkpoint` | Lists your messages, to go back to one of them, like `esc` twice. See [chat.md](chat.md). | All |
+| `/code` | Opens the code editor over the chat, like `ctrl+e`. See [editor.md](editor.md). | All |
 | `/theme` | Opens the theme picker. | All |
 | `/theme NAME` | Switches to theme `NAME`. `catppuccin` works for `mocha` and `tokyo` for `tokyo-night`. See [looks.md](looks.md). | All |
 | `/background`, `/bg` | Opens the background picker. | All |
@@ -33,21 +33,22 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/project` | Shows the project of this chat and the known projects. The project shows in the window title. | All |
 | `/project NAME` | Sets the project. A new name is added to the list of known projects. | All |
 | `/project off` | Clears the project. | All |
-| `/voice` | Starts dictation. `enter` puts the text in the input, `esc` cancels. The first time, noname downloads the speech model and whisper.cpp once. | All |
-| `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. noname remembers the choice. | All |
+| `/voice` | Starts dictation. `enter` puts the text in the input, `esc` cancels. Until you picked a speech model, it tells you how to pick one. Not on macOS. See [extras.md](extras.md#voice). | All |
+| `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. The first time, noname downloads the model and whisper.cpp once. noname remembers the choice. | All |
 | `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. | Claude Code |
 | `/diff` | Shows all changes in this workspace. | Claude Code |
 | `/rename NAME` | Names this session. | Claude Code |
-| `/status`, `/config`, `/settings`, `/usage`, `/stats` | Opens the settings panel on the matching tab: Status, Config, Usage or Stats. `/settings` opens Config. See [usage.md](usage.md). | Claude Code |
+| `/status`, `/config`, `/settings`, `/usage`, `/cost`, `/stats` | Opens the settings panel on the matching tab: Status, Config, Usage or Stats. `/settings` opens Config, `/cost` opens Usage. See [usage.md](usage.md). | Claude Code |
+| `/help` | Shows noname's keys. | Claude Code |
 | `/remote-control`, `/rc` | Turns remote control on or off, so you can continue this session from claude.ai or the Claude app. `/rc on` and `/rc off` set it, no argument toggles it. | Claude Code |
 | `/profile` | Opens a picker for the Claude config folder: the default `~/.claude` or any `~/.claude-NAME`. Only before the first message. | Claude Code |
 | `/profile NAME` | Switches to `~/.claude-NAME` for this run and creates it if needed. `/profile default` goes back to `~/.claude`. Names use letters, digits, `-` and `_`. Only before the first message. | Claude Code |
-| `/permissions` | Opens a window with Claude Code's rules: what it may do without asking, what it always asks, what it never does, and which other folders it may work in. See [chat.md](chat.md#permission-rules). | Claude Code |
+| `/permissions`, `/allowed-tools` | Opens a window with Claude Code's rules: what it may do without asking, what it always asks, what it never does, and which other folders it may work in. See [chat.md](chat.md#permission-rules). | Claude Code |
 | `/add-dir PATH` | Lets Claude work in another folder too. Opens the same window with the folder filled in. | Claude Code |
 | `/memory` | Lists the memory files (`CLAUDE.md`, `CLAUDE.local.md`, rules and what Claude noted itself). `enter` opens one in the [code editor](editor.md) and makes it if it is not there yet. | Claude Code |
 | `/skills` | Lists your skills and commands. `enter` puts one into the input. | Claude Code |
 | `/hooks` | Lists the hooks in your settings files. `enter` opens the file. | Claude Code |
-| `/plugin` | Lists your plugins. `enter` turns one on or off. | Claude Code |
+| `/plugin`, `/plugins` | Lists your plugins. `enter` turns one on or off. | Claude Code |
 | `/plugin COMMAND` | Runs `claude plugin COMMAND` in the background and shows what it says, for example `/plugin install NAME`. | Claude Code |
 | `/branch`, `/branch NAME` | Copies this session and goes on in the copy, with the name you give. The old session stays as it is. | Claude Code |
 | `/release-notes` | Shows what is new in the last three versions of Claude Code. | Claude Code |
@@ -63,7 +64,7 @@ A command marked "Claude Code" gives the note `/NAME is not available with ENGIN
 
 ## Commands from Claude Code
 
-On Claude Code, the command menu lists the commands your Claude Code reports, including your own commands and skills. noname sends them to Claude Code and shows the result in the chat. This covers commands like `/compact`, `/context` and `/help`. Until Claude Code has reported its list, the menu shows a short built-in list.
+On Claude Code, the command menu lists the commands your Claude Code reports, including your own commands and skills. noname sends them to Claude Code and shows the result in the chat. This covers commands like `/compact` and `/context`. Until Claude Code has reported its list, the menu shows a short built-in list.
 
 Some commands only work in Claude Code's own screen:
 
@@ -94,13 +95,13 @@ If an answer is still running, noname asks you to try again when the turn is don
 
 A command or skill of your own with the name of one of these always wins.
 
-If Claude Code answers another command with "isn't available in this environment", noname asks in the same way and remembers it for the rest of the run. With Code Mode on, this also happens for commands that Claude Code did not list.
+If Claude Code answers another command with "isn't available in this environment", noname asks in the same way and remembers it for the rest of the run. With Code Mode on, a command that nobody knows stays in noname: it says "unknown command" and names the closest one.
 
 ## Commands from other engines
 
 Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the commands marked "All" above. On top of that:
 
-**Codex** has no commands of its own.
+**Codex** has no commands of its own. `/model NAME` runs the next messages on another model.
 
 **native** (noname's own engine):
 
