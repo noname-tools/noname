@@ -3537,14 +3537,19 @@ impl App {
         } else {
             self.bs.push(B::Sys("question dismissed".into()));
         }
-        let to = said.split_once("switch to ").map_or("", |s| s.1);
+        // only Claude Code's own questions switch it: one Claude asks can offer the same words
+        let own = ok && !q.other && c.h == "permission";
+        let to = said
+            .strip_prefix("Yes, and switch to ")
+            .filter(|_| own)
+            .unwrap_or_default();
         let modes = [
             ("default", 0),
             ("accept edits", 1),
             ("plan", 2),
             ("auto", 3),
         ];
-        if let Some(&(_, m)) = modes.iter().find(|m| ok && to.starts_with(m.0)) {
+        if let Some(&(_, m)) = modes.iter().find(|m| to.starts_with(m.0)) {
             self.mode = m;
             self.tm = self.t.max(1);
             if let Some(l) = cl(&mut self.en) {
@@ -6184,6 +6189,11 @@ mod queue_tests {
         press(&mut a, &[KeyCode::Esc]);
         assert!(a.qa.is_none());
         assert!(matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('n')));
+        // the same words in a question of Claude's own
+        a.csev(crate::cm::Se::Ask(menu("", &yes, None, true)));
+        a.mode = 0;
+        press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(a.qa.is_none() && a.mode == 0);
         // answered on the other side, or the turn is over
         a.csev(crate::cm::Se::Ask(menu(
             "",
