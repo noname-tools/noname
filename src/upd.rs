@@ -219,12 +219,56 @@ fn out(c: &mut Command) -> String {
         .unwrap_or_default()
 }
 
-/// Deletes the old executable left behind by the last update on Windows; does nothing on other systems.
+/// Deletes the old executables left behind by updates on Windows, except those still running; does
+/// nothing on other systems.
 pub fn cleanup() {
-    #[cfg(windows)]
-    if let Ok(e) = std::env::current_exe() {
-        rm(&e.with_extension("old.exe"));
+    if cfg!(windows)
+        && let Ok(e) = std::env::current_exe()
+    {
+        sweep(&e);
     }
+}
+
+/// Removes every executable next to `me` that `aside` can have named. One that still runs cannot be
+/// removed and stays until a later start.
+fn sweep(me: &Path) {
+    let (Some(dir), Some(stem)) = (me.parent(), me.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    // lint-allow(swallowed-error): without the listing the old files only stay until a later start
+    let Ok(found) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for f in found.flatten() {
+        if f.file_name().to_str().is_some_and(|n| is_old(stem, n)) {
+            rm(&f.path());
+        }
+    }
+}
+
+/// Whether `name` is `<stem>.old.exe` or `<stem>.old.<number>.exe`, and nothing a user may have made.
+fn is_old(stem: &str, name: &str) -> bool {
+    name.strip_prefix(stem)
+        .and_then(|r| r.strip_prefix(".old."))
+        .is_some_and(|r| {
+            r == "exe"
+                || r.strip_suffix(".exe")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Where the running `me` moves to make room for its successor: the first such name that is free. A
+/// running older noname keeps its file, so one fixed name would block every later update.
+fn aside(me: &Path) -> PathBuf {
+    let numbered = (1..1000).map(|n| me.with_extension(format!("old.{n}.exe")));
+    for o in std::iter::once(me.with_extension("old.exe")).chain(numbered) {
+        rm(&o);
+        if !o.exists() {
+            return o;
+        }
+    }
+    // a thousand of them running: the rename onto this one fails and says why
+    me.with_extension("old.exe")
 }
 
 /// Starts an update check on a background thread and returns the receiver for its single `Up` result. `force` lets a source build with uncommitted changes update too.
@@ -413,16 +457,17 @@ fn put(nb: &Path, me: &Path, tmp: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    #[cfg(windows)]
-    let old = {
-        let o = me.with_extension("old.exe");
-        rm(&o);
+    // Windows does not replace a running program, but lets it be renamed
+    let old = if cfg!(windows) {
+        let o = aside(me);
         std::fs::rename(me, &o)?;
-        o
+        Some(o)
+    } else {
+        None
     };
     let r = std::fs::rename(tmp, me);
-    #[cfg(windows)]
-    if let Err(e) = &r
+    if let Some(old) = old
+        && let Err(e) = &r
         && let Err(b) = std::fs::rename(&old, me)
     {
         return Err(std::io::Error::new(
@@ -714,6 +759,45 @@ mod tests {
             .filter(|n| n.contains(".new."))
             .collect();
         assert!(left.is_empty());
+    }
+
+    #[test]
+    fn an_old_program_that_cannot_go_does_not_block_the_next_update() {
+        let s = crate::scratch::Scratch::new("upd-aside");
+        let me = s.join("me.exe");
+        assert_eq!(aside(&me), s.join("me.old.exe"));
+        std::fs::write(s.join("me.old.exe"), "").unwrap();
+        assert_eq!(aside(&me), s.join("me.old.exe"));
+        // a folder that is not empty cannot be removed, as a running program cannot on Windows
+        std::fs::create_dir_all(s.join("me.old.exe/x")).unwrap();
+        assert_eq!(aside(&me), s.join("me.old.1.exe"));
+        std::fs::create_dir_all(s.join("me.old.1.exe/x")).unwrap();
+        assert_eq!(aside(&me), s.join("me.old.2.exe"));
+    }
+
+    #[test]
+    fn cleanup_removes_old_programs_and_nothing_else() {
+        let s = crate::scratch::Scratch::new("upd-sweep");
+        let gone = ["me.old.exe", "me.old.1.exe", "me.old.42.exe"];
+        let kept = [
+            "me.exe",
+            "me.new.7",
+            "me.old.x.exe",
+            "me.old..exe",
+            "me.old.exe.bak",
+            "me.older.exe",
+            "other.old.exe",
+        ];
+        for n in gone.iter().chain(&kept) {
+            std::fs::write(s.join(n), "").unwrap();
+        }
+        sweep(&s.join("me.exe"));
+        for n in gone {
+            assert!(!s.join(n).exists(), "{n}");
+        }
+        for n in kept {
+            assert!(s.join(n).exists(), "{n}");
+        }
     }
 
     #[test]
