@@ -40,6 +40,8 @@ pub struct Vim {
     /// Current mode.
     pub mode: Mode,
     cnt: usize,
+    /// Count typed before the operator; it multiplies the one typed after it.
+    ocnt: usize,
     op: Option<char>,
     pre: Option<char>,
 }
@@ -197,6 +199,7 @@ impl Vim {
         Vim {
             mode: Mode::Normal,
             cnt: 0,
+            ocnt: 0,
             op: None,
             pre: None,
         }
@@ -204,6 +207,7 @@ impl Vim {
 
     fn clear(&mut self) {
         self.cnt = 0;
+        self.ocnt = 0;
         self.op = None;
         self.pre = None;
     }
@@ -330,8 +334,8 @@ impl Vim {
             self.cnt = (self.cnt * 10 + ch.to_digit(10).map_or(0, |d| d as usize)).min(100_000);
             return Act::Done;
         }
-        let n = self.cnt.max(1);
-        let explicit = self.cnt > 0;
+        let n = (self.ocnt.max(1) * self.cnt.max(1)).min(100_000);
+        let explicit = self.ocnt > 0 || self.cnt > 0;
         if matches!(self.mode, Mode::Visual | Mode::Line) {
             return self.visual(b, ch, n, explicit);
         }
@@ -435,7 +439,7 @@ impl Vim {
             }
             'd' | 'c' | 'y' | '>' | '<' => {
                 self.op = Some(ch);
-                self.cnt = if explicit { n } else { 0 };
+                self.ocnt = if explicit { n } else { 0 };
             }
             'p' | 'P' => return Act::Paste(ch == 'p'),
             'u' => {
@@ -537,6 +541,7 @@ impl Vim {
 
     fn operate(&mut self, b: &mut Buf, op: char, ch: char, n: usize, explicit: bool) -> Act {
         self.cnt = 0;
+        self.ocnt = 0;
         if ch == op {
             self.op = None;
             let y = b.cur.0;
@@ -888,6 +893,15 @@ mod tests {
         let (_s, mut b) = buf("foo\nbar\n");
         keys(&mut Vim::new(), &mut b, "w");
         assert_eq!(b.cur, (1, 0));
+    }
+
+    #[test]
+    fn counts_before_and_after_an_operator_multiply() {
+        assert_eq!(after("a b c d e f g h\n", "2d3w"), ["g h"]);
+        assert_eq!(after("a b c d e f g h\n", "d3w"), ["d e f g h"]);
+        assert_eq!(after("1\n2\n3\n4\n5\n6\n7\n", "2d3d"), ["7"]);
+        assert_eq!(after("abc\n", "l2d0"), ["bc"]);
+        assert_eq!(after("a b c d\n", "2d\x1bdw"), ["b c d"]);
     }
 
     #[test]

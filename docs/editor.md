@@ -214,7 +214,7 @@ Keys that vim does not use, like `ctrl+s`, `ctrl+p` or `f12`, keep working as us
 | `/` `n` `N` | find, next, previous |
 | `:` | command |
 
-A number before a key repeats it, like `3j` or `5x`.
+A number before a key repeats it, like `3j` or `5x`. Numbers before and after an operator multiply: `2d3w` deletes six words.
 
 ### Operators
 
