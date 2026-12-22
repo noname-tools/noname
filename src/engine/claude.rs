@@ -423,7 +423,12 @@ impl Lv {
         if codemode() {
             return 0;
         }
-        // a claude that dies may have written a prompt down without reporting it
+        self.reread();
+        self.asked.drain(..).filter(|a| !a.2).count()
+    }
+
+    /// Links the prompts that Claude wrote down without reporting them, as one that dies may have.
+    fn reread(&mut self) {
         if let Ok(d) = std::env::current_dir()
             && crate::sweep::valid(&self.sid)
             && let Ok(f) = tail(
@@ -433,7 +438,6 @@ impl Lv {
         {
             self.catchup(&f);
         }
-        self.asked.drain(..).filter(|a| !a.2).count()
     }
 
     /// Links the prompts in transcript `f` that Claude did not report.
@@ -1882,6 +1886,16 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
             _ => return Ok(vec![]),
         },
         ("system", "compact_boundary") => Ev::Sys("conversation compacted".into()),
+        // hook messages and warnings; one that stopped the turn is in its result already
+        ("system", "informational")
+            if e["prevent_continuation"] != true && e["level"] != "info" =>
+        {
+            let c = strip(&sv(&e, "content"));
+            if c.trim().is_empty() {
+                return Ok(vec![]);
+            }
+            Ev::Sys(c.trim().to_string())
+        }
         ("system", "local_command_output") => {
             let c = strip(&sv(&e, "content"));
             if c.trim().is_empty() {
@@ -2352,6 +2366,8 @@ fn mk(name: &str, i: &Value) -> Tool {
         }
         "Skill" => sv(i, "skill"),
         "TodoWrite" => "todos".into(),
+        // the plan is shown with its question
+        "ExitPlanMode" => String::new(),
         "mcp__noname__code_agent" => one(&sv(i, "task"), 140),
         _ => {
             let s = i.to_string();
@@ -4398,6 +4414,8 @@ impl App {
     }
 
     fn ev(&mut self, e: Value) {
+        // a message typed during the turn: Claude runs it next
+        let typed = e["type"] == "result" && self.tq.is_some();
         let r = match cl(&mut self.en) {
             Some(l) => translate(l, e),
             None => Err(e),
@@ -4406,6 +4424,15 @@ impl App {
             Ok(evs) => {
                 for x in evs {
                     self.apply(x);
+                }
+                // it has not named that message yet, so it still has to run
+                if typed
+                    && cl(&mut self.en).is_some_and(|l| {
+                        l.reread();
+                        l.asked.iter().any(|a| !a.2 && !a.1.starts_with('/'))
+                    })
+                {
+                    self.begin();
                 }
             }
             Err(e) => self.lev(e),
@@ -5252,6 +5279,9 @@ fn old(mut r: impl io::BufRead, n: u64, pct: &Arc<AtomicU8>) -> io::Result<Old> 
         }
         let c = &o["message"]["content"];
         match o["type"].as_str().unwrap_or("") {
+            "system" if o["subtype"] == "compact_boundary" => {
+                a.bs.push(B::Sys("conversation compacted".into()))
+            }
             "user" => match c {
                 Value::String(t) if wrapped(t) => {
                     if let Some(x) = t
@@ -5875,6 +5905,66 @@ mod queue_tests {
         }));
         a.w0 = 0.0;
         (a, cat)
+    }
+
+    #[test]
+    fn a_message_that_waits_when_esc_ends_the_turn_keeps_noname_busy() {
+        let (mut a, _c) = fake();
+        say(&mut a, "first");
+        a.busy = true;
+        replay(&mut a, "first", "u1");
+        a.tq = Some((a.bs.len(), 0.0));
+        say(&mut a, "second");
+        a.stop();
+        // the live order: the result of the cut turn comes before claude takes the next message
+        a.ev(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [], "usage": {}}));
+        assert!(a.busy, "claude still works on \"second\"");
+    }
+
+    #[test]
+    fn a_message_that_a_hook_blocks_does_not_keep_noname_busy() {
+        let (mut a, _c) = fake();
+        say(&mut a, "BLOCKME");
+        a.busy = true;
+        // a prompt a hook blocks is never replayed, only the result comes
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "num_turns": 0, "usage": {}}));
+        assert!(!a.busy);
+    }
+
+    #[test]
+    fn the_message_of_a_hook_is_shown() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        // from Claude Code 2.1.355 for a hook that prints {"systemMessage": ...}
+        a.ev(json!({"type": "system", "subtype": "informational", "content": "UserPromptSubmit says: hook warning for the user", "level": "notice"}));
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(t) if t.contains("hook warning for the user")))
+        );
+    }
+
+    #[test]
+    fn a_resumed_chat_says_where_it_was_compacted() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        let f = [
+            json!({"type": "user", "uuid": "u-1", "message": {"content": "hello one"}}),
+            json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted", "uuid": "c"}),
+        ];
+        show(&mut a, &f.map(|x| format!("{x}\n")).concat());
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Sys(t) if t == "conversation compacted"))
+        );
+    }
+
+    #[test]
+    fn the_line_of_a_plan_is_not_raw_json() {
+        let t = mk(
+            "ExitPlanMode",
+            &json!({"plan": "# My plan\n\n1. do this", "planFilePath": "/x/plans/a.md"}),
+        );
+        assert!(!t.a.contains('{'), "tool line shows {}", t.a);
     }
 
     fn say(a: &mut App, t: &str) {
