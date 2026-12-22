@@ -5134,7 +5134,7 @@ impl App {
     /// Moves the prompts at the blocks `at` to the end of the chat, in the order they stand in.
     fn sink(&mut self, mut at: Vec<usize>) {
         let n = self.bs.len();
-        at.retain(|&i| i < n);
+        at.retain(|&i| matches!(self.bs.get(i), Some(B::U(..))));
         at.sort_unstable();
         at.dedup();
         let stay = n - at.len();
@@ -6171,8 +6171,8 @@ mod queue_tests {
         let l = clr(&a.en).unwrap();
         assert_eq!((l.uid[&0].as_str(), l.uid[&2].as_str()), ("u1", "u2"));
         assert_eq!(l.waiting().collect::<Vec<_>>(), [3]);
-        // a place the chat no longer has moves nothing
-        a.sink(vec![9]);
+        // an old place that holds something else by now moves nothing
+        a.sink(vec![1, 9]);
         assert!(matches!(&a.bs[3], B::U(t, _) if t == "third"));
     }
 
