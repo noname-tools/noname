@@ -241,6 +241,12 @@ pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
             st.push(b);
             col = cs[b..i].iter().map(|&c| cw(c)).sum();
             brk = None;
+            // a wide character may not fit after the carried word either
+            if col + x > w {
+                en.push(i);
+                st.push(i);
+                col = 0;
+            }
         }
         col += x;
     }
@@ -418,5 +424,11 @@ mod tests {
                 .all(|c| !c.symbol().chars().any(char::is_control))
         );
         assert_eq!(b[(5, 2)].symbol(), "\u{241b}");
+    }
+
+    #[test]
+    fn wide_characters_stay_inside_the_input() {
+        let v = inwrap(" [image #1]\u{65e5} /", 0, 11).0;
+        assert!(v.iter().all(|l| l.width() <= 11), "{v:?}");
     }
 }
