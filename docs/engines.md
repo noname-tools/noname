@@ -102,7 +102,7 @@ noname starts `claude` once and keeps talking to it for the whole session. Every
 - **Permissions:** the modes are Claude Code's own. When Claude asks, the box shows up in the chat and you answer with `y`, `n` or `a`.
 - **Models:** the tab lists the models Claude reports, or a built-in list until it has.
 - **Resume:** `noname -r ID`, with no engine in front.
-- **Rewind:** all three options work, including undoing file changes.
+- **Rewind:** all three options work, including undoing file changes, also in Code Mode. noname goes on in a copy of the session that ends before the message, so the full one stays in `/resume`. If the files cannot be restored, the conversation stays as it is too. Messages Claude took in together go together.
 - **Usage:** context, limits and cost per answer.
 - **Commands:** Claude Code's own commands, see [commands.md](commands.md#commands-from-claude-code).
 

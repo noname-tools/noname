@@ -283,6 +283,17 @@ pub(crate) trait Engine {
     fn rewound(&mut self, _sid: Option<String>) {}
 }
 
+/// Arguments for a `claude` that takes over the chat: the picked model, the environment folders and the
+/// permission mode on screen, which counts more than the saved default.
+fn claude_args(model: &str, env: &[std::path::PathBuf], mode: usize) -> Vec<String> {
+    let mut a: Vec<String> = vec!["--permission-mode".into(), claude::PM[mode].into()];
+    if !model.is_empty() {
+        a.extend(["--model".into(), model.into()]);
+    }
+    a.extend(env.iter().map(|d| format!("--add-dir={}", d.display())));
+    a
+}
+
 /// The chat a rewind kept, as the start of a new session's first message, or `None` when
 /// nothing was kept.
 pub(crate) fn carry_text(kept: &str) -> Option<String> {
@@ -493,6 +504,7 @@ impl App {
             self.t0 = self.t;
         }
         self.bs.push(B::U(s.clone(), self.clock()));
+        let at = self.bs.len() - 1;
         if was {
             // the running turn still reports its end, measured from its own start
             self.tq = Some((self.bs.len(), self.d7));
@@ -539,6 +551,8 @@ impl App {
             self.carry = carry;
             self.busy = was;
             self.bs.push(B::Sys(m));
+        } else if let Some(l) = claude::cl(&mut self.en) {
+            l.sent(at, &text);
         }
     }
 
@@ -627,15 +641,9 @@ impl App {
         let kept = crate::kept_text(&self.bs);
         let env: Vec<std::path::PathBuf> = crate::env_dir().into_iter().collect();
         if eng == "claude" {
-            let mut args: Vec<String> = vec![];
-            if !model.is_empty() {
-                args.extend(["--model".into(), model.to_string()]);
-            }
-            for d in &env {
-                args.push(format!("--add-dir={}", d.display()));
-            }
-            match App::live(args) {
+            match App::live(claude_args(model, &env, self.mode)) {
                 Ok(mut n) => {
+                    n.mode = self.mode;
                     n.t = self.t;
                     n.tc = self.tc;
                     n.bs = std::mem::take(&mut self.bs);
@@ -677,6 +685,7 @@ impl App {
             self.h5 = -1.0;
             self.d7 = -1.0;
         }
+        self.lgone("stopped: switched to another engine");
         self.en = Some(e);
         self.keys.clear();
         self.ask = None;
@@ -1091,6 +1100,22 @@ mod tests {
         assert!(!v.contains(&"effort".to_string()) && !v.contains(&"tasks".to_string()));
         let a = App::with_engine(by_name("native", vec![]).unwrap()).unwrap();
         assert!(!names(&a).contains(&"resume".to_string()));
+    }
+
+    #[test]
+    fn claude_takes_over_with_the_mode_on_screen() {
+        let a = claude_args("opus", &["/env".into()], 2);
+        assert_eq!(
+            a,
+            [
+                "--permission-mode",
+                "plan",
+                "--model",
+                "opus",
+                "--add-dir=/env"
+            ]
+        );
+        assert_eq!(claude_args("", &[], 0), ["--permission-mode", "default"]);
     }
 
     #[test]

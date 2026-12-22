@@ -29,6 +29,8 @@ pub(crate) struct Lv {
     brx: Option<Receiver<Value>>,
     bch: Option<Child>,
     uid: HashMap<usize, String>,
+    /// Prompts sent, as (chat block, [`bare`] text, whether Claude reported it), to find the message each one became.
+    asked: Vec<(usize, String, bool)>,
     rwp: Option<(usize, bool)>,
     rc: bool,
     c0: f64,
@@ -263,6 +265,36 @@ impl Lv {
         }
     }
 
+    /// Remembers that the prompt in chat block `at` went out as `text`.
+    pub(crate) fn sent(&mut self, at: usize, text: &str) {
+        self.asked.push((at, bare(text), false));
+    }
+
+    /// Links the reported message `u` with text `t` to the prompts it came from. Claude joins
+    /// prompts that waited together into the last one's message, so one message can hold several.
+    fn said(&mut self, u: &str, t: &str) {
+        let t = bare(t);
+        for s in 0..self.asked.len() {
+            let (mut e, mut rest, mut new) = (s, t.as_str(), false);
+            while let Some(a) = self.asked.get(e)
+                && !rest.is_empty()
+                && let Some(r) = rest.strip_prefix(a.1.as_str())
+            {
+                rest = r;
+                new |= !a.2;
+                e += 1;
+            }
+            if rest.is_empty() && new {
+                for a in &mut self.asked[s..e] {
+                    a.2 = true;
+                    self.uid.insert(a.0, u.to_string());
+                }
+                self.asked.drain(..s);
+                return;
+            }
+        }
+    }
+
     /// Writes one line to Claude's stdin.
     fn send(&mut self, v: &Value) {
         let _ = writeln!(self.inp, "{v}");
@@ -408,7 +440,7 @@ pub(crate) fn interactive(cmd: &str, args: &[String]) -> io::Result<String> {
     let mut c = Command::new(crate::sys::bin("claude"));
     tokenv(&mut c);
     c.args(args);
-    c.arg(format!("/{cmd}")).envs_remove_list();
+    c.arg(format!("/{cmd}"));
     #[cfg(unix)]
     return crate::tty::relay(&mut c, cmd);
     #[cfg(windows)]
@@ -532,7 +564,7 @@ fn stats_scan() -> Value {
     match first {
         Some(f) => {
             roots.extend(moved.iter().cloned());
-            let keep = std::path::PathBuf::from(crate::sys::cfgfile("stats-counted.json"));
+            let keep = std::path::PathBuf::from(crate::sys::cfgfile(&kept_name(&dir, &own_dir())));
             crate::usage::counted(&st, &roots, &moved, f, &keep, today, tz)
         }
         None => {
@@ -547,6 +579,26 @@ fn stats_scan() -> Value {
     }
 }
 
+/// Name of the file with noname's own count for the Claude folder `dir`: every folder has its own, and
+/// the default folder `own` keeps the plain name.
+fn kept_name(dir: &str, own: &str) -> String {
+    if dir == own {
+        "stats-counted.json".into()
+    } else {
+        format!("stats-counted{}.json", esc(dir))
+    }
+}
+
+/// Claude Code's default config folder, `~/.claude`.
+fn own_dir() -> String {
+    let h = crate::sys::home();
+    if cfg!(windows) {
+        format!("{h}\\.claude")
+    } else {
+        format!("{h}/.claude")
+    }
+}
+
 /// Claude Code's config folder for this run: the active profile's, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
 pub(crate) fn claude_dir() -> String {
     if let Some(n) = profile() {
@@ -555,14 +607,7 @@ pub(crate) fn claude_dir() -> String {
     std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .filter(|x| !x.is_empty())
-        .unwrap_or_else(|| {
-            let h = crate::sys::home();
-            if cfg!(windows) {
-                format!("{h}\\.claude")
-            } else {
-                format!("{h}/.claude")
-            }
-        })
+        .unwrap_or_else(own_dir)
 }
 
 /// Whether interactive Claude Code trusts the current folder, so a handoff does not stop at its
@@ -645,23 +690,10 @@ fn swcmd() -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
-trait StripEnv {
-    fn envs_remove_list(&mut self) -> &mut Self;
-}
-
-impl StripEnv for Command {
-    /// Drops the variables named in `NONAME_STRIP_ENV` (comma separated) from the engine's environment.
-    fn envs_remove_list(&mut self) -> &mut Self {
-        for k in std::env::var("NONAME_STRIP_ENV")
-            .unwrap_or_default()
-            .split(',')
-        {
-            let k = k.trim();
-            if !k.is_empty() {
-                self.env_remove(k);
-            }
-        }
-        self
+/// Drops the variables in the comma separated list `names` from the environment of `c`.
+fn strip_env(c: &mut Command, names: &str) {
+    for k in names.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+        c.env_remove(k);
     }
 }
 
@@ -719,7 +751,10 @@ pub(crate) fn tokenv_pub(c: &mut Command) {
     tokenv(c)
 }
 
+/// Prepares the environment every `claude` starts with: without the variables in `NONAME_STRIP_ENV`,
+/// with the active profile's folder and the active account's token.
 fn tokenv(c: &mut Command) {
+    strip_env(c, &std::env::var("NONAME_STRIP_ENV").unwrap_or_default());
     if let Some(n) = profile() {
         c.env("CLAUDE_CONFIG_DIR", profdir(&n));
     }
@@ -858,7 +893,7 @@ impl Drop for Lv {
 /// Set once the session has been in bypass mode, which keeps bypass in the Shift+Tab cycle.
 static BYP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const PM: [&str; 5] = [
+pub(crate) const PM: [&str; 5] = [
     "default",
     "acceptEdits",
     "plan",
@@ -959,7 +994,6 @@ fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
                 .any(|x| x == "--settings" || x.starts_with("--settings=")),
         ))
         .env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1")
-        .envs_remove_list()
         .env("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1093,6 +1127,100 @@ fn rel(p: &str) -> String {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
+/// Prompt `s` without white space, control characters and image tokens, to compare what was sent with
+/// what Claude reports. Never empty, so a prompt of nothing but images matches only its like.
+fn bare(s: &str) -> String {
+    let o: String = noimg(&s.replace("[Image #", "[image #"))
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    if o.is_empty() { "\0".into() } else { o }
+}
+
+/// Copies the transcript lines `ls` of session `sid` to a new session in the same folder `dir`, with the
+/// file backups in `cfg` that undoing its edits needs, and returns the new session's id.
+fn fork(cfg: &str, dir: &str, sid: &str, ls: &[&str]) -> io::Result<String> {
+    let id = crate::cm::uuid();
+    let (old, new) = (
+        format!("\"sessionId\":\"{sid}\""),
+        format!("\"sessionId\":\"{id}\""),
+    );
+    let mut o = String::new();
+    for l in ls {
+        o.push_str(&l.replace(&old, &new));
+        o.push('\n');
+    }
+    let (from, to) = (
+        std::path::Path::new(cfg).join("file-history").join(sid),
+        std::path::Path::new(cfg).join("file-history").join(&id),
+    );
+    if from.is_dir() {
+        std::fs::create_dir_all(&to)?;
+        for e in std::fs::read_dir(&from)? {
+            let e = e?;
+            let t = to.join(e.file_name());
+            if std::fs::hard_link(e.path(), &t).is_err() {
+                std::fs::copy(e.path(), &t)?;
+            }
+        }
+    }
+    std::fs::write(format!("{dir}/{id}.jsonl"), o)?;
+    Ok(id)
+}
+
+/// Copies session `sid` up to the prompt `u` and returns the copy's id, or nothing when the session
+/// starts with that prompt. The copy is what makes the cut hold: whatever resumes it, be it Code Mode,
+/// a handoff or a restart, never sees the messages after it.
+fn cut(sid: &str, u: &str) -> io::Result<String> {
+    let lost = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "the message is not in the session transcript",
+        )
+    };
+    if !crate::sweep::valid(sid) {
+        return Err(lost());
+    }
+    let dir = pdir(&std::env::current_dir()?.to_string_lossy());
+    let f = std::fs::read_to_string(format!("{dir}/{sid}.jsonl"))?;
+    let Some(n) = keeps(&f, u) else {
+        return Err(lost());
+    };
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let ls: Vec<&str> = f.lines().take(n).collect();
+    fork(&claude_dir(), &dir, sid, &ls)
+}
+
+/// The id and text of the prompt in transcript line `o`, when Claude took it in during a running turn. Such
+/// a prompt has no user message of its own.
+pub(crate) fn queued(o: &Value) -> Option<(String, String)> {
+    let a = &o["attachment"];
+    if a["type"] != "queued_command" || a["commandMode"] != "prompt" {
+        return None;
+    }
+    let id = Some(sv(a, "source_uuid"))
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| sv(o, "uuid"));
+    Some((id, rtext(&json!({"content": a["prompt"]}))))
+}
+
+/// How many lines of transcript `f` stay when prompt `u` goes: all up to the message it answered.
+fn keeps(f: &str, u: &str) -> Option<usize> {
+    let ls: Vec<Value> = f
+        .lines()
+        // lint-allow(result-to-default): a line that is not JSON holds no message, it is kept or cut with its neighbours
+        .map(|l| serde_json::from_str(l).unwrap_or_default())
+        .collect();
+    let own = |o: &&Value| sv(o, "uuid") == u || queued(o).is_some_and(|q| q.0 == u);
+    let par = sv(ls.iter().find(own).filter(|_| !u.is_empty())?, "parentUuid");
+    if par.is_empty() {
+        return Some(0);
+    }
+    ls.iter().position(|o| sv(o, "uuid") == par).map(|i| i + 1)
+}
+
 fn noimg(s: &str) -> String {
     let mut o = String::new();
     let mut r = s;
@@ -2085,7 +2213,7 @@ fn rerr(e: &Value) -> Option<String> {
     }
 }
 
-fn rtext(c: &Value) -> String {
+pub(crate) fn rtext(c: &Value) -> String {
     match c.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(a)) => a
@@ -2170,6 +2298,7 @@ impl App {
             brx: None,
             bch: None,
             uid: HashMap::new(),
+            asked: vec![],
             rwp: None,
             rc: false,
             c0: 0.0,
@@ -2699,30 +2828,32 @@ impl App {
 
     /// Switches between the personal and the work account, whose token the keyring gives in the background.
     pub(crate) fn lswitch(&mut self) {
-        if self.work {
+        if self.busy {
+            // the restart would cut the running turn off
+            self.toast("a turn is running, /switch again when it is done");
+        } else if self.work {
             self.account(None);
         } else if self.wtq.is_none() {
-            self.wtq = Some((self.busy, crate::job(work_token)));
+            self.wtq = Some(crate::job(work_token));
             self.toast("asking the keyring...");
         }
     }
 
     /// Finishes a switch to the work account once the keyring has answered.
     pub(crate) fn swpoll(&mut self) {
-        let Some((was, r)) = &self.wtq else { return };
+        let Some(r) = &self.wtq else { return };
         let got = match r.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Ok(t) => t,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
-        let started = self.busy && !*was;
         self.wtq = None;
         match got {
             None => self
                 .bs
                 .push(B::Sys(format!("no work token in the keyring ({})", tsvc()))),
             // a restart would cut off the message sent in the meantime
-            Some(_) if started => self.toast("a turn is running, /switch again when it is done"),
+            Some(_) if self.busy => self.toast("a turn is running, /switch again when it is done"),
             Some(t) => self.account(Some(t)),
         }
     }
@@ -2889,7 +3020,7 @@ impl App {
         true
     }
 
-    fn lgone(&mut self, why: &str) {
+    pub(crate) fn lgone(&mut self, why: &str) {
         let ids: Vec<String> = clr(&self.en)
             .map(|l| l.cms.iter().map(|c| c.tid.clone()).collect())
             .unwrap_or_default();
@@ -3009,6 +3140,11 @@ impl App {
                 }
                 self.ev(v);
             }
+            crate::cm::Se::Said(u, t) => {
+                if let Some(l) = cl(&mut self.en) {
+                    l.said(&u, &t);
+                }
+            }
             crate::cm::Se::Done(mut v) => {
                 v["type"] = "result".into();
                 v["result"] = "".into();
@@ -3043,11 +3179,16 @@ impl App {
             let c = cl(&mut self.en).and_then(|l| l.cs.take());
             if let Some(c) = c {
                 let id = c.id.clone();
-                let used = c.turns > 0 || c.busy;
                 drop(c);
                 self.busy = false;
-                if used {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                // a first message interrupted early enough left no session behind to go on with
+                if std::path::Path::new(&format!("{}/{id}.jsonl", pdir(&cwd))).exists() {
                     self.lresume(&id);
+                } else if let Some(l) = cl(&mut self.en) {
+                    l.sid.clear();
                 }
             }
         }
@@ -3452,34 +3593,25 @@ impl App {
                 let txt = c.is_string()
                     || c.as_array()
                         .is_some_and(|a| a.iter().any(|x| x["type"] == "text"));
+                let t = rtext(&e["message"]);
+                let u = sv(&e, "uuid");
                 // a message typed in claude.ai or the app while remote control is on: replayed
                 // like our own, but with an origin
                 if txt && e["origin"]["kind"] == "human" && e["isSynthetic"] != true {
-                    let t = if let Some(t) = c.as_str() {
-                        t.to_string()
-                    } else {
-                        c.as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter(|x| x["type"] == "text")
-                                    .filter_map(|x| x["text"].as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .unwrap_or_default()
-                    };
                     if !t.trim().is_empty() && !t.trim_start().starts_with('<') {
                         self.bs.push(B::U(t, self.clock()));
+                        let i = self.bs.len() - 1;
+                        if !u.is_empty()
+                            && let Some(l) = cl(&mut self.en)
+                        {
+                            l.uid.insert(i, u);
+                        }
                     }
-                }
-                if txt {
-                    let u = sv(&e, "uuid");
-                    if !u.is_empty()
-                        && let Some(i) = self.bs.iter().rposition(|b| matches!(b, B::U(..)))
-                        && let Some(l) = cl(&mut self.en)
-                    {
-                        l.uid.entry(i).or_insert(u);
-                    }
+                } else if txt
+                    && !u.is_empty()
+                    && let Some(l) = cl(&mut self.en)
+                {
+                    l.said(&u, &t);
                 }
                 if let Some(a) = e["message"]["content"].as_array() {
                     for c in a.clone() {
@@ -3601,17 +3733,21 @@ impl App {
                         .as_array()
                         .map(|x| x.len())
                         .or_else(|| p["files_changed"].as_array().map(|x| x.len()));
-                    match n {
-                        Some(n) => self.toast(format!("restored {n} files")),
-                        None if r["subtype"] == "error" => {
+                    let conv = cl(&mut self.en)
+                        .and_then(|l| l.rwp.take())
+                        .filter(|w| w.1)
+                        .map(|w| w.0);
+                    match (n, conv) {
+                        (_, Some(_)) if r["subtype"] == "error" => self.bs.push(B::Sys(format!(
+                            "files not restored, so the conversation stays too: {}. Rewind only the conversation to go on without the files.",
+                            sv(r, "error").trim_end_matches('.')
+                        ))),
+                        (_, Some(i)) => self.rconv(i),
+                        (Some(n), None) => self.toast(format!("restored {n} files")),
+                        (None, None) if r["subtype"] == "error" => {
                             self.toast(format!("files not restored  {}", one(&sv(r, "error"), 40)))
                         }
-                        None => self.toast("files restored"),
-                    }
-                    if let Some((i, conv)) = cl(&mut self.en).and_then(|l| l.rwp.take())
-                        && conv
-                    {
-                        self.rconv(i);
+                        (None, None) => self.toast("files restored"),
                     }
                 } else if let Some(r) = id.strip_prefix("tko") {
                     let i: usize = r
@@ -3825,7 +3961,7 @@ impl App {
                     l.sid.clear();
                     self.bs.push(B::Sys(format!(
                         "could not resume {}, the next prompt starts a new session",
-                        &sid[..8.min(sid.len())]
+                        sid.chars().take(8).collect::<String>()
                     )));
                 }
             }
@@ -3844,13 +3980,26 @@ impl App {
         if let Some(l) = cl(&mut self.en) {
             l.ld = sid.to_string();
         }
+        self.show(sid, &f);
+    }
+
+    /// Puts the chat in transcript `f` of session `sid` above what is on screen.
+    fn show(&mut self, sid: &str, f: &str) {
         let keep = std::mem::take(&mut self.bs);
         for l in f.lines() {
             // lint-allow(swallowed-error): a line that is not JSON is not an event, skip it
             let Ok(o) = serde_json::from_str::<Value>(l) else {
                 continue;
             };
-            if o["isSidechain"] == true || o["isMeta"] == true {
+            if o["isSidechain"] == true || o["isMeta"] == true || o["isCompactSummary"] == true {
+                continue;
+            }
+            if let Some((u, t)) = queued(&o) {
+                self.bs.push(B::U(t, String::new()));
+                let i = self.bs.len() - 1;
+                if let Some(l) = cl(&mut self.en) {
+                    l.uid.insert(i, u);
+                }
                 continue;
             }
             let c = &o["message"]["content"];
@@ -3884,7 +4033,11 @@ impl App {
                                     self.bs.push(B::Sys("interrupted".into()))
                                 }
                                 "text" if !sv(&x, "text").starts_with('<') => {
-                                    self.bs.push(B::U(sv(&x, "text"), String::new()))
+                                    self.bs.push(B::U(sv(&x, "text"), String::new()));
+                                    let i = self.bs.len() - 1;
+                                    if let Some(l) = cl(&mut self.en) {
+                                        l.uid.insert(i, sv(&o, "uuid"));
+                                    }
                                 }
                                 _ => {}
                             }
@@ -3919,11 +4072,16 @@ impl App {
         }
         self.bs
             .push(B::Sys(format!("resumed  {}", &sid[..8.min(sid.len())])));
+        let old = self.bs.len();
         self.bs.extend(keep);
         let n = self.bs.len();
         self.tb = n;
         self.tq = None;
         if let Some(l) = cl(&mut self.en) {
+            // the prompts already on screen moved down below the loaded chat
+            for a in &mut l.asked {
+                a.0 += old;
+            }
             l.lb = n;
         }
     }
@@ -3938,6 +4096,11 @@ impl App {
             self.rconv(i);
             return;
         }
+        #[cfg(unix)]
+        if !self.uncode() {
+            self.toast("rewind failed");
+            return;
+        }
         if let Some(l) = cl(&mut self.en) {
             l.rwp = Some((i, mode == 0));
         }
@@ -3947,45 +4110,70 @@ impl App {
         );
     }
 
+    /// Ends the Code Mode session and resumes it in the headless claude, the only one that restores files
+    /// on request. The next message starts Code Mode again. Returns `false` when claude does not start.
+    #[cfg(unix)]
+    fn uncode(&mut self) -> bool {
+        let Some(l) = cl(&mut self.en) else {
+            return true;
+        };
+        if l.cs.take().is_none() {
+            return true;
+        }
+        let mut a = fresh(&l.args);
+        a.extend(["--resume".into(), l.sid.clone()]);
+        let Ok((ch, inp, rx)) = spawn(&a) else {
+            return false;
+        };
+        reap(&mut l.ch);
+        (l.ch, l.inp, l.rx) = (ch, inp, rx);
+        l.dead = false;
+        self.busy = false;
+        self.ctrl("init", init());
+        true
+    }
+
     fn rconv(&mut self, i: usize) {
         let Some(l) = clr(&self.en) else { return };
         let u = l.uid.get(&i).cloned().unwrap_or_default();
         let sid = l.sid.clone();
         let base = fresh(&l.args);
-        let cwd = std::env::current_dir()
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let par = crate::sweep::valid(&sid)
-            .then(|| std::fs::read_to_string(format!("{}/{sid}.jsonl", pdir(&cwd))))
-            .and_then(Result::ok)
-            .and_then(|f| {
-                f.lines()
-                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .find(|o| sv(o, "uuid") == u)
-                    .map(|o| sv(&o, "parentUuid"))
-            });
-        let Some(par) = par.or_else(|| sid.is_empty().then(String::new)) else {
-            self.toast("rewind failed: the message is not in the session transcript");
-            return;
-        };
+        // prompts Claude joined into one message can only go together
+        let gone: Vec<usize> = self
+            .users()
+            .into_iter()
+            .filter(|k| l.uid.get(k) == Some(&u))
+            .collect();
+        let i = gone.first().copied().unwrap_or(i);
+        let mut new = String::new();
+        if !sid.is_empty() {
+            match cut(&sid, &u) {
+                Ok(id) => new = id,
+                Err(m) => {
+                    self.toast(format!("rewind failed: {m}"));
+                    return;
+                }
+            }
+        }
         let mut ex = base.clone();
-        if !par.is_empty() && !sid.is_empty() {
-            ex.extend([
-                "--resume".into(),
-                sid.clone(),
-                "--resume-session-at".into(),
-                par.clone(),
-                "--fork-session".into(),
-            ]);
+        if !new.is_empty() {
+            ex.extend(["--resume".into(), new.clone()]);
         }
         let Ok((ch, inp, rx)) = spawn(&ex) else {
             self.toast("rewind failed");
             return;
         };
-        let txt = match self.bs.get(i) {
-            Some(B::U(t, _)) => t.clone(),
-            _ => String::new(),
-        };
+        if !new.is_empty() && !self.proj.is_empty() {
+            crate::proj::save_session(&new, &self.proj);
+        }
+        let txt = gone
+            .iter()
+            .filter_map(|k| match self.bs.get(*k) {
+                Some(B::U(t, _)) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let cmds = l.cmds.clone();
         let uid: HashMap<usize, String> = l
             .uid
@@ -4004,13 +4192,14 @@ impl App {
             areq: None,
             pq: VecDeque::new(),
             dead: false,
-            ld: sid.clone(),
+            ld: new.clone(),
             lb: 0,
-            sid: if par.is_empty() { String::new() } else { sid },
+            sid: new,
             args: base,
             brx: None,
             bch: None,
             uid,
+            asked: vec![],
             rwp: None,
             rc: false,
             c0: 0.0,
@@ -4315,6 +4504,65 @@ mod arg_tests {
     }
 
     #[test]
+    fn a_cut_session_ends_before_the_prompt() {
+        let l = |u: &str, p: &str| json!({"uuid": u, "parentUuid": p}).to_string();
+        let f = [
+            l("u1", ""),
+            l("a1", "u1"),
+            "{\"type\":\"queue-operation\"}".into(),
+            "broken".into(),
+            l("u2", "a1"),
+            l("a2", "u2"),
+        ]
+        .join("\n");
+        assert_eq!(keeps(&f, "u2"), Some(2));
+        assert_eq!(keeps(&f, "u1"), Some(0));
+        assert_eq!(keeps(&f, "gone"), None);
+        assert_eq!(keeps(&f, ""), None);
+        assert_eq!(keeps(&l("u9", "lost"), "u9"), None);
+        let q = json!({"uuid": "x", "parentUuid": "a1", "attachment": {"type": "queued_command", "commandMode": "prompt", "source_uuid": "q1", "prompt": "more"}});
+        assert_eq!(keeps(&format!("{f}\n{q}"), "q1"), Some(2));
+    }
+
+    #[test]
+    fn a_forked_session_has_its_own_id_and_backups() {
+        let d = crate::scratch::Scratch::new("fork");
+        let (sid, old) = ("0123abcd-0000", d.join("file-history/0123abcd-0000"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("a@v1"), "before").unwrap();
+        let dir = d.path().to_string_lossy().to_string();
+        let a = format!("{{\"sessionId\":\"{sid}\",\"uuid\":\"u1\"}}");
+        let id = fork(&dir, &dir, sid, &[a.as_str(), "{\"x\":1}"]).unwrap();
+        assert!(crate::sweep::valid(&id) && id != sid);
+        assert_eq!(
+            std::fs::read_to_string(d.join(format!("{id}.jsonl"))).unwrap(),
+            format!("{{\"sessionId\":\"{id}\",\"uuid\":\"u1\"}}\n{{\"x\":1}}\n")
+        );
+        let b = d.join(format!("file-history/{id}/a@v1"));
+        assert_eq!(std::fs::read_to_string(b).unwrap(), "before");
+    }
+
+    #[test]
+    fn stripped_variables_do_not_reach_claude() {
+        let mut c = Command::new("claude");
+        c.env("FOO", "1").env("BAR", "1").env("KEEP", "1");
+        strip_env(&mut c, "FOO, BAR,,");
+        let gone: Vec<_> = c.get_envs().filter(|e| e.1.is_none()).collect();
+        assert_eq!(gone.len(), 2);
+        assert!(c.get_envs().any(|e| e.0 == "KEEP" && e.1.is_some()));
+    }
+
+    #[test]
+    fn every_claude_folder_has_its_own_count() {
+        let own = "/home/u/.claude";
+        assert_eq!(kept_name(own, own), "stats-counted.json");
+        assert_eq!(
+            kept_name("/home/u/.claude-work", own),
+            "stats-counted-home-u--claude-work.json"
+        );
+    }
+
+    #[test]
     fn noimg_drops_image_tokens() {
         assert_eq!(noimg("[image #1]  what is this?"), "what is this?");
         assert_eq!(noimg("a [image #2] b\nc"), "a  b\nc");
@@ -4444,6 +4692,7 @@ mod queue_tests {
             brx: None,
             bch: None,
             uid: HashMap::new(),
+            asked: vec![],
             rwp: None,
             rc: false,
             c0: 0.0,
@@ -4455,6 +4704,125 @@ mod queue_tests {
         }));
         a.w0 = 0.0;
         (a, cat)
+    }
+
+    fn say(a: &mut App, t: &str) {
+        a.bs.push(B::U(t.into(), String::new()));
+        let i = a.bs.len() - 1;
+        cl(&mut a.en).expect("claude runs").sent(i, t);
+    }
+
+    fn replay(a: &mut App, t: &str, u: &str) {
+        a.ev(json!({"type": "user", "message": {"role": "user", "content": t}, "uuid": u, "isReplay": true}));
+    }
+
+    fn uuids(a: &App) -> Vec<String> {
+        let l = clr(&a.en).expect("claude runs");
+        a.users()
+            .iter()
+            .map(|i| l.uid.get(i).cloned().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn prompts_typed_ahead_get_their_own_messages() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        for t in ["yes", "yes", "B [image #1]"] {
+            say(&mut a, t);
+        }
+        replay(&mut a, "/compact", "u-0");
+        replay(&mut a, "yes", "u-1");
+        assert_eq!(uuids(&a), ["u-1", "", ""]);
+        replay(&mut a, "yes", "u-2");
+        replay(&mut a, "[Image #1] B\n", "u-3");
+        assert_eq!(uuids(&a), ["u-1", "u-2", "u-3"]);
+    }
+
+    #[test]
+    fn prompts_claude_joins_share_the_last_message() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        for t in ["A", "B", "C"] {
+            say(&mut a, t);
+        }
+        replay(&mut a, "A", "u-a");
+        replay(&mut a, "B", "u-b");
+        replay(&mut a, "B\nC", "u-c");
+        assert_eq!(uuids(&a), ["u-a", "u-c", "u-c"]);
+    }
+
+    #[test]
+    fn a_loaded_chat_moves_the_prompts_already_sent() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "new");
+        a.show(
+            "0123abcd",
+            &json!({"type": "user", "uuid": "u-1", "message": {"content": "old"}}).to_string(),
+        );
+        replay(&mut a, "new", "u-2");
+        assert_eq!(uuids(&a), ["u-1", "u-2"]);
+    }
+
+    #[test]
+    fn a_resumed_chat_shows_each_prompt_and_can_rewind_it() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        let f = [
+            json!({"type": "user", "uuid": "u-1", "message": {"content": [{"type": "image", "source": {}}, {"type": "text", "text": "look [image #1]"}]}}),
+            json!({"type": "user", "uuid": "u-2", "isCompactSummary": true, "message": {"content": "This session is being continued"}}),
+            json!({"type": "attachment", "uuid": "x", "attachment": {"type": "queued_command", "commandMode": "prompt", "source_uuid": "u-3", "prompt": "more"}}),
+        ];
+        a.show("0123abcd", &f.map(|x| format!("{x}\n")).concat());
+        assert_eq!(uuids(&a), ["u-1", "u-3"]);
+    }
+
+    #[test]
+    fn a_failed_file_restore_keeps_the_conversation() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "A");
+        replay(&mut a, "A", "u-a");
+        a.lrewind(0, 0);
+        a.ev(json!({"type": "control_response", "response": {"subtype": "error", "request_id": "rwf-1", "error": "no checkpoint."}}));
+        assert_eq!(a.users(), [0]);
+        assert!(
+            matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("not restored") && t.contains("no checkpoint. "))
+        );
+    }
+
+    #[test]
+    fn a_refused_resume_with_an_odd_name_is_reported() {
+        let (mut a, _c) = fake();
+        let l = cl(&mut a.en).unwrap();
+        l.args = vec!["--resume".into(), "session\u{e9}-fix".into()];
+        l.sid = "session\u{e9}-fix".into();
+        a.ev(json!({"type": "_eof"}));
+        assert!(
+            matches!(a.bs.last(), Some(B::Sys(t)) if t.starts_with("could not resume session\u{e9},"))
+        );
+    }
+
+    #[test]
+    fn an_account_switch_spares_the_running_turn() {
+        let (mut a, _c) = fake();
+        cl(&mut a.en).unwrap().sid = "0123abcd".into();
+        for work in [true, false] {
+            a.work = work;
+            a.busy = true;
+            a.lswitch();
+            assert!(a.busy && a.work == work && a.wtq.is_none());
+        }
+    }
+
+    #[test]
+    fn a_switch_to_another_engine_ends_the_tasks() {
+        let (mut a, _c) = fake();
+        a.ev(json!({"type": "system", "subtype": "task_started", "task_id": "k1", "task_type": "local_bash", "description": "cargo build"}));
+        assert_eq!(a.tasks[0].st, 0);
+        a.switch("codex\t");
+        assert_eq!(a.tasks[0].st, 3);
     }
 
     #[test]
@@ -4520,7 +4888,7 @@ mod queue_tests {
     fn a_switch_waits_for_the_keyring_and_spares_a_new_turn() {
         let mut a = App::new();
         let (tx, rx) = std::sync::mpsc::channel();
-        a.wtq = Some((false, rx));
+        a.wtq = Some(rx);
         a.swpoll();
         assert!(a.wtq.is_some());
         a.busy = true;
@@ -4528,7 +4896,7 @@ mod queue_tests {
         a.swpoll();
         assert!(a.wtq.is_none() && !a.work && a.busy);
         let (tx, rx) = std::sync::mpsc::channel();
-        a.wtq = Some((true, rx));
+        a.wtq = Some(rx);
         tx.send(None).unwrap();
         a.swpoll();
         assert!(matches!(a.bs.last(), Some(B::Sys(m)) if m.starts_with("no work token")));

@@ -65,7 +65,7 @@ noname writes these itself. You rarely need to touch them.
 | `session-projects` | which session belongs to which project, one `<session id><tab><project>` line per session. Only the newest 2000 lines are kept. |
 | `trusted` | folders where the code editor may start language servers, one full path per line. See [editor.md](editor.md). |
 | `code.json` | the code editor's state: the open tabs, cursors and open folders for each project folder, and one `vim` flag for all folders |
-| `stats-counted.json` | the `/stats` numbers noname counted itself, up to yesterday. It only exists once `/clear` has moved sessions away. See [usage.md](usage.md#where-the-numbers-come-from). |
+| `stats-counted.json`, `stats-counted-FOLDER.json` | the `/stats` numbers noname counted itself, up to yesterday. It only exists once `/clear` has moved sessions away. See [usage.md](usage.md#where-the-numbers-come-from). |
 
 ### Folders
 
