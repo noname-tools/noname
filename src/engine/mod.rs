@@ -465,7 +465,11 @@ impl App {
             .and_then(|x| crate::bg::canon(&x))
             .filter(|k| crate::bg::exists(k));
         a.mode = crate::defmode().unwrap_or(0);
+        let resumed = e.session();
         a.en = Some(e);
+        if let Some(id) = resumed {
+            a.proj_of(&id);
+        }
         Ok(a)
     }
 
@@ -706,6 +710,7 @@ impl App {
                     n.bs = std::mem::take(&mut self.bs);
                     n.todo = std::mem::take(&mut self.todo);
                     n.proj = std::mem::take(&mut self.proj);
+                    n.noproj = self.noproj;
                     n.carry = carry_text(&kept);
                     self.adopt(n);
                     if !model.is_empty() {
@@ -760,6 +765,7 @@ impl App {
         for ev in evs {
             self.apply(ev);
         }
+        self.keep_proj();
     }
 
     /// Feeds one raw engine event through the engine and into the chat.
@@ -769,6 +775,7 @@ impl App {
         for ev in evs {
             self.apply(ev);
         }
+        self.keep_proj();
     }
 
     pub(crate) fn estop(&mut self) {
@@ -835,6 +842,7 @@ impl App {
                 if e.session().as_deref() == Some(id) {
                     self.mname = e.model();
                     self.eclear();
+                    self.proj_of(id);
                     self.toast("next message resumes that session");
                 }
             }
@@ -858,6 +866,7 @@ impl App {
         self.bs.clear();
         self.todo.clear();
         self.carry = None;
+        self.noproj = false;
         self.tc = self.t;
     }
 
@@ -1278,6 +1287,25 @@ mod tests {
         for tokens in [json!({"input": max, "output": 2}), json!({"total": max})] {
             a.feed(json!({"type": "step_finish", "part": {"tokens": tokens}}));
         }
+    }
+
+    #[test]
+    fn the_project_is_saved_and_restored_on_an_engine() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.setproj("orchard");
+        a.feed(json!({"type": "thread.started", "thread_id": "proj-thread-1"}));
+        assert_eq!(
+            crate::proj::of_session("proj-thread-1").as_deref(),
+            Some("orchard")
+        );
+        let args = vec!["-r".to_string(), "proj-thread-1".to_string()];
+        let a = App::with_engine(by_name("codex", args).unwrap()).unwrap();
+        assert_eq!(a.proj, "orchard");
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.ecmd("resume proj-thread-1");
+        assert_eq!(a.proj, "orchard");
+        a.ecmd("resume proj-thread-none");
+        assert_eq!(a.proj, "");
     }
 
     #[test]

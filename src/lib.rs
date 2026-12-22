@@ -907,6 +907,10 @@ pub struct App {
     pub stitle: String,
     /// Project this chat works on (named in the first prompt or set with `/project`), shown in the window title.
     pub proj: String,
+    /// Set by `/project off`: the chat keeps having no project.
+    noproj: bool,
+    /// The engine session the project was last saved for.
+    psid: String,
     /// Models offered by the engine.
     pub models: Vec<ModelEntry>,
     /// Clickable regions of the last frame as (row, first column, end column, target), where the target is a URL or a file path.
@@ -1257,6 +1261,8 @@ impl App {
             hooks: vec![],
             stitle: String::new(),
             proj: String::new(),
+            noproj: false,
+            psid: String::new(),
             models: MID_ALL
                 .iter()
                 .map(|(v, d)| {
@@ -1343,8 +1349,9 @@ impl App {
     /// noname window already works on it.
     pub fn setproj(&mut self, p: &str) {
         self.proj = p.to_string();
+        self.noproj = false;
         proj::announce(p);
-        proj::save_session(&self.session_id(), p);
+        proj::save_session(&self.proj_key(), p);
         let n = proj::others(p);
         if n > 0 {
             self.bs.push(B::Sys(format!(
@@ -1352,6 +1359,41 @@ impl App {
                 n,
                 if n == 1 { "" } else { "s" }
             )));
+        }
+    }
+
+    /// The session id the project is saved under, empty while there is none.
+    fn proj_key(&self) -> String {
+        match &self.en {
+            Some(e) if !self.claude() => e.session().unwrap_or_default(),
+            _ => self.session_id(),
+        }
+    }
+
+    /// Saves the project once an engine has named its session, which is after the first message.
+    pub(crate) fn keep_proj(&mut self) {
+        if self.claude() {
+            return;
+        }
+        let sid = self.proj_key();
+        if !sid.is_empty() && sid != self.psid {
+            if !self.proj.is_empty() {
+                proj::save_session(&sid, &self.proj);
+            }
+            self.psid = sid;
+        }
+    }
+
+    /// Brings back the project saved for engine session `sid`, which is now the chat's.
+    pub(crate) fn proj_of(&mut self, sid: &str) {
+        self.psid = sid.to_string();
+        self.noproj = false;
+        match proj::of_session(sid) {
+            Some(p) => self.setproj(&p),
+            None => {
+                self.proj.clear();
+                proj::announce("");
+            }
         }
     }
 
@@ -1372,8 +1414,9 @@ impl App {
             )));
         } else if a == "off" || a == "-" {
             self.proj.clear();
+            self.noproj = true;
             proj::announce("");
-            proj::save_session(&self.session_id(), "");
+            proj::save_session(&self.proj_key(), "");
             self.toast("project  off");
         } else {
             let (p, new) = proj::learn(a);
@@ -1733,7 +1776,10 @@ impl App {
         self.hist.push(s.clone());
         self.hi = None;
         self.drf = None;
+        // only the first message of a chat names its project
         if self.proj.is_empty()
+            && !self.noproj
+            && !self.bs.iter().any(|b| matches!(b, B::U(..)))
             && !s.starts_with("/project")
             && let Some(p) = proj::find(&s).or_else(|| proj::find(&self.cwd))
         {
@@ -6986,6 +7032,35 @@ mod key_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_message_names_the_project_and_off_stays_off() {
+        // the current folder names no project here, the messages do
+        std::fs::create_dir_all(sys::cfgdir()).unwrap();
+        let (name, _) = proj::learn("Quince");
+        let mut a = App::new();
+        a.bs.clear();
+        let mut say = |s: &str| {
+            a.busy = false;
+            a.inp = s.into();
+            a.submit();
+            std::mem::take(&mut a.proj)
+        };
+        assert_eq!(say("hello there"), "");
+        assert_eq!(say("now about Quince"), "");
+        let mut a = App::new();
+        a.bs.clear();
+        a.inp = "/project off".into();
+        a.submit();
+        a.inp = "about Quince".into();
+        a.submit();
+        assert_eq!(a.proj, "");
+        let mut a = App::new();
+        a.bs.clear();
+        a.inp = "about Quince".into();
+        a.submit();
+        assert_eq!(a.proj, name);
+    }
 
     #[test]
     fn noname_code_roots_a_file_outside_the_folder_at_its_own() {
