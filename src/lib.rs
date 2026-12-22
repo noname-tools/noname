@@ -11,6 +11,7 @@ mod engine;
 pub mod free;
 pub mod img;
 mod md;
+pub mod perms;
 mod phone;
 mod proj;
 #[cfg(test)]
@@ -796,6 +797,8 @@ pub struct App {
     pub rq: String,
     /// Background picker: selected row and the background to restore on Esc, if open.
     pub bp: Option<(usize, Option<&'static str>)>,
+    /// The `/permissions` window, if open.
+    pub prm: Option<perms::Panel>,
     /// Theme picker: selected theme and the theme to restore on Esc, if open.
     pub tp: Option<(usize, usize)>,
     /// Default permission picker: selected mode, if open.
@@ -1184,6 +1187,7 @@ impl App {
             opq: None,
             rq: String::new(),
             bp: None,
+            prm: None,
             tp: None,
             pp: None,
             ns: None,
@@ -1751,7 +1755,7 @@ impl App {
     }
 
     /// Whether a picker, menu or bar is open that takes the keys before a question does.
-    fn over(&self) -> bool {
+    pub fn over(&self) -> bool {
         self.fs.is_some()
             || self.rw.is_some()
             || self.pk.is_some()
@@ -1760,6 +1764,7 @@ impl App {
             || self.pp.is_some()
             || self.tp.is_some()
             || self.bp.is_some()
+            || self.prm.is_some()
             || self.rs.is_some()
     }
 
@@ -3120,6 +3125,10 @@ impl App {
 
     /// Handles pasted text: image files are attached, long text is folded into a `[pasted #N]` token, short text is typed.
     pub fn paste(&mut self, s: String) {
+        if let Some(p) = &mut self.prm {
+            p.paste(&s);
+            return;
+        }
         if self.rs.is_none() {
             self.snap((self.inp.clone(), self.cur));
             self.red.clear();
@@ -3874,6 +3883,7 @@ impl App {
             || self.pp.is_some()
             || self.tp.is_some()
             || self.bp.is_some()
+            || self.prm.is_some()
             || self.rs.is_some();
         if !menu {
             if self.busy {
@@ -3905,6 +3915,12 @@ impl App {
         }
         if self.pk.is_some() {
             self.pkkey(k);
+            return;
+        }
+        if let Some(p) = &mut self.prm {
+            if !p.key(k) {
+                self.prm = None;
+            }
             return;
         }
         if let Some((sel, det)) = self.tk {

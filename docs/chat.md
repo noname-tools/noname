@@ -129,6 +129,29 @@ The command understands a few other names:
 | auto | |
 | bypass | `bypasspermissions`, `yolo` |
 
+### Permission rules
+
+With Claude Code, `/permissions` shows the rules that decide without asking you. You can change them at any time, also while Claude works: it follows the new rule from its next step on.
+
+| List | |
+|---|---|
+| Allow | Claude does this without asking |
+| Ask | Claude always asks first, even when Allow has it too |
+| Deny | Claude never does this, whatever the other lists say |
+| Folders | other folders Claude may work in |
+
+| Key | |
+|---|---|
+| `left` / `right` | go to another list |
+| `a` | add a rule, for example `Bash(npm run *)`, `Read(~/notes/**)` or `Edit` |
+| `tab` | while you type a rule: choose for whom it is |
+| `d` twice | delete the selected rule |
+| `esc` | close |
+
+A rule is for **this project, only you** unless you choose another place with `tab`: **all projects**, or **this project, shared**, which others get too when the project is in git. noname writes the rules into Claude Code's own settings files and leaves everything else in them as it is. A rule from your organization is shown but cannot be changed.
+
+`/add-dir PATH` opens the same window with a folder filled in.
+
 ## Questions from the agent
 
 Sometimes the agent asks you a question with a few answers to choose from. A question panel shows up above the input. If it has several questions, they come one after another, with a counter like `1/3` at the top.

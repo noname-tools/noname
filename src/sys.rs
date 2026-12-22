@@ -363,6 +363,32 @@ pub fn guard(c: &mut Command) -> &mut Command {
     c.creation_flags(0x0800_0000 | 0x0000_0200)
 }
 
+/// Why something with a file or a program did not work, in plain words.
+pub(crate) fn why(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => "it does not exist".into(),
+        K::PermissionDenied => "no permission".into(),
+        K::StorageFull | K::QuotaExceeded => "the disk is full".into(),
+        K::ReadOnlyFilesystem => "the disk is read-only".into(),
+        K::IsADirectory => "it is a folder".into(),
+        K::NotADirectory => "part of the path is a file".into(),
+        K::InvalidData => "it is not text".into(),
+        _ => {
+            let m = e.to_string();
+            m.split(" (os error").next().unwrap_or(&m).to_string()
+        }
+    }
+}
+
+/// The top of the main checkout when `top` is the top of a git worktree.
+pub(crate) fn main_checkout(top: &std::path::Path) -> Option<PathBuf> {
+    // lint-allow(swallowed-error): a `.git` folder fails to read as a file, and only a worktree's `.git` file names a main checkout
+    let g = std::fs::read_to_string(top.join(".git")).ok()?;
+    let p = g.trim().strip_prefix("gitdir:")?.trim();
+    p.find("/.git/worktrees/").map(|i| PathBuf::from(&p[..i]))
+}
+
 /// The git branch of the current folder, or nothing outside of a repository.
 pub(crate) fn branch() -> String {
     guard(Command::new("git").args(["branch", "--show-current"]))

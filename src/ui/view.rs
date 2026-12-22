@@ -25,7 +25,7 @@ fn enter_text(typed: &str, m: &[(String, String)], ms: usize) -> (String, bool) 
 
 impl V for V1 {
     fn key(&mut self, k: &Ke, a: &mut App) -> bool {
-        if a.fs.is_some() {
+        if a.over() {
             return false;
         }
         let am = atm(a);

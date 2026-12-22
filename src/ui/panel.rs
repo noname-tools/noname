@@ -1,6 +1,7 @@
 //! The panel above the input: slash-command and `@` menus, the inline suggestion, and fitting the panel to its rows.
 
 use crate::*;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn dlg(a: &App) -> bool {
     a.qa.is_some() || a.ask.is_some()
@@ -669,6 +670,10 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
         }
         extra.push(Line::default());
     }
+    if let Some(p) = &a.prm {
+        perms(p, a.t, w, &mut extra);
+        extra.push(Line::default());
+    }
     if let Some((sel, _)) = a.tp {
         extra.push(Line::from(Span::styled("theme", st(L2()).bold())));
         for (j, t) in pal::all().iter().enumerate() {
@@ -761,6 +766,142 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
     extra
 }
 
+/// The `/permissions` window at tick `t`, as lines of width `w` added to `v`.
+fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>) {
+    use noname::perms::{FOLDERS, LISTS, short};
+    let cut = |s: &str, n: usize| {
+        if s.width() <= n {
+            return s.to_string();
+        }
+        let mut o = String::new();
+        for c in s.chars() {
+            if o.width() + c.to_string().width() >= n {
+                break;
+            }
+            o.push(c);
+        }
+        o + "~"
+    };
+    // what does not fit into a narrow window goes on in the next line
+    let flow = |v: &mut Vec<Line<'static>>, head: Span<'static>, parts: Vec<Span<'static>>| {
+        let mut l = Line::from(head);
+        for s in parts {
+            if l.width() + s.width() > w && l.width() > 2 {
+                v.push(std::mem::replace(&mut l, Line::from("  ")));
+            }
+            l.push_span(s);
+        }
+        v.push(l);
+    };
+    let tabs = LISTS.iter().enumerate().flat_map(|(i, l)| {
+        let c = if i == p.tab {
+            st(WH()).bold().reversed()
+        } else {
+            st(MU())
+        };
+        [Span::styled(format!(" {} ", l.0), c), Span::raw(" ")]
+    });
+    flow(
+        v,
+        Span::styled("permissions  ", st(L2()).bold()),
+        tabs.collect(),
+    );
+    let say = |c: Color, m: &str| Line::from(Span::styled(cut(&format!("  {m}"), w), st(c)));
+    v.push(say(FA(), LISTS[p.tab].2));
+    for m in &p.bad {
+        let l = wsegs(&[(format!("  {m}"), st(RD()))], w);
+        v.extend(l.into_iter().map(Line::from));
+    }
+    v.push(Line::default());
+    let folder = p.tab == FOLDERS;
+    if let Some(n) = &p.new {
+        let caret = if (t / 15).is_multiple_of(2) {
+            "▏"
+        } else {
+            " "
+        };
+        // the end of a long rule is where one types
+        let room = w.saturating_sub(14).max(4);
+        let mut end = n.text.as_str();
+        while end.width() > room {
+            end = &end[end.chars().next().map_or(0, char::len_utf8)..];
+        }
+        v.push(Line::from(vec![
+            Span::styled("› ", st(LI()).bold()),
+            Span::styled(if folder { "folder    " } else { "new rule  " }, st(MU())),
+            Span::styled(end.to_string(), st(WH()).bold()),
+            Span::styled(caret, st(LI())),
+        ]));
+        if let Some(f) = p.files.get(n.to) {
+            v.push(Line::from(vec![
+                Span::styled("  for       ", st(MU())),
+                Span::styled(cut(f.who, w.saturating_sub(12)), st(L2())),
+            ]));
+            v.push(say(FA(), &format!("          {}", short(&f.path))));
+        }
+        if !folder {
+            v.push(say(
+                FA(),
+                "like  Bash(npm run *)  Read(~/notes/**)  WebFetch(domain:docs.rs)  Edit",
+            ));
+        }
+    } else {
+        let rows = &p.rules[p.tab];
+        let on = |j| Span::styled(if j == p.sel { "› " } else { "  " }, st(LI()).bold());
+        let hot = |j, c| if j == p.sel { st(WH()).bold() } else { st(c) };
+        let lo = p
+            .sel
+            .saturating_sub(8)
+            .min((rows.len() + 1).saturating_sub(9));
+        if lo == 0 {
+            let what = if folder {
+                "add a folder…"
+            } else {
+                "add a rule…"
+            };
+            v.push(Line::from(vec![on(0), Span::styled(what, hot(0, MU()))]));
+        }
+        let cw = rows.iter().map(|r| r.0.width()).max().unwrap_or(0);
+        let cw = cw.min(w.saturating_sub(28).max(12));
+        for (j, (r, i)) in (1..).zip(rows).skip(lo.max(1) - 1).take(9) {
+            let who = p.files.get(*i).map_or("", |f| f.who);
+            let r = cut(r, cw);
+            let gap = " ".repeat(cw - r.width() + 2);
+            v.push(Line::from(vec![
+                on(j),
+                Span::styled(r + &gap, hot(j, FG())),
+                Span::styled(cut(who, w.saturating_sub(cw + 4)), st(FA())),
+            ]));
+        }
+    }
+    match (&p.note, p.rule().filter(|_| p.new.is_none())) {
+        (Some((ok, m)), _) => {
+            let c = if *ok { GR() } else { RD() };
+            let l = wsegs(&[(format!("  {m}"), st(c))], w);
+            v.extend(l.into_iter().map(Line::from));
+        }
+        (None, Some((r, _))) if p.del => {
+            v.push(say(PK(), &format!("press d again to delete  {r}")));
+        }
+        (None, Some((_, i))) => {
+            let f = p.files.get(*i).map(|f| short(&f.path)).unwrap_or_default();
+            v.push(say(FA(), &format!("in {f}")));
+        }
+        _ => {}
+    }
+    let keys = if p.new.is_some() {
+        "enter save  ·  tab for whom  ·  esc back"
+    } else {
+        "←/→ list  ·  ↑↓ select  ·  a add  ·  d delete  ·  esc close"
+    };
+    let parts = keys.split_inclusive("  ·  ");
+    flow(
+        v,
+        Span::raw("  "),
+        parts.map(|s| Span::styled(s, st(FA()))).collect(),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +923,13 @@ mod tests {
             "default permission" => a.pp = Some(1),
             "theme" => a.tp = Some((1, 0)),
             "background" => a.bp = Some((1, None)),
+            "permissions" => {
+                let d = std::path::Path::new("/nowhere");
+                let mut p = noname::perms::Panel::open(0, d, d);
+                p.rules[0] = vec![("Bash(npm run a-long-name-of-a-script *)".into(), 0); 30];
+                p.sel = 20;
+                a.prm = Some(p);
+            }
             _ => {
                 a.rs = Some((
                     vec![("id".into(), "an older session".into(), "2h".into())],
@@ -792,11 +940,12 @@ mod tests {
         a
     }
 
-    const PICKERS: [&str; 5] = [
+    const PICKERS: [&str; 6] = [
         "rewind",
         "default permission",
         "theme",
         "background",
+        "permissions",
         "resume",
     ];
 
@@ -835,12 +984,45 @@ mod tests {
                 let mut a = open(which);
                 let s = screen(&a, w, h);
                 (a.rw, a.pp, a.tp, a.bp, a.rs) = (None, None, None, None, None);
+                a.prm = None;
                 // the input has the same marker, so the picker has to add one to it
                 let marks = |s: &str| s.matches("› ").count();
                 assert_eq!(
                     marks(&s),
                     marks(&screen(&a, w, h)) + 1,
                     "{which} at {w}x{h}:\n{s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_permissions_window_fits_any_width() {
+        let d = std::path::Path::new("/nowhere");
+        for w in 18..=130 {
+            for (tab, r) in [(0, "Bash(npm run *)"), (2, "Read(~/資料/報告書/最終版/**)")] {
+                let mut p = noname::perms::Panel::open(tab, d, d);
+                p.rules[tab] = vec![(r.into(), 0), ("Edit".into(), 1)];
+                p.sel = 1;
+                let mut v = vec![];
+                perms(&p, 0, w, &mut v);
+                let t = text(&v);
+                for l in &t {
+                    assert!(l.trim_end().width() <= w, "{w}: {l:?}");
+                }
+                let t = t.join(" ");
+                for x in ["Allow", "Ask", "Deny", "Folders", "esc close"] {
+                    assert!(t.contains(x), "{x} at {w}: {t}");
+                }
+                p.new = Some(noname::perms::New {
+                    text: r.repeat(6),
+                    to: 0,
+                });
+                v.clear();
+                perms(&p, 0, w, &mut v);
+                assert!(
+                    v.iter().all(|l| l.to_string().trim_end().width() <= w),
+                    "{w}"
                 );
             }
         }

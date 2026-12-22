@@ -301,6 +301,27 @@ mod tests {
     }
 
     #[test]
+    fn an_open_window_gets_tab_and_right() {
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+            sh: Sheet::default(),
+        };
+        let d = std::path::Path::new("/nowhere");
+        for k in [K::Tab, K::Right] {
+            let mut a = App::new();
+            a.prm = Some(noname::perms::Panel::open(0, d, d));
+            a.sug = Some("a suggestion".into());
+            assert!(!v.key(&Ke::new(k, M::NONE), &mut a), "{k:?}");
+            a.key(Ke::new(k, M::NONE));
+            assert_eq!(a.prm.as_ref().map(|p| p.tab), Some(1), "{k:?}");
+            assert_eq!(a.inp, "");
+        }
+    }
+
+    #[test]
     fn esc_closes_the_slash_menu_without_stopping_the_turn() {
         let mut v = V1 {
             db: [0.0; 3],

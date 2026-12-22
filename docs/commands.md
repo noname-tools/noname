@@ -39,6 +39,8 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/remote-control`, `/rc` | Turns remote control on or off, so you can continue this session from claude.ai or the Claude app. `/rc on` and `/rc off` set it, no argument toggles it. | Claude Code |
 | `/profile` | Opens a picker for the Claude config folder: the default `~/.claude` or any `~/.claude-NAME`. Only before the first message. | Claude Code |
 | `/profile NAME` | Switches to `~/.claude-NAME` for this run and creates it if needed. `/profile default` goes back to `~/.claude`. Names use letters, digits, `-` and `_`. Only before the first message. | Claude Code |
+| `/permissions` | Opens a window with Claude Code's rules: what it may do without asking, what it always asks, what it never does, and which other folders it may work in. See [chat.md](chat.md#permission-rules). | Claude Code |
+| `/add-dir PATH` | Lets Claude work in another folder too. Opens the same window with the folder filled in. | Claude Code |
 | `/clear-folder PATH` | Sets the folder that `/clear` moves session files to. Give a full path, `~/` works. | Claude Code |
 | `/codemode` | Turns Claude Code's Code Mode on or off for this run. `/codemode on` and `/codemode off` set it, no argument toggles it. Linux and macOS only. | Claude Code |
 | `/quit`, `/exit` | Closes noname. | All |
@@ -57,14 +59,12 @@ Some commands only work in interactive Claude Code. For these, noname opens Clau
 |---|---|
 | `/login` | sign in or switch Anthropic accounts |
 | `/logout` | sign out from your Anthropic account |
-| `/add-dir` | add a working directory |
 | `/branch` | branch the conversation at this point |
 | `/export` | export the conversation to a file or the clipboard |
 | `/hooks` | manage hook configurations |
 | `/ide` | manage IDE integrations |
 | `/keybindings` | edit Claude Code keybindings |
 | `/memory` | edit Claude memory files |
-| `/permissions` | manage allow and deny tool permission rules |
 | `/plugin` | manage Claude Code plugins |
 | `/privacy-settings` | view and update privacy settings |
 | `/release-notes` | view Claude Code release notes |
