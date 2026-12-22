@@ -44,6 +44,7 @@ pub type RewindItem = (String, String, String);
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -631,6 +632,16 @@ pub enum B {
     Rc(String, u64),
 }
 
+/// The last search of the find bar.
+struct Found {
+    q: String,
+    /// The text searched, as `App::btv`.
+    v: u64,
+    at: Instant,
+    took: Duration,
+    hits: Rc<Vec<(usize, usize, usize)>>,
+}
+
 enum Sp {
     Th(String),
     Tx(String),
@@ -693,6 +704,8 @@ pub struct App {
     pub cwd: String,
     /// Git branch of the working directory (empty when there is none).
     pub br: String,
+    /// The branch while git looks it up in the background.
+    brq: Option<std::sync::mpsc::Receiver<String>>,
     /// The `/btw` side question being shown, if any.
     pub btw: Option<Btw>,
     /// Todo list as (status, text); status 0 is pending, 1 in progress, 2 done.
@@ -770,8 +783,8 @@ pub struct App {
     pub ms: usize,
     /// Resume picker: the session list and the selected row, if open.
     pub rs: Option<(Vec<RewindItem>, usize)>,
-    /// The session list the open resume picker waits for, read in the background.
-    pub rsq: Option<std::sync::mpsc::Receiver<Result<Vec<RewindItem>, String>>>,
+    /// The sessions still coming in for the open resume picker, read in the background; `None` ends them.
+    pub rsq: Option<std::sync::mpsc::Receiver<Result<Option<RewindItem>, String>>>,
     /// Filter text typed in the resume picker.
     pub rq: String,
     /// Background picker: selected row and the background to restore on Esc, if open.
@@ -892,8 +905,16 @@ pub struct App {
     pub csel: Option<((usize, u16), (usize, u16))>,
     /// Chat text geometry of the last frame as (top row, visible lines, first visible line, left column).
     pub cg: Cell<(u16, usize, usize, u16)>,
-    /// Plain text of every chat line of the last frame, for selecting and finding text.
-    pub btx: std::cell::RefCell<Vec<String>>,
+    /// Plain text of every chat line drawn so far, for selecting and finding text.
+    pub btx: std::cell::RefCell<VecDeque<String>>,
+    /// Number of the first line in `btx`. Older lines come in above it later and lower it, so the
+    /// numbers of the lines already there stay.
+    pub org: Cell<usize>,
+    /// Goes up whenever a line in `btx` changes.
+    pub btv: Cell<u64>,
+    /// Whether older messages are still to be drawn.
+    pub prep: Cell<bool>,
+    fc: std::cell::RefCell<Option<Found>>,
     /// Last mouse position as (column, row).
     pub my: (u16, u16),
     /// Last left click as (time, column, row, click count), to detect double and triple clicks.
@@ -1148,6 +1169,7 @@ impl App {
             ms: 0,
             rs: None,
             rsq: None,
+            brq: None,
             rwq: None,
             imq: vec![],
             rq: String::new(),
@@ -1227,7 +1249,11 @@ impl App {
             txt: std::cell::RefCell::new(None),
             csel: None,
             cg: Cell::new((0, 0, 0, 0)),
-            btx: std::cell::RefCell::new(vec![]),
+            btx: Default::default(),
+            org: Cell::new(0),
+            btv: Cell::new(0),
+            prep: Cell::new(false),
+            fc: Default::default(),
             my: (0, 0),
             lc: (Instant::now(), u16::MAX, u16::MAX, 0),
             tf: false,
@@ -1245,6 +1271,10 @@ impl App {
         keep!(frr, frv, frat, clr, clv, clat);
         #[cfg(feature = "voice")]
         keep!(vrec, vjob);
+        if n.brq.is_some() {
+            // the old branch stands until the new one is known
+            keep!(br);
+        }
         *self = n;
     }
 
@@ -1343,6 +1373,11 @@ impl App {
         self.frpoll();
         self.clpoll();
         self.rspoll();
+        if let Some(Ok(b)) = self.brq.as_ref().map(|r| r.try_recv()) {
+            self.br = b;
+            self.brq = None;
+        }
+        self.lpoll();
         self.rwpoll();
         self.impoll();
         self.swpoll();
@@ -2642,7 +2677,7 @@ impl App {
     /// Start and end (line, column) of the word at chat position `p`.
     pub fn word(&self, p: (usize, u16)) -> Option<((usize, u16), (usize, u16))> {
         let bt = self.btx.borrow();
-        let l = bt.get(p.0)?;
+        let l = bt.get(p.0.checked_sub(self.org.get())?)?;
         let mut cs: Vec<(u16, u16, char)> = vec![];
         let mut x = 0u16;
         for c in l.chars() {
@@ -2695,14 +2730,18 @@ impl App {
         let (p0, p1) = if a <= b { (a, b) } else { (b, a) };
         let bt = self.btx.borrow();
         let mut ls = vec![];
-        for i in p0.0..=p1.0.min(bt.len().saturating_sub(1)) {
+        let org = self.org.get();
+        for (i, t) in (org..).zip(bt.iter()) {
+            if i < p0.0 || i > p1.0 {
+                continue;
+            }
             let (xa, xb) = (
                 if i == p0.0 { p0.1 } else { 0 },
                 if i == p1.0 { p1.1 } else { u16::MAX },
             );
             let mut l = String::new();
             let mut x = 0u16;
-            for c in bt[i].chars() {
+            for c in t.chars() {
                 let w = c.width().unwrap_or(0) as u16;
                 if x >= xa && x <= xb {
                     l.push(c);
@@ -3179,13 +3218,26 @@ impl App {
         )
     }
 
-    /// Opens the resume picker at once and fills it when `list`, run in the background, is done.
-    pub(crate) fn rsopen(
+    /// Opens the resume picker at once and fills it with what `list`, run in the background, comes up with.
+    pub(crate) fn rsopen<I: IntoIterator<Item = RewindItem>>(
         &mut self,
-        list: impl FnOnce() -> Result<Vec<RewindItem>, String> + Send + 'static,
+        list: impl FnOnce() -> Result<I, String> + Send + 'static,
     ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let end = list().map(|v| {
+                for x in v {
+                    // the picker was closed
+                    if tx.send(Ok(Some(x))).is_err() {
+                        break;
+                    }
+                }
+                None
+            });
+            let _ = tx.send(end);
+        });
         self.rs = Some((vec![], 0));
-        self.rsq = Some(job(list));
+        self.rsq = Some(rx);
     }
 
     /// Puts the session list into the resume picker once it is in; closing the picker drops it.
@@ -3195,23 +3247,30 @@ impl App {
             self.rsq = None;
             return;
         }
-        let why = match r.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Ok(Ok(v)) if !v.is_empty() => {
-                self.rs = Some((v, 0));
-                self.rsq = None;
-                return;
-            }
-            Ok(Ok(_)) => "no sessions here".to_string(),
-            Ok(Err(m)) => m,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                "the sessions could not be listed".to_string()
+        let mut new = vec![];
+        let end = loop {
+            match r.try_recv() {
+                Ok(Ok(Some(x))) => new.push(x),
+                Ok(Ok(None)) => break Some(None),
+                Ok(Err(m)) => break Some(Some(m)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break Some(Some("the sessions could not be listed".to_string()));
+                }
             }
         };
+        let Some((v, _)) = &mut self.rs else { return };
+        v.append(&mut new);
+        let Some(why) = end else { return };
+        let none = v.is_empty();
         self.rsq = None;
-        self.rs = None;
-        self.rq.clear();
-        self.toast(why);
+        if none {
+            self.rs = None;
+            self.rq.clear();
+        }
+        if let Some(m) = why.or_else(|| none.then(|| "no sessions here".into())) {
+            self.toast(m);
+        }
     }
 
     /// Resume picker rows that match the filter in `rq`.
@@ -3310,10 +3369,14 @@ impl App {
         match got {
             _ if !same => {}
             Ok(sid) => {
+                self.keepinp();
+                if self.claude() {
+                    self.rcut(i, sid.unwrap_or_default());
+                    return;
+                }
                 if let Some(e) = &mut self.en {
                     e.rewound(sid);
                 }
-                self.keepinp();
                 self.rwcut(i, mode);
             }
             Err(m) => self.toast(format!("rewind failed: {m}")),
@@ -3495,17 +3558,49 @@ impl App {
         self.toast(format!("copied {} lines", x.lines().count()));
     }
 
-    /// Matches of the find bar in the chat text as (line, column, width).
-    pub fn fhits(&self) -> Vec<(usize, usize, usize)> {
+    /// Matches of the find bar in the chat text as (line, column, width). A long chat takes a while to
+    /// search, so the matches stay until the text changes, and then for a few times as long as that took.
+    pub fn fhits(&self) -> Rc<Vec<(usize, usize, usize)>> {
         let Some((q, _)) = &self.fs else {
-            return vec![];
+            return Rc::default();
         };
+        let v = self.btv.get();
+        let mut c = self.fc.borrow_mut();
+        if let Some(f) = c.as_ref()
+            && f.q == *q
+            && (f.v == v || f.at.elapsed() < f.took * 8)
+        {
+            return Rc::clone(&f.hits);
+        }
+        let t0 = Instant::now();
+        let hits = Rc::new(self.find(q));
+        *c = Some(Found {
+            q: q.clone(),
+            v,
+            at: Instant::now(),
+            took: t0.elapsed(),
+            hits: Rc::clone(&hits),
+        });
+        hits
+    }
+
+    fn find(&self, q: &str) -> Vec<(usize, usize, usize)> {
         let q: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
         if q.is_empty() {
             return vec![];
         }
+        let raw: String = q.iter().collect();
         let mut o = vec![];
-        for (i, l) in self.btx.borrow().iter().enumerate() {
+        for (i, l) in (self.org.get()..).zip(self.btx.borrow().iter()) {
+            // most lines are plain text without a match
+            if l.is_ascii()
+                && !l
+                    .as_bytes()
+                    .windows(raw.len())
+                    .any(|w| w.eq_ignore_ascii_case(raw.as_bytes()))
+            {
+                continue;
+            }
             let cs: Vec<char> = l.chars().collect();
             let (lc, om): (Vec<char>, Vec<usize>) = cs
                 .iter()
@@ -3555,7 +3650,7 @@ impl App {
             _ => ((*ix as i32 + d).rem_euclid(n)) as usize,
         };
         let l = h[*ix].0;
-        self.showline(l, /* top = */ false);
+        self.showline(l.saturating_sub(self.org.get()), /* top = */ false);
     }
 
     fn fskey(&mut self, k: KeyEvent) {
@@ -3857,7 +3952,7 @@ impl App {
                     self.rq.push(c);
                     *sel = 0
                 }
-                KeyCode::Enter if self.rsq.is_some() => {}
+                KeyCode::Enter if self.rsq.is_some() && hits.is_empty() => {}
                 KeyCode::Enter => {
                     let id = hits.get(*sel).map(|x| x.0.clone());
                     self.rs = None;
@@ -3882,6 +3977,8 @@ impl App {
                     self.btw = None
                 } else if self.busy {
                     self.stop()
+                } else if self.loading().is_some() {
+                    self.lskip()
                 } else if !self.inp.is_empty() {
                     self.clearinp()
                 } else if dbl && !self.users().is_empty() {
@@ -4247,6 +4344,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     let r = lp(&mut term, &mut v);
     restore()?;
     sys::opacity_back();
+    claude::buried();
     match r {
         Err(e) => {
             warn(format_args!("noname: {e}"));
@@ -4261,7 +4359,24 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     }
 }
 
-/// Runs the UI; returns the arguments that resume the session (empty when there is none) so they can be shown after exit.
+/// Empties the screen, which may have another size now, so the next frame draws all of it. `Terminal` can do
+/// both, but first asks the terminal where its cursor is and waits up to two seconds for the answer.
+fn blank(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    let area = Rect::from((ratatui::layout::Position::ORIGIN, term.size()?));
+    // the frame that follows ends the update, so nobody sees the empty screen
+    execute!(
+        io::stdout(),
+        ratatui::crossterm::terminal::BeginSynchronizedUpdate,
+        ratatui::crossterm::terminal::Clear(ratatui::crossterm::terminal::ClearType::All)
+    )?;
+    let viewport = ratatui::Viewport::Fixed(area);
+    *term = Terminal::with_options(
+        CrosstermBackend::new(io::stdout()),
+        ratatui::TerminalOptions { viewport },
+    )?;
+    Ok(())
+}
+
 struct Fx(u64);
 
 impl std::hash::Hasher for Fx {
@@ -4323,6 +4438,7 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
     Ok(o)
 }
 
+/// Runs the UI; returns the arguments that resume the session (empty when there is none) so they can be shown after exit.
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
@@ -4407,9 +4523,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     let mut shape = None;
     while !a.quit {
         a.cp.set(None);
-        term.autoresize()?;
-        if std::mem::take(&mut rz) {
-            term.clear()?;
+        if std::mem::take(&mut rz) || term.size()? != term.get_frame().area().as_size() {
+            blank(term)?;
             pv = None;
         }
         if a.cv {
@@ -4498,15 +4613,19 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             if let Some(t) = editor(&a.inp) {
                 a.setinp(t.trim_end_matches('\n').to_string());
             }
-            term.clear()?;
+            blank(term)?;
             pv = None;
         }
         if let Some(c) = a.ext.take()
             && let Some(args) = a.lhandoff(&c, claude::trusted())
         {
-            let r = handoff(|| claude::interactive(&c, &args));
+            let r = handoff(|| {
+                // both work on the same session file
+                claude::buried();
+                claude::interactive(&c, &args)
+            });
             a.lback(&c, r);
-            term.clear()?;
+            blank(term)?;
             pv = None;
         }
         if sys::ctrlc() {
@@ -6669,14 +6788,14 @@ mod fix_tests {
     #[test]
     fn find_folds_case_like_the_query() {
         let a = App::new();
-        *a.btx.borrow_mut() = vec!["xİy İ".into(), "ABC abc".into()];
+        *a.btx.borrow_mut() = ["xİy İ".into(), "ABC abc".into()].into();
         let mut a = a;
         a.fs = Some(("İ".into(), 0));
-        assert_eq!(a.fhits(), vec![(0, 1, 1), (0, 4, 1)]);
+        assert_eq!(*a.fhits(), vec![(0, 1, 1), (0, 4, 1)]);
         a.fs = Some(("y".into(), 0));
-        assert_eq!(a.fhits(), vec![(0, 2, 1)]);
+        assert_eq!(*a.fhits(), vec![(0, 2, 1)]);
         a.fs = Some(("bc".into(), 0));
-        assert_eq!(a.fhits(), vec![(1, 1, 2), (1, 5, 2)]);
+        assert_eq!(*a.fhits(), vec![(1, 1, 2), (1, 5, 2)]);
     }
 
     #[test]
@@ -6863,6 +6982,16 @@ mod fix_tests {
         tx.send(()).unwrap();
         tick_until(&mut a, |a| a.rsq.is_none());
         assert_eq!(a.rhits().len(), 1);
+        // the first ones can be picked before the last ones are read
+        let (tx, rx) = std::sync::mpsc::channel::<RewindItem>();
+        a.rsopen(move || Ok(rx));
+        tx.send(("id".into(), "title".into(), String::new()))
+            .unwrap();
+        tick_until(&mut a, |a| a.rhits().len() == 1);
+        assert!(a.rsq.is_some());
+        drop(tx);
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert!(a.rs.is_some());
         a.rsopen(|| Ok(vec![]));
         tick_until(&mut a, |a| a.rsq.is_none());
         assert!(a.rs.is_none(), "an empty list closes the picker");

@@ -1,8 +1,10 @@
 //! Platform glue: home folder, binary lookup, process tracking and cleanup, clipboard access and
 //! local time, with one implementation per operating system.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 /// Writes `b` to a new file `name` in the temp folder that only this user can read (the
 /// shared /tmp would make it 0644). A file of that name that is in the way is removed first;
@@ -359,6 +361,83 @@ pub fn guard(c: &mut Command) -> &mut Command {
 pub fn guard(c: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;
     c.creation_flags(0x0800_0000 | 0x0000_0200)
+}
+
+/// The git branch of the current folder, or nothing outside of a repository.
+pub(crate) fn branch() -> String {
+    guard(Command::new("git").args(["branch", "--show-current"]))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        // no git, no branch to show
+        .unwrap_or_default()
+}
+
+/// How long a child may leave what waits in its stdin before that counts as not reading.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+/// The stdin of a child, written on a thread: a child that does not read must never hold up the window.
+/// It closes once this is dropped and everything written has gone out.
+pub(crate) struct Pipe {
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Since when the child has not taken the next piece.
+    since: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl Pipe {
+    pub(crate) fn new(mut w: impl Write + Send + 'static) -> Pipe {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let since = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let at = since.clone();
+        std::thread::spawn(move || {
+            let mark = |t| {
+                if let Ok(mut a) = at.lock() {
+                    *a = t;
+                }
+            };
+            for b in rx {
+                for p in b.chunks(4096) {
+                    mark(Some(Instant::now()));
+                    // the next write reports that the child is gone
+                    if w.write_all(p).is_err() {
+                        return mark(None);
+                    }
+                }
+                if w.flush().is_err() {
+                    return mark(None);
+                }
+                mark(None);
+            }
+        });
+        Pipe { tx, since }
+    }
+
+    /// A pipe to a child that has not read for a while.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hung() -> Pipe {
+        let p = Pipe::new(std::io::sink());
+        *p.since.lock().expect("nobody panicked") = Instant::now().checked_sub(PATIENCE * 2);
+        p
+    }
+
+    /// Whether the child has read nothing of what waits for it for a while.
+    pub(crate) fn stuck(&self) -> bool {
+        self.since
+            .lock()
+            .is_ok_and(|t| t.is_some_and(|t| t.elapsed() > PATIENCE))
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self.tx.send(b.to_vec()) {
+            Ok(()) => Ok(b.len()),
+            Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Runs `c` to its end without input or output and returns whether it succeeded. It ends early when noname quits.

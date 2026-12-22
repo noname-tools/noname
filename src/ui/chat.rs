@@ -18,10 +18,33 @@ impl Seen {
     }
 }
 
+/// The lines that were on screen in the last frame while the view is scrolled up.
+struct Was {
+    from: usize,
+    text: Vec<String>,
+    /// Number after the last line of the chat.
+    end: usize,
+}
+
+impl Was {
+    fn of(a: &App) -> Was {
+        let (_, n, from, _) = a.cg.get();
+        let (org, bt) = (a.org.get(), a.btx.borrow());
+        let n = if a.scr.get() > 0 { n } else { 0 };
+        let at = from.saturating_sub(org);
+        Was {
+            from,
+            text: bt.iter().skip(at).take(n).cloned().collect(),
+            end: org + bt.len(),
+        }
+    }
+}
+
 impl V1 {
     /// Draws the conversation, or the logo while there is none.
     pub(super) fn draw_chat(&mut self, f: &mut Frame, a: &App, g: &Geo) {
-        if a.bs.is_empty() {
+        if a.bs.is_empty() && a.loading().is_none() {
+            self.sh.clear(a);
             a.cg.set((0, 0, 0, 0));
             if g.mid {
                 draw_logo_empty(f, a, g);
@@ -29,9 +52,10 @@ impl V1 {
             return;
         }
         let bh = g.bh as usize;
-        let bl = body(a, g.w);
-        let nb = bl.len();
-        self.hold(a, &bl, nb.saturating_sub(bh));
+        let was = Was::of(a);
+        self.sh.update(a, g.w, a.scr.get().saturating_add(bh));
+        let nb = self.sh.len();
+        self.hold(a, &was, nb.saturating_sub(bh));
         let mut scr = self.scroll(a, nb.saturating_sub(bh));
         // links of the visible lines, found with a margin so a wrapped link that
         // starts above or ends below the screen still opens whole
@@ -40,17 +64,21 @@ impl V1 {
         } else {
             (nb - bh - scr.min(nb - bh), bh)
         };
-        let wl = links(&bl, v0.saturating_sub(16), (v0 + vn + 16).min(nb), g.w);
+        let from = v0.saturating_sub(16);
+        let mut ls = self.sh.lines(a, from..(v0 + vn + 16).min(nb));
+        let mut wl = links(&ls, 0, ls.len(), g.w);
+        wl.iter_mut().for_each(|l| l.0 += from);
         a.bv.set((nb, bh));
-        sync_text(&mut a.btx.borrow_mut(), &bl);
-        let ls = tail(bl, bh, &mut scr);
+        scr = scr.min(nb.saturating_sub(bh));
+        ls.drain(..v0 - from);
+        ls.truncate(vn);
         let pad_top = (bh - ls.len()) as u16;
         let seen = Seen {
             y0: g.top + pad_top,
             s0: nb.saturating_sub(ls.len() + scr),
             n: ls.len(),
         };
-        a.cg.set((seen.y0, seen.n, seen.s0, g.x0));
+        a.cg.set((seen.y0, seen.n, a.org.get() + seen.s0, g.x0));
         let ul = set_links(a, g.x0, &seen, wl);
         f.render_widget(Paragraph::new(ls), g.col(seen.y0, g.bh - pad_top));
         let buf = f.buffer_mut();
@@ -70,6 +98,12 @@ impl V1 {
             );
         }
         draw_unseen(f, g, &seen);
+        if scr > 0 && a.prep.get() {
+            f.render_widget(
+                Paragraph::new(Span::styled("  ↑ older messages follow…", st(FA()))),
+                g.col(g.top - 1, 1),
+            );
+        }
         if g.mid {
             draw_logo_behind(f, g);
         }
@@ -78,18 +112,19 @@ impl V1 {
     /// Keeps a view that is scrolled up on its lines when the text below them grows or shrinks:
     /// the scroll position counts from the bottom, so it takes on the difference. When the lines
     /// themselves moved (a new width, details shown or hidden) it stays as it is.
-    fn hold(&mut self, a: &App, bl: &[Line], mx: usize) {
-        let up = a.scr.get();
-        let (_, n, s0, _) = a.cg.get();
-        let bt = a.btx.borrow();
-        let same = (s0..s0 + n)
-            .filter(|&i| matches!((bl.get(i), bt.get(i)), (Some(l), Some(t)) if reads(l, t)))
+    fn hold(&mut self, a: &App, was: &Was, mx: usize) {
+        // further up than the chat goes is its top
+        let up = a.scr.get().min(a.smax.get());
+        let (org, bt) = (a.org.get(), a.btx.borrow());
+        let same = (was.from..)
+            .zip(&was.text)
+            .filter(|(i, t)| i.checked_sub(org).and_then(|i| bt.get(i)) == Some(t))
             .count();
         // a tool that runs in view changes its line on every frame, so most lines have to do
-        if up == 0 || same * 2 <= n {
+        if up == 0 || same * 2 <= was.text.len() {
             return;
         }
-        let to = (up + bl.len()).saturating_sub(bt.len()).max(1).min(mx);
+        let to = (up + org + bt.len()).saturating_sub(was.end).max(1).min(mx);
         self.sf += to as f32 - up as f32;
         a.scr.set(to);
     }
@@ -174,8 +209,9 @@ fn mark_hits(buf: &mut Buffer, a: &App, g: &Geo, seen: &Seen) {
         return;
     };
     let x0 = g.x0;
-    for (j, (i, x, hw)) in a.fhits().into_iter().enumerate() {
-        let Some(y) = seen.row(i) else {
+    let org = a.org.get();
+    for (j, &(i, x, hw)) in a.fhits().iter().enumerate() {
+        let Some(y) = i.checked_sub(org).and_then(|i| seen.row(i)) else {
             continue;
         };
         for xx in x0 + x as u16..(x0 + (x + hw) as u16).min(x0 + g.w as u16) {
@@ -202,6 +238,7 @@ mod tests {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         }
     }
 

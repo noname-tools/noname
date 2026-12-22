@@ -712,7 +712,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             hd,
             vec![Span::styled(
                 if a.rsq.is_some() {
-                    "reading sessions...".to_string()
+                    format!("reading sessions...  {}", all.len())
                 } else {
                     format!("{}/{}", v.len(), all.len())
                 },
@@ -739,7 +739,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 Span::styled(meta.clone(), st(if on { MU() } else { FA() })),
             ]));
         }
-        if v.is_empty() {
+        if v.is_empty() && a.rsq.is_none() {
             extra.push(Line::from(Span::styled("  no match", st(FA()))));
         }
         extra.push(Line::default());
@@ -821,6 +821,7 @@ mod tests {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         };
         t.draw(|f| v.draw(f, a))
             .expect("the test backend cannot fail");

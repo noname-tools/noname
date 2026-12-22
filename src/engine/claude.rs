@@ -2,9 +2,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::Receiver;
 use std::thread;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -12,7 +15,9 @@ use crate::engine::{Engine, Ev, Prompt, Reply, one};
 use crate::*;
 
 pub(crate) struct Lv {
-    inp: ChildStdin,
+    inp: crate::sys::Pipe,
+    /// Whether the user was told that Claude does not take its input.
+    deaf: bool,
     rx: Receiver<Value>,
     ch: Child,
     rid: u64,
@@ -24,6 +29,8 @@ pub(crate) struct Lv {
     dead: bool,
     ld: String,
     lb: usize,
+    /// The older messages of a resumed session while a thread reads them.
+    load: Option<Load>,
     sid: String,
     args: Vec<String>,
     brx: Option<Receiver<Value>>,
@@ -45,6 +52,23 @@ pub(crate) struct Lv {
     cs: Option<crate::cm::Sess>,
     #[cfg_attr(windows, allow(dead_code))]
     cre: bool,
+}
+
+/// A transcript a thread reads. The thread gives up once this is dropped.
+struct Load {
+    sid: String,
+    rx: Receiver<io::Result<Old>>,
+    /// How much of the file is read, in percent.
+    pct: Arc<AtomicU8>,
+    t0: Instant,
+}
+
+/// The older messages of a session: chat blocks, the id of the message in each prompt's block, and the todo list.
+#[derive(Default)]
+struct Old {
+    bs: Vec<B>,
+    uid: HashMap<usize, String>,
+    todo: Vec<(u8, String)>,
 }
 
 /// A raw event from one of Claude's sources, handed to [`App::claude_ev`].
@@ -168,6 +192,11 @@ impl Engine for Lv {
     }
 
     fn stop(&mut self) -> bool {
+        if self.inp.stuck() {
+            // it would not read the interrupt either
+            bury(&mut self.ch, || ());
+            return true;
+        }
         #[cfg(unix)]
         let code = self.cs.as_mut().map(|c| c.int()).is_some();
         #[cfg(not(unix))]
@@ -394,9 +423,8 @@ impl Lv {
 
     /// Writes one line to Claude's stdin.
     fn send(&mut self, v: &Value) {
-        let _ = writeln!(self.inp, "{v}");
         // lint-allow(drop-call-result): a dead claude is noticed through its closed output, not here
-        let _ = self.inp.flush();
+        let _ = self.inp.write_all(format!("{v}\n").as_bytes());
     }
 
     /// Sends control request `req`, with an id that starts with `tag`.
@@ -929,11 +957,17 @@ pub(crate) fn guard_pub(c: &mut Command) {
 
 #[cfg(unix)]
 fn zomb(c: &mut Child) -> Option<bool> {
+    ended(c.id() as i32)
+}
+
+/// Whether child `id` has ended, or nothing when it was waited for already.
+#[cfg(unix)]
+fn ended(id: i32) -> Option<bool> {
     let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let r = unsafe {
         libc::waitid(
             libc::P_PID,
-            c.id() as libc::id_t,
+            id as libc::id_t,
             &mut si,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         )
@@ -976,15 +1010,82 @@ fn reap(c: &mut Child) {
     let _ = c.wait();
 }
 
+/// How many children [`bury`] is still ending.
+static GRAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// One child in [`GRAVES`], until this is dropped.
+struct Grave;
+
+impl Grave {
+    fn new() -> Grave {
+        *GRAVES.0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        Grave
+    }
+}
+
+impl Drop for Grave {
+    fn drop(&mut self) {
+        *GRAVES.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        GRAVES.1.notify_all();
+    }
+}
+
+/// Ends `c` like [`reap_pub`] and then runs `after`, on a thread: a child that does not listen takes a
+/// second to end, and the window must not wait for it.
+pub(crate) fn bury(c: &mut Child, after: impl FnOnce() + Send + 'static) {
+    let id = c.id() as i32;
+    #[cfg(unix)]
+    if ended(id).is_none() {
+        untrack_pid(id);
+        return after();
+    }
+    let g = Grave::new();
+    thread::spawn(move || {
+        let _g = g;
+        #[cfg(unix)]
+        {
+            if ended(id) == Some(false) {
+                crate::sys::term(id);
+            }
+            for _ in 0..100 {
+                if ended(id) != Some(false) {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        crate::sys::kill(id);
+        untrack_pid(id);
+        #[cfg(unix)]
+        // SAFETY: `id` is a child of ours nobody has waited for yet, and a null status is allowed
+        unsafe {
+            libc::waitpid(id, std::ptr::null_mut(), 0);
+        }
+        after();
+    });
+}
+
+/// Waits until every child [`bury`] was given has ended.
+pub(crate) fn buried() {
+    let n = GRAVES.0.lock().unwrap_or_else(|p| p.into_inner());
+    drop(
+        GRAVES
+            .1
+            .wait_while(n, |n| *n > 0)
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+}
+
 fn guard(c: &mut Command) -> &mut Command {
     crate::sys::guard(c)
 }
 
 impl Drop for Lv {
     fn drop(&mut self) {
-        reap(&mut self.ch);
+        bury(&mut self.ch, || ());
         if let Some(c) = &mut self.bch {
-            reap(c);
+            bury(c, || ());
         }
     }
 }
@@ -1066,7 +1167,7 @@ fn errtail(
     (buf, rx)
 }
 
-fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
+fn spawn(args: &[String]) -> io::Result<(Child, crate::sys::Pipe, Receiver<Value>)> {
     let mut cm = Command::new(crate::sys::bin("claude"));
     tokenv(&mut cm);
     let mut c = guard(&mut cm)
@@ -1099,7 +1200,7 @@ fn spawn(args: &[String]) -> io::Result<(Child, ChildStdin, Receiver<Value>)> {
         .stderr(Stdio::piped())
         .spawn()?;
     track(&c);
-    let i = c.stdin.take().expect("stdin is piped above");
+    let i = crate::sys::Pipe::new(c.stdin.take().expect("stdin is piped above"));
     let rx = rdx(
         c.stdout.take().expect("stdout is piped above"),
         c.stderr.take(),
@@ -2168,11 +2269,14 @@ fn b36(mut n: u64) -> String {
 
 /// Up to 50 older sessions in the project folder `dir`, newest first, as (id, title, details) where the details are age, message count and git branch. The current session `cur` is left out.
 /// Only as many files as the list needs are read: a folder can hold gigabytes of old sessions.
-fn past(dir: &std::path::Path, cur: &str) -> Vec<(String, String, String)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return vec![];
-    };
-    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+/// Each one is read when the iterator gets to it.
+fn past(
+    dir: &std::path::Path,
+    cur: &str,
+) -> impl Iterator<Item = (String, String, String)> + use<> {
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| (e.path(), e))
         .filter(|(p, _)| p.extension().is_some_and(|x| x == "jsonl"))
@@ -2181,9 +2285,10 @@ fn past(dir: &std::path::Path, cur: &str) -> Vec<(String, String, String)> {
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let now = std::time::SystemTime::now();
+    let cur = cur.to_string();
     files
         .into_iter()
-        .filter_map(|(m, p)| {
+        .filter_map(move |(m, p)| {
             let id = p.file_stem()?.to_string_lossy().to_string();
             if id == cur {
                 return None;
@@ -2202,7 +2307,6 @@ fn past(dir: &std::path::Path, cur: &str) -> Vec<(String, String, String)> {
             Some((id, one(&title, 120), meta))
         })
         .take(50)
-        .collect()
 }
 
 /// Title, message count and git branch of the session log `f`, or `None` when nothing in it makes a title.
@@ -2470,12 +2574,7 @@ impl App {
             .ok()
             .and_then(|x| crate::bg::canon(&x))
             .filter(|k| crate::bg::exists(k));
-        a.br = Command::new("git")
-            .args(["branch", "--show-current"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        a.brq = Some(crate::job(crate::sys::branch));
         let mut args = args;
         if !args
             .iter()
@@ -2505,6 +2604,7 @@ impl App {
         })?;
         a.en = Some(Box::new(Lv {
             inp,
+            deaf: false,
             rx,
             ch,
             rid: 0,
@@ -2515,6 +2615,7 @@ impl App {
             dead: false,
             ld: String::new(),
             lb: 0,
+            load: None,
             sid: String::new(),
             args,
             brx: None,
@@ -2764,8 +2865,8 @@ impl App {
                 }
                 if let Ok(mut n) = n {
                     n.tc = self.t;
-                    // this drops the previous state, which stops its claude before the sweep starts,
-                    // so nothing writes to the files while they are moved or deleted
+                    // this drops the previous state and so ends its claude, which the sweep waits for: nothing
+                    // may write to the files while they are moved or deleted
                     self.adopt(n);
                     if !old.is_empty() {
                         self.swr = crate::sweep::start(&old);
@@ -2966,7 +3067,7 @@ impl App {
         {
             l.cs = None;
         }
-        reap(&mut l.ch);
+        bury(&mut l.ch, || ());
         l.dead = true;
         l.areq = None;
         l.pq.clear();
@@ -3057,7 +3158,7 @@ impl App {
         let rx = rd(ch.stdout.take().expect("stdout is piped above"));
         if let Some(l) = cl(&mut self.en) {
             if let Some(mut o) = l.bch.take() {
-                reap(&mut o);
+                bury(&mut o, || ());
             }
             l.brx = Some(rx);
             l.bch = Some(ch);
@@ -3202,7 +3303,7 @@ impl App {
         o.extend(["--resume".into(), id.to_string()]);
         match App::live(o) {
             Ok(n) => self.adopt(n),
-            Err(_) => self.toast("resume failed"),
+            Err(e) => self.toast(format!("could not resume: {e}")),
         }
     }
 
@@ -3291,8 +3392,9 @@ impl App {
             a.extend(["--resume".into(), l.sid.clone()]);
         }
         let (ch, inp, rx) = spawn(&a)?;
-        reap(&mut l.ch);
+        bury(&mut l.ch, || ());
         (l.ch, l.inp, l.rx) = (ch, inp, rx);
+        l.deaf = false;
         l.args = a;
         l.ld = l.sid.clone();
         l.dead = false;
@@ -3911,7 +4013,7 @@ impl App {
             "_eof" => {
                 b.fin = true;
                 if let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take()) {
-                    reap(&mut c);
+                    bury(&mut c, || ());
                 }
             }
             _ => {}
@@ -3941,12 +4043,13 @@ impl App {
             "system" if e["subtype"] == "init" => {
                 let sid = sv(&e, "session_id");
                 let cwd = sv(&e, "cwd");
-                let (rs, ld, lb) = clr(&self.en)
+                let (rs, ld, lb, reads) = clr(&self.en)
                     .map(|l| {
                         (
                             resumes(&l.args) && !l.args.iter().any(|x| x == "--fork-session"),
                             l.ld.clone(),
                             l.lb,
+                            l.load.is_some(),
                         )
                     })
                     .unwrap_or_default();
@@ -3958,14 +4061,14 @@ impl App {
                 }
                 if rs && !sid.is_empty() && ld != sid {
                     let ok = std::path::Path::new(&format!("{}/{sid}.jsonl", pdir(&cwd))).exists();
-                    if ok && !ld.is_empty() && self.bs.len() == lb {
+                    if ok && (ld.is_empty() || reads) {
+                        self.load(&sid, &cwd);
+                    } else if ok && self.bs.len() == lb {
                         self.bs.clear();
                         self.keys.clear();
                         if let Some(l) = cl(&mut self.en) {
                             l.uid.clear();
                         }
-                        self.load(&sid, &cwd);
-                    } else if ok && ld.is_empty() {
                         self.load(&sid, &cwd);
                     }
                 }
@@ -4155,10 +4258,7 @@ impl App {
                             "files not restored, so the conversation stays too: {}. Rewind only the conversation to go on without the files.",
                             sv(r, "error").trim_end_matches('.')
                         ))),
-                        (_, Some(i)) => {
-                            self.keepinp();
-                            self.rconv(i);
-                        }
+                        (_, Some(i)) => self.rconv(i),
                         (Some(n), None) => self.toast(format!("restored {n} files")),
                         (None, None) if r["subtype"] == "error" => {
                             self.toast(format!("files not restored  {}", one(&sv(r, "error"), 40)))
@@ -4342,7 +4442,7 @@ impl App {
                 self.busy = false;
                 let mut lost = 0;
                 if let Some(l) = cl(&mut self.en) {
-                    reap(&mut l.ch);
+                    bury(&mut l.ch, || ());
                     l.dead = true;
                     l.areq = None;
                     l.pq.clear();
@@ -4399,118 +4499,109 @@ impl App {
         }
     }
 
+    /// Reads the older messages of session `sid` on a thread; [`App::lpoll`] shows them.
     fn load(&mut self, sid: &str, cwd: &str) {
         if !crate::sweep::valid(sid) {
             return;
         }
-        // lint-allow(swallowed-error): a transcript that cannot be read leaves the chat as it is
-        let Ok(f) = std::fs::read_to_string(format!("{}/{sid}.jsonl", pdir(cwd))) else {
-            return;
+        // what Claude writes from now on comes in as events, so the thread stops at today's end of the file
+        let f = std::fs::File::open(format!("{}/{sid}.jsonl", pdir(cwd)))
+            .and_then(|f| Ok((f.metadata()?.len(), f)));
+        let (n, f) = match f {
+            Ok(x) => x,
+            // Claude reports a session it does not know itself
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => return self.bs.push(unshown(&e)),
         };
+        let pct = Arc::new(AtomicU8::new(0));
+        let p = pct.clone();
+        let rx = crate::job(move || old(io::BufReader::new(io::Read::take(f, n)), n, &p));
         if let Some(l) = cl(&mut self.en) {
             l.ld = sid.to_string();
+            l.load = Some(Load {
+                sid: sid.to_string(),
+                rx,
+                pct,
+                t0: Instant::now(),
+            });
         }
-        self.show(sid, &f);
     }
 
-    /// Puts the chat in transcript `f` of session `sid` above what is on screen.
-    fn show(&mut self, sid: &str, f: &str) {
-        let keep = std::mem::take(&mut self.bs);
-        for l in f.lines() {
-            // lint-allow(swallowed-error): a line that is not JSON is not an event, skip it
-            let Ok(o) = serde_json::from_str::<Value>(l) else {
-                continue;
-            };
-            if o["isSidechain"] == true || o["isMeta"] == true || o["isCompactSummary"] == true {
-                continue;
-            }
-            if let Some((u, t)) = queued(&o) {
-                self.bs.push(B::U(t, String::new()));
-                let i = self.bs.len() - 1;
-                if let Some(l) = cl(&mut self.en) {
-                    l.uid.insert(i, u);
-                }
-                continue;
-            }
-            let c = &o["message"]["content"];
-            match o["type"].as_str().unwrap_or("") {
-                "user" => match c {
-                    Value::String(t) if wrapped(t) => {
-                        if let Some(x) = t
-                            .split("<command-name>")
-                            .nth(1)
-                            .and_then(|r| r.split('<').next())
-                        {
-                            self.bs.push(B::Sys(x.to_string()));
-                        }
-                    }
-                    Value::String(t) if t.starts_with("[Request interrupted") => {
-                        self.bs.push(B::Sys("interrupted".into()))
-                    }
-                    Value::String(t) => {
-                        self.bs.push(B::U(t.clone(), String::new()));
-                        let i = self.bs.len() - 1;
-                        let u = sv(&o, "uuid");
-                        if let Some(l) = cl(&mut self.en) {
-                            l.uid.insert(i, u);
-                        }
-                    }
-                    Value::Array(a) => {
-                        for x in a.clone() {
-                            match x["type"].as_str().unwrap_or("") {
-                                "tool_result" => self.apply(tool_result(&x, &o["toolUseResult"])),
-                                "text" if sv(&x, "text").starts_with("[Request interrupted") => {
-                                    self.bs.push(B::Sys("interrupted".into()))
-                                }
-                                "text" if !wrapped(&sv(&x, "text")) => {
-                                    self.bs.push(B::U(sv(&x, "text"), String::new()));
-                                    let i = self.bs.len() - 1;
-                                    if let Some(l) = cl(&mut self.en) {
-                                        l.uid.insert(i, sv(&o, "uuid"));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                "assistant" => {
-                    for x in c.as_array().cloned().unwrap_or_default() {
-                        match x["type"].as_str().unwrap_or("") {
-                            "text" => self.bs.push(B::T(sv(&x, "text"))),
-                            "tool_use" => {
-                                for ev in tool_use(&x) {
-                                    self.apply(ev);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
+    /// How much of the resumed session is read in percent, and for how long that goes on, while it does.
+    pub fn loading(&self) -> Option<(u8, std::time::Duration)> {
+        let l = clr(&self.en)?.load.as_ref()?;
+        let pct = l.pct.load(std::sync::atomic::Ordering::Relaxed);
+        Some((pct, l.t0.elapsed()))
+    }
+
+    /// Gives up reading the older messages.
+    pub(crate) fn lskip(&mut self) {
+        if cl(&mut self.en).and_then(|l| l.load.take()).is_some() {
+            self.bs.push(B::Sys(
+                "older messages left out  ·  Claude still knows them, /resume shows them".into(),
+            ));
+        }
+    }
+
+    /// Shows the older messages once they are read, and says when Claude does not take its input.
+    pub(crate) fn lpoll(&mut self) {
+        let Some(l) = cl(&mut self.en) else { return };
+        if l.inp.stuck() != l.deaf {
+            l.deaf = !l.deaf;
+            if l.deaf {
+                self.bs.push(B::Sys(
+                    "claude does not take the message in  ·  wait, or press esc to stop it".into(),
+                ));
             }
         }
-        for b in self.bs.iter_mut() {
-            if let B::Tl(t) = b {
-                t.t0 = 0;
-                t.t1 = 0;
-                if t.st == St::Run {
-                    t.st = St::Ok;
-                }
+        let Some(l) = cl(&mut self.en) else { return };
+        let got = match l.load.as_ref().map(|x| x.rx.try_recv()) {
+            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                Err(io::Error::other("reading them broke off"))
             }
+            Some(Ok(x)) => x,
+        };
+        let sid = l.load.take().map(|x| x.sid).unwrap_or_default();
+        match got {
+            Ok(o) => self.above(&sid, o),
+            Err(e) => self.bs.push(unshown(&e)),
         }
-        self.bs
-            .push(B::Sys(format!("resumed  {}", &sid[..8.min(sid.len())])));
-        let old = self.bs.len();
-        self.bs.extend(keep);
+    }
+
+    /// Puts the older messages `o` of session `sid` above what is on screen.
+    fn above(&mut self, sid: &str, o: Old) {
+        let mut bs = o.bs;
+        bs.push(B::Sys(format!("resumed  {}", &sid[..8.min(sid.len())])));
+        let k = bs.len();
+        bs.append(&mut self.bs);
+        self.bs = bs;
+        // everything that points at a block moves down with it
+        for i in [&mut self.ask, &mut self.sb].into_iter().flatten() {
+            *i += k;
+        }
+        self.keys.values_mut().for_each(|i| *i += k);
+        self.tb += k;
+        if let Some(q) = &mut self.tq {
+            q.0 += k;
+        }
+        if let Some(r) = &mut self.rw {
+            let us = self.bs[..k].iter().filter(|b| matches!(b, B::U(..)));
+            r.0 += us.count();
+        }
+        self.csel = None;
+        if self.todo.is_empty() {
+            self.todo = o.todo;
+        }
         let n = self.bs.len();
-        self.tb = n;
-        self.tq = None;
         if let Some(l) = cl(&mut self.en) {
-            // the prompts already on screen moved down below the loaded chat
+            let new = std::mem::replace(&mut l.uid, o.uid);
+            l.uid.extend(new.into_iter().map(|(i, u)| (i + k, u)));
             for a in &mut l.asked {
-                a.0 += old;
+                a.0 += k;
+            }
+            if let Some(w) = &mut l.rwp {
+                w.0 += k;
             }
             l.lb = n;
         }
@@ -4522,6 +4613,10 @@ impl App {
             self.toast("cannot rewind this message");
             return;
         };
+        if self.loading().is_some() {
+            self.toast("still reading the older messages, one moment");
+            return;
+        }
         if mode == 1 {
             self.rconv(i);
             return;
@@ -4551,35 +4646,49 @@ impl App {
         self.respawn()
     }
 
+    /// Cuts the session off before user message `i`, in the background; [`App::rcut`] goes on from there.
     fn rconv(&mut self, i: usize) {
         let Some(l) = clr(&self.en) else { return };
         let u = l.uid.get(&i).cloned().unwrap_or_default();
-        let sid = l.sid.clone();
-        let base = fresh(&l.args);
         // prompts Claude joined into one message can only go together
+        let first = self
+            .users()
+            .into_iter()
+            .find(|k| l.uid.get(k) == Some(&u))
+            .unwrap_or(i);
+        let sid = l.sid.clone();
+        let was = Some(sid.clone()).filter(|s| !s.is_empty());
+        let r = crate::job(move || {
+            if sid.is_empty() {
+                return Ok(None);
+            }
+            // lint-allow(flattened-error): the toast that shows it is its only reader
+            cut(&sid, &u).map(Some).map_err(|e| e.to_string())
+        });
+        self.rwq = Some((first, 1, was, r));
+        self.toast("rewinding...");
+    }
+
+    /// Goes on with session `new`, which ends before user message `i`; without one it starts fresh.
+    pub(crate) fn rcut(&mut self, i: usize, new: String) {
+        let Some(l) = clr(&self.en) else { return };
+        let u = l.uid.get(&i).cloned().unwrap_or_default();
+        let base = fresh(&l.args);
         let gone: Vec<usize> = self
             .users()
             .into_iter()
             .filter(|k| l.uid.get(k) == Some(&u))
             .collect();
-        let i = gone.first().copied().unwrap_or(i);
-        let mut new = String::new();
-        if !sid.is_empty() {
-            match cut(&sid, &u) {
-                Ok(id) => new = id,
-                Err(m) => {
-                    self.toast(format!("rewind failed: {m}"));
-                    return;
-                }
-            }
-        }
         let mut ex = base.clone();
         if !new.is_empty() {
             ex.extend(["--resume".into(), new.clone()]);
         }
-        let Ok((ch, inp, rx)) = spawn(&ex) else {
-            self.toast("rewind failed");
-            return;
+        let (ch, inp, rx) = match spawn(&ex) {
+            Ok(x) => x,
+            Err(e) => {
+                self.toast(format!("rewind failed: {e}"));
+                return;
+            }
         };
         if !new.is_empty() && !self.proj.is_empty() {
             crate::proj::save_session(&new, &self.proj);
@@ -4602,6 +4711,7 @@ impl App {
         self.lgone("stopped: the conversation was rewound");
         self.en = Some(Box::new(Lv {
             inp,
+            deaf: false,
             rx,
             ch,
             rid: 0,
@@ -4612,6 +4722,7 @@ impl App {
             dead: false,
             ld: new.clone(),
             lb: 0,
+            load: None,
             sid: new,
             args: base,
             brx: None,
@@ -4644,6 +4755,106 @@ impl App {
         self.ctrl("init", init());
         self.toast("rewound");
     }
+}
+
+/// The line for older messages that error `e` keeps from being shown.
+fn unshown(e: &io::Error) -> B {
+    B::Sys(format!(
+        "the older messages cannot be shown: {e}  ·  Claude still knows them"
+    ))
+}
+
+/// Reads the chat in transcript `r` of `n` bytes and keeps `pct` up to date. It ends early when nobody
+/// else holds `pct` any more.
+fn old(mut r: impl io::BufRead, n: u64, pct: &Arc<AtomicU8>) -> io::Result<Old> {
+    // the tool calls and their results go through the same code as live ones
+    let mut a = App::new();
+    a.bs.clear();
+    a.todo.clear();
+    let mut uid = HashMap::new();
+    let (mut buf, mut at) = (vec![], 0);
+    loop {
+        buf.clear();
+        let k = r.read_until(b'\n', &mut buf)?;
+        if k == 0 || Arc::strong_count(pct) == 1 {
+            break;
+        }
+        at += k as u64;
+        let p = (at * 100 / n.max(1)).min(100) as u8;
+        pct.store(p, std::sync::atomic::Ordering::Relaxed);
+        // lint-allow(swallowed-error): a line that is not JSON is not an event, skip it
+        let Ok(o) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        if o["isSidechain"] == true || o["isMeta"] == true || o["isCompactSummary"] == true {
+            continue;
+        }
+        let mut said = |a: &mut App, t: String, u: String| {
+            uid.insert(a.bs.len(), u);
+            a.bs.push(B::U(t, String::new()));
+        };
+        if let Some((u, t)) = queued(&o) {
+            said(&mut a, t, u);
+            continue;
+        }
+        let c = &o["message"]["content"];
+        match o["type"].as_str().unwrap_or("") {
+            "user" => match c {
+                Value::String(t) if wrapped(t) => {
+                    if let Some(x) = t
+                        .split("<command-name>")
+                        .nth(1)
+                        .and_then(|r| r.split('<').next())
+                    {
+                        a.bs.push(B::Sys(x.to_string()));
+                    }
+                }
+                Value::String(t) if t.starts_with("[Request interrupted") => {
+                    a.bs.push(B::Sys("interrupted".into()))
+                }
+                Value::String(t) => said(&mut a, t.clone(), sv(&o, "uuid")),
+                Value::Array(v) => {
+                    for x in v {
+                        match x["type"].as_str().unwrap_or("") {
+                            "tool_result" => a.apply(tool_result(x, &o["toolUseResult"])),
+                            "text" if sv(x, "text").starts_with("[Request interrupted") => {
+                                a.bs.push(B::Sys("interrupted".into()))
+                            }
+                            "text" if !wrapped(&sv(x, "text")) => {
+                                said(&mut a, sv(x, "text"), sv(&o, "uuid"))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "assistant" => {
+                for x in c.as_array().into_iter().flatten() {
+                    match x["type"].as_str().unwrap_or("") {
+                        "text" => a.bs.push(B::T(sv(x, "text"))),
+                        "tool_use" => tool_use(x).into_iter().for_each(|e| a.apply(e)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for b in a.bs.iter_mut() {
+        if let B::Tl(t) = b {
+            t.t0 = 0;
+            t.t1 = 0;
+            if t.st == St::Run {
+                t.st = St::Ok;
+            }
+        }
+    }
+    Ok(Old {
+        bs: a.bs,
+        uid,
+        todo: a.todo,
+    })
 }
 
 /// Engine events for tool_use block `c`: the todo list for TodoWrite, then the call itself.
@@ -5094,12 +5305,13 @@ mod queue_tests {
             .stdout(Stdio::piped())
             .spawn()
             .expect("cat runs");
-        let inp = cat.stdin.take().expect("piped");
+        let inp = crate::sys::Pipe::new(cat.stdin.take().expect("piped"));
         let ch = Command::new("sleep").arg("30").spawn().expect("sleep runs");
         let (_tx, rx) = std::sync::mpsc::channel();
         let mut a = App::new();
         a.en = Some(Box::new(Lv {
             inp,
+            deaf: false,
             rx,
             ch,
             rid: 0,
@@ -5110,6 +5322,7 @@ mod queue_tests {
             dead: false,
             ld: String::new(),
             lb: 0,
+            load: None,
             sid: String::new(),
             args: vec![],
             brx: None,
@@ -5140,6 +5353,15 @@ mod queue_tests {
 
     fn replay(a: &mut App, t: &str, u: &str) {
         a.ev(json!({"type": "user", "message": {"role": "user", "content": t}, "uuid": u, "isReplay": true}));
+    }
+
+    /// Shows transcript `f` as the older messages of a session.
+    fn show(a: &mut App, f: &str) {
+        let pct = Arc::new(AtomicU8::new(0));
+        let hold = pct.clone();
+        let o = old(f.as_bytes(), f.len() as u64, &pct).expect("text can be read");
+        drop(hold);
+        a.above("0123abcd", o);
     }
 
     fn uuids(a: &App) -> Vec<String> {
@@ -5183,12 +5405,141 @@ mod queue_tests {
         let (mut a, _c) = fake();
         a.bs.clear();
         say(&mut a, "new");
-        a.show(
-            "0123abcd",
+        show(
+            &mut a,
             &json!({"type": "user", "uuid": "u-1", "message": {"content": "old"}}).to_string(),
         );
         replay(&mut a, "new", "u-2");
         assert_eq!(uuids(&a), ["u-1", "u-2"]);
+    }
+
+    /// Lets `a` wait for the older messages of a session; what goes into the sender shows up.
+    fn waiting(a: &mut App) -> std::sync::mpsc::Sender<io::Result<Old>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        cl(&mut a.en).expect("claude runs").load = Some(Load {
+            sid: "0123abcd-ef".into(),
+            rx,
+            pct: Arc::new(AtomicU8::new(40)),
+            t0: Instant::now(),
+        });
+        tx
+    }
+
+    #[test]
+    fn the_chat_goes_on_while_older_messages_come_in() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.todo.clear();
+        let tx = waiting(&mut a);
+        a.step();
+        assert_eq!(a.loading().map(|x| x.0), Some(40));
+        say(&mut a, "new");
+        a.tb = 1;
+        a.ev(json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "t-1", "name": "Bash", "input": {"command": "ls"}}]}}));
+        a.ev(perm("p-1"));
+        assert!(a.ask.is_some() && a.rw.is_none());
+        a.rw = Some((0, None));
+        let was: Vec<Option<usize>> = vec![a.ask, a.keys.get("t-1").copied(), Some(a.tb)];
+        let o = Old {
+            bs: vec![B::U("old".into(), String::new()), B::T("answer".into())],
+            uid: HashMap::from([(0, "u-1".to_string())]),
+            todo: vec![(0, "left over".into())],
+        };
+        tx.send(Ok(o)).expect("the chat waits for it");
+        a.step();
+        assert!(a.loading().is_none());
+        // the two blocks and the line that names the session came in above
+        let now = [a.ask, a.keys.get("t-1").copied(), Some(a.tb)];
+        assert!(now.iter().zip(&was).all(|(n, w)| *n == w.map(|w| w + 3)));
+        assert!(matches!(&a.bs[2], B::Sys(t) if t == "resumed  0123abcd"));
+        assert!(matches!(&a.bs[now[0].expect("it is open")], B::Ask(k) if k.ans.is_none()));
+        assert_eq!((a.rw, a.todo.len()), (Some((1, None)), 1));
+        replay(&mut a, "new", "u-2");
+        assert_eq!(uuids(&a), ["u-1", "u-2"]);
+    }
+
+    #[test]
+    fn older_messages_can_be_skipped_and_never_go_missing_silently() {
+        let last = |a: &App| match a.bs.last() {
+            Some(B::Sys(t)) => t.clone(),
+            _ => String::new(),
+        };
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        let tx = waiting(&mut a);
+        a.inp = "a draft".into();
+        a.lrewind(0, 1);
+        a.key(KeyEvent::new(KeyCode::Esc, Km::NONE));
+        assert!(a.loading().is_none() && tx.send(Ok(Old::default())).is_err());
+        assert!(last(&a).contains("older messages left out") && a.inp == "a draft");
+        let tx = waiting(&mut a);
+        tx.send(Err(io::Error::other("bad disk"))).expect("waiting");
+        a.step();
+        assert!(last(&a).contains("cannot be shown: bad disk"));
+        let tx = waiting(&mut a);
+        drop(tx);
+        a.step();
+        assert!(last(&a).contains("cannot be shown: reading them broke off"));
+        // nobody waits any more, so the thread stops
+        let pct = Arc::new(AtomicU8::new(0));
+        let l = json!({"type": "user", "uuid": "u", "message": {"content": "old"}}).to_string();
+        let o = old(l.as_bytes(), l.len() as u64, &pct).expect("text can be read");
+        assert!(o.bs.is_empty());
+    }
+
+    #[test]
+    fn a_claude_that_does_not_read_is_named_and_esc_ends_it() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        let l = cl(&mut a.en).expect("claude runs");
+        l.inp = crate::sys::Pipe::hung();
+        a.busy = true;
+        a.step();
+        a.step();
+        let told = |b: &&B| matches!(b, B::Sys(t) if t.contains("does not take the message in"));
+        assert_eq!(a.bs.iter().filter(told).count(), 1);
+        a.stop();
+        assert!(!a.busy);
+        let l = cl(&mut a.en).expect("claude runs");
+        let t0 = Instant::now();
+        while !exited(&mut l.ch) && t0.elapsed() < std::time::Duration::from_secs(5) {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(exited(&mut l.ch));
+    }
+
+    #[test]
+    fn a_child_that_ignores_its_end_does_not_hold_up_the_window() {
+        let mut c = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo; while :; do sleep 0.05; done"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh runs");
+        let mut b = [0u8];
+        let mut out = c.stdout.take().expect("piped");
+        io::Read::read_exact(&mut out, &mut b).expect("the trap is set");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t0 = Instant::now();
+        bury(&mut c, move || tx.send(()).expect("the test waits"));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        buried();
+        assert!(rx.try_recv().is_ok() && exited(&mut c));
+    }
+
+    #[test]
+    fn a_rewind_that_fails_leaves_the_chat() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "A");
+        replay(&mut a, "A", "u-a");
+        cl(&mut a.en).expect("claude runs").sid = "0123abcd-0000-4000-8000-000000000000".into();
+        a.lrewind(0, 1);
+        let t0 = Instant::now();
+        while a.rwq.is_some() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            a.step();
+        }
+        assert!(matches!(&a.toast, Some((t, _)) if t.starts_with("rewind failed: ")));
+        assert_eq!(a.users(), [0]);
     }
 
     #[test]
@@ -5200,7 +5551,7 @@ mod queue_tests {
             json!({"type": "user", "uuid": "u-2", "isCompactSummary": true, "message": {"content": "This session is being continued"}}),
             json!({"type": "attachment", "uuid": "x", "attachment": {"type": "queued_command", "commandMode": "prompt", "source_uuid": "u-3", "prompt": "more"}}),
         ];
-        a.show("0123abcd", &f.map(|x| format!("{x}\n")).concat());
+        show(&mut a, &f.map(|x| format!("{x}\n")).concat());
         assert_eq!(uuids(&a), ["u-1", "u-3"]);
     }
 
@@ -5431,7 +5782,7 @@ mod queue_tests {
         }
         std::fs::write(d.join("empty.jsonl"), "").unwrap();
         std::fs::write(d.join("cur.jsonl"), line("current")).unwrap();
-        let v = past(d.path(), "cur");
+        let v: Vec<_> = past(d.path(), "cur").collect();
         assert_eq!(v.len(), 50);
         assert_eq!((v[0].0.as_str(), v[0].1.as_str()), ("s59", "prompt 59"));
         assert_eq!(v[0].2, "1h ago  ·  1 messages  ·  dev");

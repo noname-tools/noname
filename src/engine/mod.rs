@@ -444,12 +444,7 @@ impl App {
             let h = crate::sys::home();
             crate::sys::tilde(&c, &h).unwrap_or(c)
         };
-        a.br = std::process::Command::new("git")
-            .args(["branch", "--show-current"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        a.brq = Some(crate::job(crate::sys::branch));
         a.mname = e.model();
         a.effs = String::new();
         a.bgw = std::fs::read_to_string(crate::bgfile())

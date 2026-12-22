@@ -245,8 +245,7 @@ impl<P: Proto> Cli<P> {
 
     fn kill(&mut self) {
         if let Some(mut ch) = self.ch.take() {
-            claude::untrack_pid(ch.id() as i32);
-            claude::reap_pub(&mut ch);
+            claude::bury(&mut ch, || ());
         }
         self.rx = None;
         self.drop_imgs();
@@ -266,7 +265,7 @@ impl<P: Proto> Cli<P> {
 impl<P: Proto> Drop for Cli<P> {
     fn drop(&mut self) {
         if let Some(c) = &mut self.ch {
-            claude::reap_pub(c);
+            claude::bury(c, || ());
         }
     }
 }

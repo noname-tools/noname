@@ -1326,18 +1326,25 @@ impl Sess {
 #[cfg(unix)]
 impl Drop for Sess {
     fn drop(&mut self) {
-        crate::engine::claude::reap_pub(&mut self.ch);
-        // lint-allow(drop-call-result): cleanup in drop has nowhere to report, the folder is in the temp dir
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let dir = std::mem::take(&mut self.dir);
+        crate::engine::claude::bury(&mut self.ch, move || {
+            // lint-allow(drop-call-result): cleanup in drop has nowhere to report, the folder is in the temp dir
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
+        let dir = std::mem::take(&mut self.dir);
+        let gone = move || {
+            // lint-allow(drop-call-result): cleanup in drop has nowhere to report, the folder is in the temp dir
+            let _ = std::fs::remove_dir_all(dir);
+        };
         #[cfg(unix)]
-        crate::engine::claude::reap_pub(&mut self.ch);
-        // lint-allow(drop-call-result): cleanup in drop has nowhere to report, the folder is in the temp dir
-        let _ = std::fs::remove_dir_all(&self.dir);
+        crate::engine::claude::bury(&mut self.ch, gone);
+        #[cfg(not(unix))]
+        gone();
     }
 }
 

@@ -160,7 +160,7 @@ impl Acp {
             }
         });
         self.ch = Some(ch);
-        self.out = Some(Box::new(inp));
+        self.out = Some(Box::new(crate::sys::Pipe::new(inp)));
         self.rx = Some(rx);
         self.call(
             Want::Init,
@@ -176,8 +176,7 @@ impl Acp {
 
     fn kill(&mut self) {
         if let Some(mut ch) = self.ch.take() {
-            claude::untrack_pid(ch.id() as i32);
-            claude::reap_pub(&mut ch);
+            claude::bury(&mut ch, || ());
         }
         self.out = None;
         self.rx = None;
@@ -191,7 +190,7 @@ impl Acp {
     fn write(&mut self, v: &Value) {
         if let Some(o) = &mut self.out {
             // a dead agent is noticed through its closed output, not here
-            if writeln!(o, "{v}").and_then(|()| o.flush()).is_err() {
+            if o.write_all(format!("{v}\n").as_bytes()).is_err() {
                 self.out = None;
             }
         }

@@ -386,6 +386,7 @@ mod history_tests {
             lt: 0,
             sf: 0.0,
             bg: None,
+            sh: Sheet::default(),
         };
         let k = Ke::new(c, M::NONE);
         if !v.key(&k, a) {

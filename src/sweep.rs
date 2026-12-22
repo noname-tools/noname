@@ -282,6 +282,8 @@ pub fn start(sid: &str) -> Option<Receiver<String>> {
     let sid = sid.to_string();
     let to = PathBuf::from(folder());
     std::thread::spawn(move || {
+        // the claude that just left may still write its last lines
+        crate::engine::claude::buried();
         let _ = tx.send(run(&base(), &sid, m, &to));
     });
     Some(rx)
