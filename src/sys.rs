@@ -64,6 +64,22 @@ pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// `p` without the `\\?\` prefix `canonicalize` puts on Windows paths, which breaks file URIs,
+/// `cmd` working folders and the comparison with paths other programs name. Paths that only exist
+/// with the prefix, such as a volume by its id, keep it.
+pub(crate) fn unverbatim(p: PathBuf) -> PathBuf {
+    let Some(r) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    if let Some(share) = r.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match r.as_bytes() {
+        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => PathBuf::from(r),
+        _ => p,
+    }
+}
+
 /// The file that saving to `p` replaces: `p` itself or, when `p` is a link, the file it points to,
 /// even one that is not there yet.
 fn target(p: &std::path::Path) -> std::io::Result<PathBuf> {
@@ -1885,6 +1901,19 @@ mod tests {
         assert_eq!(why(&own), "claude not found, install it");
         let os = std::io::Error::from_raw_os_error(2);
         assert_eq!(why(&os), "it does not exist");
+    }
+
+    #[test]
+    fn unverbatim_drops_the_prefix_of_resolved_windows_paths() {
+        for (p, want) in [
+            (r"\\?\C:\me\a.rs", r"C:\me\a.rs"),
+            (r"\\?\UNC\srv\share\a.rs", r"\\srv\share\a.rs"),
+            (r"\\?\Volume{1a}\a.rs", r"\\?\Volume{1a}\a.rs"),
+            (r"C:\me\a.rs", r"C:\me\a.rs"),
+            ("/home/me/a.rs", "/home/me/a.rs"),
+        ] {
+            assert_eq!(unverbatim(PathBuf::from(p)), PathBuf::from(want), "{p}");
+        }
     }
 
     #[cfg(unix)]

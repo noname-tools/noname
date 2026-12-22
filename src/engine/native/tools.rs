@@ -154,11 +154,7 @@ pub(crate) fn guarded(p: &str) -> Option<String> {
         .components()
         .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
     let free = inside(Path::new("")) && !git && !inside(Path::new(&crate::sys::cfgdir()));
-    (!free).then(|| {
-        let f = f.to_string_lossy();
-        // the prefix of resolved paths on Windows
-        f.strip_prefix(r"\\?\").unwrap_or(&f).to_string()
-    })
+    (!free).then(|| crate::sys::unverbatim(f).to_string_lossy().into_owned())
 }
 
 /// How the chat labels a call of tool `n`: kind and main argument.
