@@ -238,7 +238,7 @@ noname also respects these common variables:
 
 | Variable | Used for |
 |---|---|
-| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` | where the config, data and cache folders are, on Linux and macOS |
+| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` | where the config, data and cache folders are, on Linux and macOS. Each needs a full path; an empty or relative value counts as not set. |
 | `XDG_RUNTIME_DIR` | where running noname windows note their project, in `noname-projects`, so they notice each other |
 | `APPDATA`, `LOCALAPPDATA` | the config and data folders on Windows |
 | `HOME`, or `USERPROFILE` on Windows | your home folder, for `~` and the default paths |

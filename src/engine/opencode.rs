@@ -237,8 +237,7 @@ fn cfg_file_model(path: &str) -> Option<String> {
 /// The model from the opencode config (`"model": "provider/model"`), or "opencode". A config in
 /// the working folder wins over the one in the config folder, as it does for opencode itself.
 pub(crate) fn cfg_model() -> String {
-    let h = std::env::var("XDG_CONFIG_HOME")
-        .unwrap_or_else(|_| format!("{}/.config", crate::sys::home()));
+    let h = crate::sys::xdg("XDG_CONFIG_HOME", ".config");
     let here = std::env::current_dir().unwrap_or_default();
     for d in [here.to_string_lossy().to_string(), format!("{h}/opencode")] {
         for f in ["opencode.jsonc", "opencode.json"] {
