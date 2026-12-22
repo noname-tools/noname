@@ -134,9 +134,13 @@ impl Buf {
     ///
     /// # Errors
     ///
-    /// Fails when the file cannot be read, is larger than [`MAX`] or looks binary.
+    /// Fails when the file cannot be read, is no regular file, is larger than [`MAX`] or looks binary.
     pub fn open(path: &Path) -> std::io::Result<Buf> {
         let m = std::fs::metadata(path)?;
+        // Reading a pipe would wait for a writer.
+        if !m.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
         if m.len() > MAX {
             return Err(std::io::Error::other(format!(
                 "larger than {} MB",
@@ -253,15 +257,26 @@ impl Buf {
     }
 
     /// Loads the file again from disk, drops unsaved changes and marks the lines that differ.
-    /// Returns `false` when the file is gone or unreadable.
+    /// Returns `false` when the file is gone, unreadable or no longer a regular file.
     pub fn reload(&mut self) -> bool {
-        let Ok(raw) = std::fs::read(&self.path) else {
+        self.reload_with(|p| std::fs::read(p))
+    }
+
+    /// Takes the file's time before `read` runs, so a write in between still counts as a change on disk.
+    fn reload_with(&mut self, read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>) -> bool {
+        let Ok(m) = std::fs::metadata(&self.path) else {
+            return false;
+        };
+        if !m.is_file() {
+            return false;
+        }
+        let Ok(raw) = read(&self.path) else {
             return false;
         };
         let old = std::mem::take(&mut self.l);
         self.fill(&raw);
         self.rev += 1;
-        self.mtime = mtime(&self.path);
+        self.mtime = m.modified().ok();
         self.chg = changed(&old, &self.l);
         self.dirty = false;
         self.stale = false;
@@ -818,6 +833,40 @@ mod tests {
         b.save(/* force = */ true).unwrap();
         let m = std::fs::metadata(&b.path).unwrap().permissions().mode();
         assert_eq!(m & 0o777, 0o755);
+    }
+
+    #[test]
+    fn a_write_during_a_reload_is_noticed() {
+        let (_s, mut b) = mk("old\n");
+        assert!(b.reload_with(|p| {
+            let raw = std::fs::read(p)?;
+            std::fs::write(p, "new\n")?;
+            let at = SystemTime::now() + std::time::Duration::from_secs(2);
+            let f = std::fs::File::options().write(true).open(p)?;
+            f.set_modified(at)?;
+            Ok(raw)
+        }));
+        assert_eq!(b.l, ["old"]);
+        assert!(b.disk_changed());
+        assert!(b.reload());
+        assert_eq!(b.l, ["new"]);
+        assert!(!b.disk_changed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipes_are_not_read() {
+        let (_s, mut b) = mk("x\n");
+        std::fs::remove_file(&b.path).unwrap();
+        let ok = std::process::Command::new("mkfifo").arg(&b.path).status();
+        assert!(ok.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let open = Buf::open(&b.path).is_ok();
+            tx.send((open, b.reload())).unwrap();
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(r, Ok((false, false)));
     }
 
     #[test]
