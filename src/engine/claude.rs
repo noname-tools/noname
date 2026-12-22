@@ -28,6 +28,9 @@ pub(crate) struct Lv {
     sm: HashMap<String, String>,
     /// Counts assistant messages, so stream block keys of one message never meet another's.
     g: u64,
+    /// The id of the last message whose text is in the chat from its stream, or in Code Mode from
+    /// its transcript line. Any other answer has its only copy in the `assistant` event.
+    streamed: String,
     areq: Option<(String, Value, Value)>,
     pq: VecDeque<Value>,
     dead: bool,
@@ -2052,6 +2055,7 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
             return Ok(match ev["type"].as_str().unwrap_or("") {
                 "message_start" => {
                     l.g += 1;
+                    l.streamed = sv(&ev["message"], "id");
                     vec![Ev::Stream { start: true }]
                 }
                 "content_block_start" => {
@@ -2107,9 +2111,32 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 }
                 v.push(Ev::Model(mnm(&m)));
             }
-            for c in e["message"]["content"].as_array().into_iter().flatten() {
+            // claude asks again without streaming when a stream fails, under a new id. Transcript
+            // lines have a session_id too, `csev` names those it has put on screen itself
+            let id = sv(&e["message"], "id");
+            let unseen = e.get("session_id").is_some()
+                && !m.is_empty()
+                && m != "<synthetic>"
+                && !id.is_empty()
+                && id != l.streamed;
+            for (i, c) in e["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 if c["type"] == "tool_use" {
                     v.extend(tool_use(c));
+                } else if unseen && c["type"] == "text" && !sv(c, "text").trim().is_empty() {
+                    v.push(Ev::Reply(sv(c, "text").trim_start().to_string()));
+                } else if unseen && c["type"] == "thinking" && !sv(c, "thinking").trim().is_empty()
+                {
+                    l.g += 1;
+                    v.push(Ev::Msg {
+                        key: format!("m{}b{i}", l.g),
+                        think: true,
+                        text: sv(c, "thinking").trim().to_string(),
+                    });
                 }
             }
             return Ok(v);
@@ -2726,6 +2753,7 @@ impl App {
             rid: 0,
             sm: HashMap::new(),
             g: 0,
+            streamed: String::new(),
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -3758,6 +3786,10 @@ impl App {
                             _ => {}
                         }
                     }
+                }
+                // the text is on screen now, `translate` must not add it again
+                if let Some(l) = cl(&mut self.en) {
+                    l.streamed = sv(&v["message"], "id");
                 }
                 self.ev(v);
             }
@@ -5008,6 +5040,7 @@ impl App {
             rid: 0,
             sm: HashMap::new(),
             g: 0,
+            streamed: String::new(),
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -5620,6 +5653,7 @@ mod queue_tests {
             rid: 0,
             sm: HashMap::new(),
             g: 0,
+            streamed: String::new(),
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -7178,6 +7212,65 @@ mod queue_tests {
             resp(&v),
             vec![("d".into(), "deny".into()), ("b".into(), "deny".into())]
         );
+    }
+
+    #[test]
+    fn an_answer_that_was_not_streamed_is_shown_once() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "Bash"}})));
+        a.ev(whole(
+            "msg_1",
+            json!({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}),
+        ));
+        a.ev(json!({"type": "user", "session_id": "s", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a"}]}}));
+        // the stream of the next call failed, claude asks again without streaming
+        a.ev(whole(
+            "msg_2",
+            json!({"type": "thinking", "thinking": "hmm"}),
+        ));
+        a.ev(whole(
+            "msg_2",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        ));
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "THE ANSWER", "session_id": "s"}));
+        assert_eq!(said(&a), ["hmm", "THE ANSWER"], "{:?}", a.bs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_code_mode_answer_is_shown_once() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.csev(crate::cm::Se::Ev(whole(
+            "msg_1",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        )));
+        assert_eq!(said(&a), ["THE ANSWER"], "{:?}", a.bs);
+    }
+
+    /// A `stream_event` line as claude writes it.
+    fn streamed(v: Value) -> Value {
+        json!({"type": "stream_event", "event": v, "session_id": "s"})
+    }
+
+    /// An `assistant` line of message `id` with one block.
+    fn whole(id: &str, block: Value) -> Value {
+        json!({"type": "assistant", "session_id": "s", "message": {"id": id, "model": "claude-opus-5-6", "content": [block]}})
+    }
+
+    /// The replies and thoughts in the chat.
+    fn said(a: &App) -> Vec<&str> {
+        a.bs.iter()
+            .filter_map(|b| match b {
+                B::T(t) | B::Th(t) if !t.is_empty() => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
