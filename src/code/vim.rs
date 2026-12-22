@@ -281,6 +281,25 @@ impl Vim {
 
     /// Handles key `k` for buffer `b`; `h` is the height of the text area for page moves.
     pub fn key(&mut self, b: &mut Buf, k: &Ke, h: usize) -> Act {
+        // a click or an editor key may have left the cursor behind the line, but a selection
+        // made with the mouse stays as it is
+        if b.anc.is_none() {
+            self.onchar(b);
+        }
+        let a = self.press(b, k, h);
+        self.onchar(b);
+        a
+    }
+
+    /// Outside of insert mode the cursor stays on a character, not behind the last one.
+    fn onchar(&self, b: &mut Buf) {
+        if self.mode != Mode::Insert && b.cur.1 > 0 && b.cur.1 >= b.len(b.cur.0) {
+            // `want` stays, so `j` after `$` still aims for the end
+            b.cur.1 = b.len(b.cur.0).saturating_sub(1);
+        }
+    }
+
+    fn press(&mut self, b: &mut Buf, k: &Ke, h: usize) -> Act {
         let ct = k.modifiers.contains(M::CONTROL);
         if self.mode == Mode::Insert {
             if k.code == K::Esc {
@@ -837,7 +856,7 @@ mod tests {
         keys(&mut v, &mut b, "e");
         assert_eq!(b.cur, (1, 6));
         keys(&mut v, &mut b, "$");
-        assert_eq!(b.cur, (1, 14));
+        assert_eq!(b.cur, (1, 13));
         keys(&mut v, &mut b, "gg");
         assert_eq!(b.cur, (0, 0));
         keys(&mut v, &mut b, "G");
@@ -975,5 +994,22 @@ mod tests {
         assert_eq!(b.l, ["a"]);
         keys(&mut v, &mut b, "dd");
         assert_eq!(b.l, [""]);
+    }
+
+    #[test]
+    fn after_dollar_the_cursor_is_on_the_last_character() {
+        for (ks, want) in [
+            ("$x", "ab\ndef\n"),
+            ("lllllx", "ab\ndef\n"),
+            ("$rz", "abz\ndef\n"),
+            ("$vd", "ab\ndef\n"),
+            ("d$", "\ndef\n"),
+            ("lD", "a\ndef\n"),
+            ("$ax\x1b", "abcx\ndef\n"),
+        ] {
+            let (_s, mut b) = buf("abc\ndef\n");
+            keys(&mut Vim::new(), &mut b, ks);
+            assert_eq!(b.text(), want, "{ks}");
+        }
     }
 }
