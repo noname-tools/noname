@@ -284,6 +284,31 @@ fn tcols(nat: &[usize], av: usize) -> Vec<usize> {
     }
 }
 
+/// The cells of a table row: it splits at each `|` that is not escaped or in inline code.
+fn cells(r: &str) -> Vec<String> {
+    let r = r.trim();
+    let mut v = vec![];
+    let mut cur = String::new();
+    let mut code = false;
+    let mut it = r.strip_prefix('|').unwrap_or(r).chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' if it.next_if_eq(&'|').is_some() => cur.push('|'),
+            '|' if !code => v.push(std::mem::take(&mut cur).trim().to_string()),
+            '`' => {
+                // a backtick without a second one is no code
+                code = !code && it.clone().any(|c| c == '`');
+                cur.push(c);
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        v.push(cur.trim().to_string());
+    }
+    v
+}
+
 fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     let issep =
         |r: &str| r.trim().chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && r.contains('-');
@@ -305,13 +330,7 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     let rows = &rows[..];
     let rs: Vec<Vec<Vec<(String, Style)>>> = rows
         .iter()
-        .map(|r| {
-            r.trim()
-                .trim_matches('|')
-                .split('|')
-                .map(|x| x.trim())
-                .collect::<Vec<_>>()
-        })
+        .map(|r| cells(r))
         .enumerate()
         .map(|(i, cs)| {
             cs.iter()
@@ -509,11 +528,13 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
     // a tab has no width of its own and would vanish from the screen
     let s = &s.replace('\t', "    ");
     let mut o = vec![];
-    let mut inf = false;
+    // backticks of the fence that opened the code block, 0 outside of one
+    let mut inf = 0;
     let mut tb: Vec<&str> = vec![];
     let mut it = s.lines().peekable();
     while let Some(raw) = it.next() {
-        if !inf && raw.trim_start().starts_with('|') {
+        let t = raw.trim_start();
+        if inf == 0 && t.starts_with('|') {
             tb.push(raw);
             continue;
         }
@@ -521,11 +542,13 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
             tbl(&tb, w, m, &mut o);
             tb.clear();
         }
-        if raw.trim_start().starts_with("```") {
-            inf = !inf;
+        let n = t.len() - t.trim_start_matches('`').len();
+        // a shorter fence is part of the code
+        if n >= 3 && n >= inf {
+            inf = if inf == 0 { n } else { 0 };
             continue;
         }
-        if inf {
+        if inf > 0 {
             code(raw, w, m, &mut o);
             continue;
         }
@@ -697,6 +720,23 @@ mod tests {
     fn bold_text_that_is_still_coming_in_shows_without_stars() {
         assert_eq!(bolds("**a** and **b c", true), "<a> and <b c>");
         assert_eq!(bolds("**a\n2**10", true), "**a2**10");
+    }
+
+    #[test]
+    fn a_pipe_in_code_or_after_a_backslash_stays_in_its_cell() {
+        assert_eq!(cells("| `a || b` | or |"), ["`a || b`", "or"]);
+        assert_eq!(cells(r"| a \| b | `c\|d` |"), ["a | b", "`c|d`"]);
+        assert_eq!(cells("| ` | b |"), ["`", "b"]);
+        assert_eq!(cells("| a | | c"), ["a", "", "c"]);
+        let ls = md("| op | meaning |\n|---|---|\n| `a || b` | or |", 60, &mdt());
+        assert_eq!(text(&ls[2]), "a || b │ or");
+    }
+
+    #[test]
+    fn a_longer_fence_holds_shorter_ones() {
+        let ls = md("````md\n```sh\nls\n```\n````\nafter", 60, &mdt());
+        let v: Vec<String> = ls.iter().map(text).collect();
+        assert_eq!(v, ["  | ```sh", "  | ls", "  | ```", "after"]);
     }
 
     #[test]
