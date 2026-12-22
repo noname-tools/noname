@@ -113,11 +113,38 @@ pub fn tilde(p: &str, h: &str) -> Option<String> {
     (r.is_empty() || r.starts_with(['/', '\\'])).then(|| format!("~{r}"))
 }
 
-/// The home folder from `HOME` or `USERPROFILE`, or an empty string when neither is set.
+/// Whether this process may use the folders of the user who runs it, see [`live`].
+static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets this process read and write the user's settings, sessions and caches. Only `main` calls it: in
+/// everything else, above all in tests, those folders lie in a temporary one, so no test can change them.
+pub fn live() {
+    LIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The environment variable `k`, which names a folder of the user. Unset until [`live`].
+pub(crate) fn uservar(k: &str) -> Option<String> {
+    let live = LIVE.load(std::sync::atomic::Ordering::SeqCst);
+    std::env::var(k).ok().filter(|_| live)
+}
+
+/// The home folder from `HOME` or `USERPROFILE`, or an empty string when neither is set. Until [`live`]
+/// it is a folder in the temporary one that no other process uses.
 pub fn home() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default()
+    static TEMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if LIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return uservar("HOME")
+            .or_else(|| uservar("USERPROFILE"))
+            .unwrap_or_default();
+    }
+    TEMP.get_or_init(|| {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let d = std::env::temp_dir().join(format!("noname-home-{}-{t:x}", std::process::id()));
+        d.to_string_lossy().into_owned()
+    })
+    .clone()
 }
 
 /// `v` when it is an absolute path. An empty or relative value counts as unset, as the XDG rules
@@ -128,7 +155,7 @@ fn absdir(v: Option<String>) -> Option<String> {
 
 /// The folder in the environment variable `k`, when that is an absolute path.
 pub(crate) fn envdir(k: &str) -> Option<String> {
-    absdir(std::env::var(k).ok())
+    absdir(uservar(k))
 }
 
 /// The base folder in the XDG variable `k`, or `d` in the home folder when it names none.

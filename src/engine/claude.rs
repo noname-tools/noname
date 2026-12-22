@@ -704,8 +704,7 @@ pub(crate) fn claude_dir() -> String {
     if let Some(n) = profile() {
         return profdir(&n);
     }
-    std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
+    crate::sys::uservar("CLAUDE_CONFIG_DIR")
         .filter(|x| !x.is_empty())
         .unwrap_or_else(own_dir)
 }
@@ -717,8 +716,8 @@ pub(crate) fn trusted() -> bool {
     if !cfg!(unix) {
         return true;
     }
-    let own =
-        profile().is_some() || std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|x| !x.is_empty());
+    let own = profile().is_some()
+        || crate::sys::uservar("CLAUDE_CONFIG_DIR").is_some_and(|x| !x.is_empty());
     let base = if own {
         claude_dir()
     } else {

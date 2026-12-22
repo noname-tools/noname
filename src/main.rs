@@ -27,6 +27,7 @@ impl Clone for V1 {
 }
 
 fn main() -> std::io::Result<()> {
+    sys::live();
     pal::load();
     run(V1 {
         db: [0.0; 3],
