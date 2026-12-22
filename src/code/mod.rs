@@ -656,10 +656,12 @@ impl Code {
         let Some(&i) = c.shown.get(c.sel) else {
             return;
         };
-        let t = c.items[i].text.clone();
+        let it = &c.items[i];
+        let (from, past) = it.over.unwrap_or((c.at.1, 0));
         if let Some(b) = self.cur() {
-            let cur = b.cur;
-            b.splice(c.at, cur, &t);
+            let (y, x) = b.cur;
+            let end = (x + past).min(b.len(y));
+            b.splice((y, from.min(x)), (y, end), &it.text);
         }
         self.follow();
     }
@@ -855,6 +857,7 @@ impl Code {
             text: l.into(),
             filter: l.into(),
             sort: String::new(),
+            over: None,
         };
         let Some(b) = self.cur() else {
             return;
@@ -2347,6 +2350,7 @@ mod tests {
             text: l.into(),
             filter: l.into(),
             sort: String::new(),
+            over: None,
         }
     }
 
@@ -2378,6 +2382,22 @@ mod tests {
         c.tick();
         press(&mut c, K::Enter, M::NONE);
         assert_eq!(c.tabs[0].l, ["z", ""]);
+    }
+
+    #[test]
+    fn a_completion_replaces_what_the_server_names() {
+        let (_s, mut c) = view("obj.old;\n");
+        let p = c.tabs[0].path.clone();
+        c.tabs[0].goto((0, 4));
+        let it = Item {
+            over: Some((3, 3)),
+            text: "[\"my-prop\"]".into(),
+            ..item("my-prop")
+        };
+        c.got_items(&p, (0, 4), vec![it]);
+        press(&mut c, K::Char('m'), M::NONE);
+        press(&mut c, K::Tab, M::NONE);
+        assert_eq!(c.tabs[0].l[0], "obj[\"my-prop\"];");
     }
 
     #[test]
@@ -2530,6 +2550,7 @@ mod tests {
             text: l.into(),
             filter: l.into(),
             sort: String::new(),
+            over: None,
         };
         let tp = c.tabs[0].path.clone();
         c.got_items(
