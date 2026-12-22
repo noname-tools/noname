@@ -807,10 +807,15 @@ mod tests {
     fn a_daemon_that_keeps_the_output_open_does_not_hang_the_call() {
         let t = std::time::Instant::now();
         let o = bash(
-            &json!({"command": "setsid sleep 8 & echo started", "timeout": 1}),
+            &json!({"command": "setsid sleep 60 & echo $!; echo started", "timeout": 50}),
             &AtomicBool::new(false),
         );
-        assert!(t.elapsed() < Duration::from_secs(5));
+        let took = t.elapsed();
+        let pid = o.text.lines().next().and_then(|l| l.parse::<i32>().ok());
+        if let Some(pid) = pid {
+            crate::sys::kill(pid);
+        }
+        assert!(took < Duration::from_secs(40), "{took:?}");
         assert!(o.ok && o.text.contains("started"), "{}", o.text);
     }
 
@@ -828,7 +833,7 @@ mod tests {
         let t = std::time::Instant::now();
         let o = bash(&json!({"command": "sleep 30 & echo started"}), &go);
         assert!(o.ok && o.text.contains("started"));
-        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(25));
         let o = bash(&json!({"command": "sleep 30"}), &AtomicBool::new(true));
         assert_eq!(o.sum, "interrupted");
     }

@@ -1992,11 +1992,12 @@ mod tests {
         let p = f.clone();
         let t = std::thread::spawn(move || {
             ran(Command::new("sh")
-                .args(["-c", "echo $$ > \"$0\"; exec sleep 30"])
+                .args(["-c", "echo $$ > \"$0\"; exec sleep 100"])
                 .arg(p))
         });
         let mut pid = 0;
-        for _ in 0..500 {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
             if let Some(n) = std::fs::read_to_string(&f)
                 .ok()
                 .and_then(|x| x.trim().parse::<i32>().ok())

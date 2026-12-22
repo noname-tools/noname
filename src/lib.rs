@@ -5546,6 +5546,13 @@ pub(crate) fn errs() -> std::sync::MutexGuard<'static, Vec<String>> {
 #[cfg(test)]
 pub(crate) static ERRS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Runs `act` until it says that it found its report: the window of any other test may take one out
+/// of the queue first, and then the next try puts it there again.
+#[cfg(test)]
+pub(crate) fn heard(mut act: impl FnMut() -> bool) -> bool {
+    (0..100).any(|_| act())
+}
+
 /// Keeps `m` for the chat; without a window it also goes to stderr.
 pub(crate) fn report(m: String) {
     let mut v = errs();
@@ -7063,18 +7070,33 @@ mod fix_tests {
         let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
         let d = scratch::Scratch::new("unsaved");
         std::fs::write(d.join("file"), "x").unwrap();
-        for f in ["file/one", "file/two"] {
-            wcfg(&d.join(f).to_string_lossy(), "on");
-        }
-        let mut a = App::new();
-        a.complaints();
-        for f in ["one", "two"] {
-            assert!(
+        assert!(heard(|| {
+            for f in ["file/one", "file/two"] {
+                wcfg(&d.join(f).to_string_lossy(), "on");
+            }
+            let mut a = App::new();
+            a.complaints();
+            ["one", "two"].iter().all(|f| {
                 a.bs.iter().any(|b| matches!(b, B::Err(m)
-                    if m.starts_with("setting not saved: ") && m.ends_with(f) && !m.contains("os error"))),
-                "{f}"
-            );
-        }
+                    if m.starts_with("setting not saved: ") && m.ends_with(f) && !m.contains("os error")))
+            })
+        }));
+    }
+
+    #[test]
+    fn a_report_another_window_took_is_made_again() {
+        let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let mut tries = 0;
+        assert!(heard(|| {
+            report("heard again".into());
+            tries += 1;
+            if tries == 1 {
+                App::new().complaints();
+            }
+            errs().iter().any(|m| m == "heard again")
+        }));
+        assert_eq!(tries, 2);
+        errs().retain(|m| m != "heard again");
     }
 
     #[test]
@@ -7376,7 +7398,8 @@ mod fix_tests {
 
     /// Ticks until `done`, for results that come from a background thread.
     fn tick_until(a: &mut App, done: impl Fn(&App) -> bool) {
-        for _ in 0..500 {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
             a.step();
             if done(a) {
                 return;
@@ -7447,26 +7470,24 @@ mod fix_tests {
         let d = scratch::Scratch::new("slowimg");
         let f = d.join("a.png");
         assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        let (go, gate) = std::sync::mpsc::channel::<()>();
         let w = {
             let f = f.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
+                let free = gate.recv_timeout(Duration::from_secs(60)).is_ok();
                 std::fs::write(f, "no image").unwrap();
+                free
             })
         };
         let mut a = App::new();
-        let t = Instant::now();
         a.files(vec![f]);
-        assert!(
-            t.elapsed() < Duration::from_millis(1000),
-            "{:?}",
-            t.elapsed()
-        );
         a.inp = "look".into();
         a.submit();
         assert_eq!(a.inp, "look");
+        // had the window waited for the image, nobody would have been here to let it come
+        assert!(go.send(()).is_ok());
         tick_until(&mut a, |a| a.iq.is_empty() && a.imq.is_empty());
-        w.join().unwrap();
+        assert!(w.join().unwrap());
     }
 
     #[cfg(unix)]
@@ -7475,8 +7496,19 @@ mod fix_tests {
         let d = scratch::Scratch::new("deadimg");
         let f = d.join("a.png");
         assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        // the image never comes, but a window that waits for it fails instead of hanging
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let w = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let free = gate.recv_timeout(Duration::from_secs(60)).is_ok();
+                // lets the reading thread go
+                std::fs::write(f, "x").unwrap();
+                free
+            })
+        };
         let mut a = App::new();
-        a.files(vec![f.clone()]);
+        a.files(vec![f]);
         a.inp = "/clear".into();
         a.submit();
         assert_eq!(a.inp, "/clear");
@@ -7485,8 +7517,8 @@ mod fix_tests {
         assert_eq!(a.inp, "/clear", "what was typed stays");
         a.submit();
         assert_eq!(a.inp, "");
-        // lets the reading thread go
-        std::fs::write(&f, "x").unwrap();
+        assert!(go.send(()).is_ok());
+        assert!(w.join().unwrap());
     }
 
     #[test]

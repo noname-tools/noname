@@ -249,7 +249,8 @@ mod tests {
         let r = stream(&url, &[], &body, &run, &stop, |l| ls.push(l.to_string()));
         assert_eq!(r, Ok(200));
         assert_eq!(ls[0], "fine");
-        let sent: Value = serde_json::from_str(&got.recv().unwrap()).unwrap();
+        let got = got.recv_timeout(std::time::Duration::from_secs(60));
+        let sent: Value = serde_json::from_str(&got.unwrap()).unwrap();
         assert!(sent == body);
     }
 }

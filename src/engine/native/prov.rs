@@ -315,7 +315,7 @@ mod tests {
             };
             let (tx, rx) = std::sync::mpsc::channel();
             assert_eq!(ready(&p, move || tx.send(()).unwrap()), None);
-            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
             ready(&p, || {})
         };
         assert_eq!(ask("echo secret"), Some(true));

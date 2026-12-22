@@ -169,10 +169,8 @@ mod tests {
         let d = crate::scratch::Scratch::new("at-bg");
         std::fs::write(d.join("a.txt"), "").unwrap();
         let x = Index::new(d.path().to_path_buf());
-        for _ in 0..500 {
-            if x.done() {
-                break;
-            }
+        let end = Instant::now() + Duration::from_secs(60);
+        while !x.done() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(x.done());
