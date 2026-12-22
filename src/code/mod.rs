@@ -120,6 +120,8 @@ pub struct Code {
     diags: HashMap<PathBuf, Vec<Diag>>,
     comp: Option<Comp>,
     jumps: Vec<(PathBuf, Pos)>,
+    /// Where a definition was asked for, until the next key, paste or click.
+    asked: Option<(PathBuf, Pos)>,
     tsel: Option<usize>,
     trust: bool,
     vim: Option<vim::Vim>,
@@ -203,6 +205,7 @@ impl Code {
             diags: HashMap::new(),
             comp: None,
             jumps: Vec::new(),
+            asked: None,
             tsel: None,
             trust: lsp::trusted(&root),
             vim: None,
@@ -557,16 +560,7 @@ impl Code {
                     self.diags.insert(p, d);
                 }
                 lsp::Event::Items(p, at, line, items) => self.got_items(&p, at, &line, items),
-                lsp::Event::Def(p, at) => {
-                    if let Some(b) = self.tabs.get(self.act) {
-                        self.jumps.push((b.path.clone(), b.cur));
-                    }
-                    self.open(&p);
-                    if let Some(b) = self.cur() {
-                        b.goto(at);
-                    }
-                    self.center();
-                }
+                lsp::Event::Def(p, at, from) => self.got_def(&p, at, &from),
                 lsp::Event::Note(m) => self.say(m),
             }
         }
@@ -815,12 +809,30 @@ impl Code {
     fn definition(&mut self) {
         match self.server() {
             Some((l, b)) => {
+                let asked = (b.path.clone(), b.cur);
                 if let Err(e) = l.definition(&b.path, b.cur) {
                     self.say(format!("language server: {}", crate::sys::why(&e)));
                 }
+                self.asked = Some(asked);
             }
             None => self.say("no language server for this file"),
         }
+    }
+
+    /// Jumps to a definition, unless keys or clicks came in since it was asked for: they were
+    /// meant for the file on screen.
+    fn got_def(&mut self, p: &Path, at: Pos, from: &(PathBuf, Pos)) {
+        if self.asked.take_if(|a| a == from).is_none() {
+            return;
+        }
+        if let Some(b) = self.tabs.get(self.act) {
+            self.jumps.push((b.path.clone(), b.cur));
+        }
+        self.open(p);
+        if let Some(b) = self.cur() {
+            b.goto(at);
+        }
+        self.center();
     }
 
     fn back(&mut self) {
@@ -931,6 +943,7 @@ impl Code {
     /// Inserts pasted text at the cursor, or into the open prompt.
     pub fn paste(&mut self, s: &str) {
         self.confirm = None;
+        self.asked = None;
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(p) = &mut self.prompt {
             let one = s.lines().next().unwrap_or("");
@@ -988,6 +1001,7 @@ impl Code {
         let ct = k.modifiers.contains(M::CONTROL);
         let sh = k.modifiers.contains(M::SHIFT);
         let al = k.modifiers.contains(M::ALT);
+        self.asked = None;
         let asked = match k.code {
             K::Char('w') if ct => Some("close"),
             K::Char('q') if ct => Some("quit"),
@@ -1560,6 +1574,7 @@ impl Code {
             }
             MouseEventKind::Down(_) | MouseEventKind::Drag(_) => {
                 self.confirm = None;
+                self.asked = None;
                 let drag = matches!(m.kind, MouseEventKind::Drag(_));
                 if hit(hs.tree) && !drag {
                     let i = self.tree.top + usize::from(m.row - hs.tree.y);
@@ -2511,6 +2526,22 @@ mod tests {
         press(&mut c, K::Char('l'), M::NONE);
         c.got_items(&p, (0, 8), line, vec![item("len"), item("last")]);
         assert!(c.comp.is_some());
+    }
+
+    #[test]
+    fn a_late_definition_leaves_a_typing_user_alone() {
+        let (s, mut c) = view("call\n");
+        std::fs::write(s.join("b.txt"), "def\n").unwrap();
+        let other = s.join("b.txt").canonicalize().unwrap();
+        let from = (c.tabs[0].path.clone(), (0, 0));
+        c.asked = Some(from.clone());
+        press(&mut c, K::Char('x'), M::NONE);
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!((c.act, c.tabs.len()), (0, 1));
+        let from = (from.0, (0, 1));
+        c.asked = Some(from.clone());
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!(c.tabs[c.act].path, other);
     }
 
     #[test]

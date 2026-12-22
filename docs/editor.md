@@ -158,7 +158,7 @@ Trust also covers the filter programs of a git repository, see [Git marks](#git-
 | `ctrl+o` | jump back |
 | `f8` | next problem |
 
-Completions also pop up on their own after you type two letters of a word, and after `.`, `::` or `->`. Move with `up` and `down` (`pgup` `pgdn` for bigger steps), take one with `tab` or `enter`, close the list with `esc`. A list that arrives after you moved away from the word is not shown.
+Completions also pop up on their own after you type two letters of a word, and after `.`, `::` or `->`. Move with `up` and `down` (`pgup` `pgdn` for bigger steps), take one with `tab` or `enter`, close the list with `esc`. A list that arrives after you moved away from the word is not shown, and a definition that arrives after you pressed a key or clicked does not move you.
 
 Errors are underlined in red and warnings in the second accent colour. The line number takes the same colour, errors show as marks on the scrollbar, and the counts show on the right of the status line. When the cursor is on a problem, the status line shows its message. `f8` jumps to the next problem of the worst kind in the file.
 

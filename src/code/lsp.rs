@@ -61,8 +61,8 @@ pub enum Event {
     Diags(PathBuf, Vec<Diag>),
     /// Completion suggestions for the request at this position, with that line as it was then.
     Items(PathBuf, Pos, String, Vec<Item>),
-    /// Where a definition is.
-    Def(PathBuf, Pos),
+    /// Where a definition is, and the file and position that was asked about.
+    Def(PathBuf, Pos, (PathBuf, Pos)),
     /// A status line message, such as the server failing.
     Note(String),
 }
@@ -70,7 +70,7 @@ pub enum Event {
 enum Req {
     Init,
     Complete(PathBuf, Pos, String),
-    Def,
+    Def(PathBuf, Pos),
 }
 
 /// Command line of the language server for language `lang`, when one is installed.
@@ -494,7 +494,7 @@ impl Lsp {
             return Ok(());
         }
         let ps = json!({"textDocument": {"uri": uri(p)}, "position": self.pos(p, at)});
-        self.request("textDocument/definition", ps, Req::Def)
+        self.request("textDocument/definition", ps, Req::Def(p.to_path_buf(), at))
     }
 
     /// Handles everything the server sent since the last call.
@@ -633,7 +633,7 @@ impl Lsp {
                     .collect();
                 Some(Event::Items(p, at, line, items))
             }
-            Req::Def => {
+            Req::Def(from, was) => {
                 let loc = if r.is_array() {
                     r.get(0)
                 } else {
@@ -650,7 +650,7 @@ impl Lsp {
                 };
                 let p = path(u)?;
                 let at = self.unpos(&p, &rng["start"]);
-                Some(Event::Def(p, at))
+                Some(Event::Def(p, at, (from, was)))
             }
         }
     }
