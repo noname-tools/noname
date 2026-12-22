@@ -109,6 +109,8 @@ The permission mode decides how often you are asked. `shift+tab` switches to the
 | auto | Claude Code decides for itself which actions are safe and asks you much less. |
 | bypass | Nothing is asked. The agent can do anything your user account can do. Use it only in a place where mistakes don't matter, like a throwaway container. |
 
+When Claude Code switches the mode itself, for example to plan before a bigger task, noname shows that mode too.
+
 `shift+tab` goes default, accept edits, plan, auto, and back to default. Bypass only joins the cycle when the session started in it, for example with Claude Code's `--dangerously-skip-permissions` flag, or when bypass is your default permission.
 
 These are Claude Code's modes. Other engines have their own permission systems, and some modes may not mean the same there. See [engines.md](engines.md).

@@ -4419,6 +4419,20 @@ impl App {
                     self.mode = i;
                 }
             }
+            // claude switches the mode itself, to plan for one. While a switch of ours has no
+            // answer yet, the line may still name the mode before it
+            "system" if e["subtype"] == "status" => {
+                let pm = sv(&e, "permissionMode");
+                if let Some(i) = PM.iter().position(|x| *x == pm)
+                    && i != self.mode
+                    && let Some(l) = cl(&mut self.en)
+                    && l.pm.is_empty()
+                {
+                    l.args = with_mode(&l.args, PM[i]);
+                    self.mode = i;
+                    self.tm = self.t.max(1);
+                }
+            }
             "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
                 let tb = self.tb;
                 let c = self
@@ -7441,6 +7455,19 @@ mod queue_tests {
             matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('w')),
             "{:?}",
             a.bs
+        );
+    }
+
+    #[test]
+    fn a_mode_claude_changes_itself_is_shown_and_kept() {
+        let (mut a, _c) = fake();
+        a.mode = 4;
+        a.ev(json!({"type": "system", "subtype": "status", "status": null, "permissionMode": "plan", "session_id": "s"}));
+        assert_eq!(a.mode, 2);
+        let args = cl(&mut a.en).map(|l| l.args.clone()).unwrap_or_default();
+        assert!(
+            args.windows(2).any(|w| w == ["--permission-mode", "plan"]),
+            "{args:?}"
         );
     }
 
