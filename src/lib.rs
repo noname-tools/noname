@@ -481,6 +481,13 @@ pub const CMDS: [(&str, &str); 12] = [
     ("help", "keys and commands"),
 ];
 
+/// Why a copied text is only inside noname.
+const NOCLIP: &str = if cfg!(any(windows, target_os = "macos")) {
+    "the system clipboard did not take it"
+} else {
+    "no wl-copy/xclip"
+};
+
 /// noname's keys, the answer to `/help`.
 pub(crate) const HELP: &str = "enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]";
 
@@ -1377,34 +1384,39 @@ impl App {
     }
 
     /// Puts a line into the chat that says what did not work, why and what to do. The same line
-    /// is not repeated before the next message, so something that fails on every tick shows once.
+    /// is not written twice before the next message, the footer says it again instead.
     pub(crate) fn fail(&mut self, m: impl Into<String>) {
         let m = m.into();
-        let said = self
-            .bs
+        let said = self.said(&m);
+        // a line that is covered, scrolled away or already there is not noticed
+        let unseen = said || self.over() || self.scr.get() > 0;
+        let short = m.split("  ·  ").next().unwrap_or_default().to_string();
+        match &mut self.code {
+            Some(c) if self.cv => c.say(short),
+            _ if unseen => self.toast(short),
+            _ => {}
+        }
+        if !said {
+            self.bs.push(B::Err(m));
+        }
+    }
+
+    fn said(&self, m: &str) -> bool {
+        self.bs
             .iter()
             .rev()
             .take_while(|b| !matches!(b, B::U(..)))
-            .any(|b| matches!(b, B::Err(x) if *x == m));
-        if said {
-            return;
-        }
-        // what covers the chat covers the line too
-        let short = m.split("  ·  ").next().unwrap_or_default().to_string();
-        let over = self.over();
-        match &mut self.code {
-            Some(c) if self.cv => c.say(short),
-            _ if over => self.toast(short),
-            _ => {}
-        }
-        self.bs.push(B::Err(m));
+            .any(|b| matches!(b, B::Err(x) if x == m))
     }
 
     /// Shows what was reported from places that have no chat to write into.
     fn complaints(&mut self) {
         let v = std::mem::take(&mut *errs());
         for m in v {
-            self.fail(m);
+            // what fails on every tick is said once
+            if !self.said(&m) {
+                self.fail(m);
+            }
         }
     }
 
@@ -1751,7 +1763,7 @@ impl App {
             format!("copied {n} chars")
         } else {
             format!(
-                "copied {n} chars · no wl-copy/xclip{}",
+                "copied {n} chars · {NOCLIP}{}",
                 if rclick() {
                     ", right-click pastes here"
                 } else {
@@ -6943,6 +6955,28 @@ mod fix_tests {
     }
 
     #[test]
+    fn the_same_error_again_shows_in_the_footer() {
+        let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let mut a = App::new();
+        a.fail("pasting did not work: x  ·  y");
+        a.toast = None;
+        errs().push("pasting did not work: x  ·  y".into());
+        a.complaints();
+        assert!(a.toast.is_none());
+        a.fail("pasting did not work: x  ·  y");
+        assert!(a.toast.is_some());
+    }
+
+    #[test]
+    fn an_error_shows_in_the_footer_when_the_chat_is_scrolled_up() {
+        let mut a = App::new();
+        a.smax.set(100);
+        a.scr.set(50);
+        a.fail("pasting did not work: x  ·  y");
+        assert!(a.toast.is_some());
+    }
+
+    #[test]
     fn an_error_stays_in_the_chat_once_until_the_next_message() {
         let mut a = App::new();
         let n = |a: &App| a.bs.iter().filter(|b| matches!(b, B::Err(_))).count();
@@ -6979,7 +7013,7 @@ mod fix_tests {
         a.bs.push(B::T("one answer".into()));
         a.copylast(/* code = */ false);
         assert!(
-            a.toast.as_ref().is_some_and(|t| t.0.contains("no wl-copy")),
+            a.toast.as_ref().is_some_and(|t| t.0.contains(NOCLIP)),
             "{:?}",
             a.toast
         );
@@ -7674,7 +7708,7 @@ mod audit_fix_tests {
         let mut a = App::new();
         a.copied("abc".into(), false);
         assert_eq!(a.clip, "abc");
-        assert!(a.toast.as_ref().is_some_and(|t| t.0.contains("no wl-copy")));
+        assert!(a.toast.as_ref().is_some_and(|t| t.0.contains(NOCLIP)));
     }
 
     #[test]

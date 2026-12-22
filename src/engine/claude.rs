@@ -20,6 +20,8 @@ pub(crate) struct Lv {
     deaf: bool,
     /// When esc asked the running turn to end, until it has.
     int: Option<Instant>,
+    /// Whether noname ended this claude itself, so its end is no surprise.
+    felled: bool,
     rx: Receiver<Value>,
     ch: Child,
     rid: u64,
@@ -199,6 +201,7 @@ impl Engine for Lv {
     fn stop(&mut self) -> bool {
         if self.inp.stuck() {
             // it would not read the interrupt either
+            self.felled = true;
             bury(&mut self.ch, || ());
             return true;
         }
@@ -2680,6 +2683,7 @@ impl App {
             inp,
             deaf: false,
             int: None,
+            felled: false,
             rx,
             ch,
             rid: 0,
@@ -3511,6 +3515,7 @@ impl App {
         bury(&mut l.ch, || ());
         (l.ch, l.inp, l.rx) = (ch, inp, rx);
         l.deaf = false;
+        (l.int, l.felled) = (None, false);
         l.args = a;
         l.ld = l.sid.clone();
         l.dead = false;
@@ -4582,6 +4587,7 @@ impl App {
             "_eof" => {
                 self.busy = false;
                 let mut lost = 0;
+                let mut felled = false;
                 let mut status = String::new();
                 if let Some(l) = cl(&mut self.en) {
                     // none while it still runs, and then there is nothing to tell
@@ -4592,6 +4598,8 @@ impl App {
                     }
                     bury(&mut l.ch, || ());
                     l.dead = true;
+                    l.int = None;
+                    felled = l.felled;
                     l.areq = None;
                     l.pq.clear();
                     l.rwp = None;
@@ -4614,9 +4622,11 @@ impl App {
                 }
                 self.qa = None;
                 self.sb = None;
-                self.fail(format!(
-                    "claude exited{status}  ·  your next message starts it again"
-                ));
+                if !felled {
+                    self.fail(format!(
+                        "claude exited{status}  ·  your next message starts it again"
+                    ));
+                }
                 for l in sv(&e, "stderr").lines() {
                     self.bs.push(B::Sys(one(l, 200)));
                 }
@@ -4708,10 +4718,12 @@ impl App {
             && let Some(l) = cl(&mut self.en)
             && l.int.is_some_and(|t| t.elapsed() > ENDS)
         {
-            l.int = None;
+            (l.int, l.felled) = (None, true);
             bury(&mut l.ch, || ());
-            self.bs
-                .push(B::Sys("claude did not react to esc and is ended".into()));
+            self.bs.push(B::Sys(
+                "claude did not react to esc and is ended  ·  your next message starts it again"
+                    .into(),
+            ));
         }
         let Some(l) = cl(&mut self.en) else { return };
         let got = match l.load.as_ref().map(|x| x.rx.try_recv()) {
@@ -4878,6 +4890,7 @@ impl App {
             inp,
             deaf: false,
             int: None,
+            felled: false,
             rx,
             ch,
             rid: 0,
@@ -5482,6 +5495,7 @@ mod queue_tests {
             inp,
             deaf: false,
             int: None,
+            felled: false,
             rx,
             ch,
             rid: 0,
@@ -5694,6 +5708,10 @@ mod queue_tests {
         buried();
         a.ev(json!({"type": "_eof"}));
         assert!(!a.busy);
+        assert!(
+            !a.bs.iter().any(|b| matches!(b, B::Err(_))),
+            "it was ended on purpose"
+        );
 
         let (mut a, _c) = fake();
         a.bs.clear();
@@ -6828,6 +6846,16 @@ mod queue_tests {
             .busy = false;
         a.csev(crate::cm::Se::Done(json!({})));
         assert!(!a.busy);
+    }
+
+    #[test]
+    fn the_time_since_esc_ends_with_its_claude() {
+        let (mut a, _c) = fake();
+        a.busy = true;
+        a.stop();
+        assert!(cl(&mut a.en).is_some_and(|l| l.int.is_some()));
+        a.ev(json!({"type": "_eof"}));
+        assert!(cl(&mut a.en).is_some_and(|l| l.int.is_none()));
     }
 
     #[test]

@@ -372,6 +372,7 @@ pub(crate) fn why(e: &std::io::Error) -> String {
     }
     match e.kind() {
         K::NotFound => "it does not exist".into(),
+        K::AlreadyExists => "something with that name is already there".into(),
         K::PermissionDenied => "no permission".into(),
         K::StorageFull | K::QuotaExceeded => "the disk is full".into(),
         K::ReadOnlyFilesystem => "the disk is read-only".into(),

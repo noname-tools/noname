@@ -162,11 +162,22 @@ pub(crate) struct Cli<P: Proto> {
 fn advice(name: &str, why: &str) -> String {
     let l = why.to_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| l.contains(w));
-    if has(&["429", "rate limit", "usage limit", "quota"]) {
+    let num = |n: &str| {
+        l.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == n)
+    };
+    if num("429") || has(&["rate limit", "usage limit", "quota"]) {
         format!("the usage limit is reached ({why})  ·  send the message again later")
-    } else if has(&["401", "unauthorized", "not logged in", "log in"]) {
+    } else if num("401") || has(&["unauthorized", "not logged in", "please log in"]) {
         format!("you are not signed in ({why})  ·  run `{name}` once in a terminal and sign in")
-    } else if has(&["could not resolve", "network", "connection", "timed out"]) {
+    } else if has(&[
+        "could not resolve",
+        "network is unreachable",
+        "network error",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+    ]) {
         format!("no connection ({why})  ·  check the internet and send the message again")
     } else {
         format!("{why}  ·  send the message again")
@@ -916,6 +927,21 @@ mod tests {
             !v.iter()
                 .any(|e| matches!(e, Ev::Err(_) | Ev::Reply(_) | Ev::Failed))
         );
+    }
+
+    #[test]
+    fn advice_is_not_picked_by_a_part_of_a_word() {
+        for (why, bad) in [
+            (
+                "thread 'main' panicked at core/src/codex.rs:4291:14",
+                "usage limit",
+            ),
+            ("cannot open the log in /home/u/.codex/log", "not signed in"),
+            ("MCP server files: connection closed", "check the internet"),
+        ] {
+            let m = advice("codex", why);
+            assert!(!m.contains(bad), "{m}");
+        }
     }
 
     #[test]

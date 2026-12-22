@@ -403,6 +403,8 @@ fn grep_with(root: &Path, q: &str, rg: bool) -> Result<Vec<Hit>, String> {
     c.current_dir(root);
     if rg {
         c.args([
+            // a folder that cannot be read is not a search that failed
+            "--no-messages",
             "--line-number",
             "--no-heading",
             "--color=never",
@@ -414,7 +416,9 @@ fn grep_with(root: &Path, q: &str, rg: bool) -> Result<Vec<Hit>, String> {
             q,
         ]);
     } else {
-        c.env("GIT_NO_LAZY_FETCH", "1")
+        // the message below is only known in English
+        c.env("LC_ALL", "C")
+            .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "none")
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
             .args(["grep", "-n", "-I", "-F", "-i", "--untracked", "-e", q]);
@@ -429,7 +433,8 @@ fn grep_with(root: &Path, q: &str, rg: bool) -> Result<Vec<Hit>, String> {
             )
         })?;
     // both end with 1 when nothing matched; rg also ends with 2 when only some files failed
-    if matches!(o.status.code(), Some(0 | 1)) || !o.stdout.is_empty() {
+    if matches!(o.status.code(), Some(0 | 1)) || !o.stdout.is_empty() || (rg && o.stderr.is_empty())
+    {
         return Ok(hits(&String::from_utf8_lossy(&o.stdout)));
     }
     let err = String::from_utf8_lossy(&o.stderr);
@@ -488,6 +493,23 @@ pub fn score(p: &str, q: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn one_locked_folder_is_not_a_failed_search() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::sys::which("rg").is_none() {
+            return; // lint-allow(test-cannot-fail): without ripgrep there is no such search to test
+        }
+        let s = crate::scratch::Scratch::new("code-lock");
+        std::fs::write(s.join("a.txt"), "needle").unwrap();
+        let l = s.join("locked");
+        std::fs::create_dir(&l).unwrap();
+        std::fs::set_permissions(&l, PermissionsExt::from_mode(0o000)).unwrap();
+        let r = grep_with(s.path(), "nothing like it", true).map(|v| v.len());
+        std::fs::set_permissions(&l, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(r, Ok(0));
+    }
 
     #[cfg(unix)]
     #[test]

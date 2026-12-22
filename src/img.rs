@@ -293,6 +293,7 @@ fn uris(b: &[u8]) -> Vec<PathBuf> {
 /// Reads the macOS clipboard (through `osascript`) and returns an image, image files, text or nothing.
 #[cfg(target_os = "macos")]
 pub fn clip() -> Clip {
+    HUNG.store(false, SeqCst);
     let Ok(dir) = crate::sys::tmpdir("clip") else {
         return Clip::Empty;
     };
@@ -327,6 +328,7 @@ pub fn clip_any() -> Clip {
 /// Reads the Windows clipboard and returns an image, image files, text or nothing.
 #[cfg(windows)]
 pub fn clip() -> Clip {
+    HUNG.store(false, SeqCst);
     clip_win(/* txt = */ false)
 }
 
@@ -475,6 +477,7 @@ fn clip_win_in(txt: bool, dir: &Path) -> Clip {
 /// Reads the clipboard through `wl-paste` or `xclip` and returns an image, image files, text or nothing.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn clip() -> Clip {
+    HUNG.store(false, SeqCst);
     let wl = std::env::var_os("WAYLAND_DISPLAY").is_some()
         && crate::sys::which("wl-paste").is_some()
         && !crate::sys::xclip_first();

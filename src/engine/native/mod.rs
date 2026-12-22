@@ -1094,6 +1094,9 @@ fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
         }
         429 => format!("the limit is reached ({e})  ·  wait a moment and send the message again"),
         500.. => format!("the server has a problem ({e})  ·  send the message again later"),
+        // the same message would only fail the same way
+        404 => format!("{e}  ·  pick another model with /model"),
+        400 | 413 | 422 => format!("{e}  ·  /clear starts a new chat, /model picks another model"),
         _ => format!("{e}  ·  send the message again"),
     }
 }
@@ -1518,6 +1521,10 @@ mod tests {
         let m = advice(&p, 401, "HTTP 401 without a message");
         assert!(m.ends_with("check the variable X_API_KEY"), "{m}");
         assert!(advice(&p, 429, "slow down").starts_with("the limit is reached (slow down)"));
+        for s in [400, 404, 413] {
+            let m = advice(&p, s, "no such model");
+            assert!(m.contains("/model") && !m.contains("again"), "{m}");
+        }
     }
 
     #[test]

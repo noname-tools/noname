@@ -51,7 +51,7 @@ pub(crate) fn arm() -> Result<Ph, String> {
         std::fs::create_dir_all(d.join(s)).map_err(|e| unwritable(&d.join(s), &e))?;
     }
     std::fs::write(d.join("target"), me()).map_err(|e| unwritable(&d.join("target"), &e))?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         let mut c = std::process::Command::new("systemctl");
         c.args(["--user", "start", "slashphone.service"]);
@@ -71,7 +71,7 @@ fn unwritable(p: &std::path::Path, e: &std::io::Error) -> String {
 }
 
 /// Runs the command that starts the service without holding up the window, and says when that failed.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn start(mut c: std::process::Command) {
     let dead = || {
         crate::report(
@@ -88,6 +88,8 @@ fn start(mut c: std::process::Command) {
                 }
             });
         }
+        // without systemd another program receives, the folder both share is there already
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => dead(),
     }
 }
@@ -201,16 +203,23 @@ mod tests {
         assert!(!t.chars().any(char::is_control));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_service_that_does_not_start_is_said() {
         let _g = crate::ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
-        start(std::process::Command::new("noname-no-such-program"));
-        assert!(
+        let said = || {
             crate::errs()
                 .iter()
                 .any(|m| m.starts_with("/phone does not receive: "))
-        );
+        };
+        start(std::process::Command::new("noname-no-such-program"));
+        assert!(!said(), "no systemd is no error");
+        start(std::process::Command::new("false"));
+        let t0 = Instant::now();
+        while !said() {
+            assert!(t0.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

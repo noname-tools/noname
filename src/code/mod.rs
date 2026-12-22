@@ -1473,6 +1473,12 @@ impl Code {
                     crate::img::Clip::Text(t) => t,
                     _ => self.clip.clone(),
                 };
+                if t.is_empty()
+                    && let Some(m) = crate::img::trouble()
+                {
+                    self.say(m);
+                    return;
+                }
                 self.paste(&t);
                 return;
             }
