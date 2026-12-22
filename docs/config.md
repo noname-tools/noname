@@ -112,7 +112,7 @@ accent  = #e0362b
 base    = #0a0a0a
 ```
 
-The keys are `fg`, `bright`, `muted`, `faint`, `accent`, `accent2`, `soft`, `cyan`, `green`, `red`, `pink`, `base` and `desc` (the text shown in the picker). A file named like a built-in theme replaces it. noname reads themes at start. What each key colours is in [looks.md](looks.md#your-own-theme).
+The keys are `fg`, `bright`, `muted`, `faint`, `accent`, `accent2`, `soft`, `cyan`, `green`, `red`, `pink`, `base` and `desc` (the text shown in the picker). A file named like a built-in theme replaces it. noname reads themes at start and on every `/theme`. What each key colours is in [looks.md](looks.md#your-own-theme).
 
 ### Engines
 

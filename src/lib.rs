@@ -71,6 +71,7 @@ use text::{PSEN, PTAG, tokend};
 pub mod pal {
     use ratatui::style::Color;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{OnceLock, PoisonError, RwLock};
 
     /// One colour theme: a name, a short description and twelve colours.
     #[derive(Clone, Copy)]
@@ -126,7 +127,13 @@ pub mod pal {
     ];
 
     static CUR: AtomicUsize = AtomicUsize::new(0);
-    static ALL: std::sync::OnceLock<Vec<Theme>> = std::sync::OnceLock::new();
+    static ALL: OnceLock<RwLock<Loaded>> = OnceLock::new();
+
+    /// The themes in use and the theme files they were built from.
+    struct Loaded {
+        files: Vec<(String, String)>,
+        all: &'static [Theme],
+    }
 
     const KEYS: [&str; 12] = [
         "fg", "bright", "muted", "faint", "accent", "accent2", "soft", "cyan", "green", "red",
@@ -189,43 +196,79 @@ pub mod pal {
     pub(crate) fn themefile(p: &std::path::Path) -> Option<String> {
         // lint-allow(swallowed-error): a theme file that cannot be inspected is skipped like one that is not there
         if std::fs::metadata(p).ok()?.len() > 64 << 10 {
-            eprintln!("noname: theme file {} is over 64 KB, skipped", p.display());
             return None;
         }
-        crate::readopt(p)
+        // lint-allow(swallowed-error): the caller reports the skipped file by name, on screen while the UI runs
+        std::fs::read_to_string(p).ok()
     }
 
-    fn user() -> Vec<Theme> {
+    /// The user's theme files as sorted (name, text) pairs, and the names of those that could not be used.
+    fn files() -> (Vec<(String, String)>, Vec<String>) {
+        let (mut v, mut bad) = (Vec::new(), Vec::new());
         let Ok(rd) = std::fs::read_dir(dir()) else {
-            return Vec::new();
+            return (v, bad);
         };
-        let mut v: Vec<(String, String)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if !is_theme(&p) {
-                    return None;
-                }
-                let n = p.file_stem()?.to_str()?.to_lowercase();
-                Some((n, themefile(&p)?))
-            })
-            .collect();
+        for p in rd.flatten().map(|e| e.path()).filter(|p| is_theme(p)) {
+            let Some(n) = p.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            match themefile(&p) {
+                Some(s) => v.push((n.to_lowercase(), s)),
+                None => bad.push(n.to_string()),
+            }
+        }
         v.sort();
-        v.iter().map(|(n, s)| parse(n, s)).collect()
+        (v, bad)
+    }
+
+    /// The built-in themes plus those in `files`, where a file named like a built-in theme replaces it.
+    fn merge(files: &[(String, String)]) -> Vec<Theme> {
+        let mut v = BUILTIN.to_vec();
+        for (n, s) in files {
+            let t = parse(n, s);
+            match v.iter().position(|b| b.name == t.name) {
+                Some(i) => v[i] = t,
+                None => v.push(t),
+            }
+        }
+        v
+    }
+
+    fn loaded() -> &'static RwLock<Loaded> {
+        ALL.get_or_init(|| {
+            let (files, bad) = files();
+            for n in bad {
+                eprintln!("noname: theme file {n} is unreadable or over 64 KB, skipped");
+            }
+            let all = merge(&files).leak();
+            RwLock::new(Loaded { files, all })
+        })
     }
 
     /// All themes: the built-in ones plus the user's, where a user theme with the same name replaces a built-in one.
     pub fn all() -> &'static [Theme] {
-        ALL.get_or_init(|| {
-            let mut v = BUILTIN.to_vec();
-            for t in user() {
-                match v.iter().position(|b| b.name == t.name) {
-                    Some(i) => v[i] = t,
-                    None => v.push(t),
-                }
-            }
-            v
-        })
+        loaded().read().unwrap_or_else(PoisonError::into_inner).all
+    }
+
+    /// Reads the theme files again and keeps the active theme by name; the default theme takes over
+    /// when its file is gone. Returns the names of files that could not be used.
+    pub(crate) fn reload() -> Vec<String> {
+        let (files, bad) = files();
+        let mut l = loaded().write().unwrap_or_else(PoisonError::into_inner);
+        // the old list stays in memory for whoever still holds it, so only build a new one on a change
+        if l.files != files {
+            let all = merge(&files).leak();
+            CUR.store(moved(l.all, cur(), all), Ordering::Relaxed);
+            *l = Loaded { files, all };
+        }
+        bad
+    }
+
+    /// The index in `new` of the theme at `i` in `old`, or 0 when it is gone.
+    fn moved(old: &[Theme], i: usize, new: &[Theme]) -> usize {
+        old.get(i)
+            .and_then(|o| new.iter().position(|t| t.name == o.name))
+            .unwrap_or(0)
     }
 
     /// Index of the active theme in `all`.
@@ -340,6 +383,27 @@ pub mod pal {
             assert_eq!(t.c[9], 0xff0000);
             assert_eq!(t.c[10], BUILTIN[0].c[10]);
             assert_eq!(t.c[11], BUILTIN[0].c[11]);
+        }
+
+        fn file(n: &str, s: &str) -> (String, String) {
+            (n.to_string(), s.to_string())
+        }
+
+        #[test]
+        fn theme_files_add_to_the_built_in_themes_or_replace_them() {
+            let v = merge(&[file("mocha", "accent = #010203"), file("mine", "")]);
+            assert_eq!(v.len(), BUILTIN.len() + 1);
+            assert_eq!(v[3].c[4], 0x010203);
+            assert_eq!(v[5].name, "mine");
+        }
+
+        #[test]
+        fn the_active_theme_keeps_its_name_when_files_change() {
+            let old = merge(&[file("mine", "")]);
+            let new = merge(&[file("another", ""), file("mine", "")]);
+            assert_eq!(new[moved(&old, 5, &new)].name, "mine");
+            assert_eq!(moved(&new, 5, &old), 0);
+            assert_eq!(moved(&old, 3, &new), 3);
         }
     }
 }
@@ -2195,6 +2259,10 @@ impl App {
         }
         if c0 == "theme" {
             let a0 = a0.trim();
+            let bad = pal::reload();
+            if !bad.is_empty() {
+                self.toast(format!("theme file skipped  {}", bad.join(", ")));
+            }
             if a0.is_empty() {
                 self.tp = Some((pal::cur(), pal::cur()));
             } else if let Some(i) = pal::find(a0) {
