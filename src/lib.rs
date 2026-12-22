@@ -3914,10 +3914,23 @@ impl App {
             // the bytes of an ASCII query match nothing but ASCII letters, so most lines need no copy;
             // only two letters outside of ASCII have a small form in it
             if ascii && (l.is_ascii() || !l.contains(['\u{130}', '\u{212a}'])) {
+                let mut cw = vec![];
+                let mut cells = |a: usize, b: usize| -> usize {
+                    if l.is_ascii() {
+                        return l[a..b].bytes().filter(|c| !c.is_ascii_control()).count();
+                    }
+                    // a character can be part of a wider sign, so the whole line is measured, but
+                    // only one with a hit, as that takes time
+                    if cw.is_empty() {
+                        cw = charw(l);
+                    }
+                    let n = l[..a].chars().count();
+                    cw[n..].iter().take(l[a..b].chars().count()).sum()
+                };
                 let (mut x, mut done) = (0, 0);
                 while let Some(a) = seek(l.as_bytes(), raw, done) {
-                    let (from, b) = (x + cells(&l[done..a]), a + raw.len());
-                    let w = cells(&l[a..b]);
+                    let (from, b) = (x + cells(done, a), a + raw.len());
+                    let w = cells(a, b);
                     o.push((i, from, w));
                     (x, done) = (from + w, b);
                 }
@@ -4525,11 +4538,6 @@ pub fn altgr(mut k: KeyEvent) -> KeyEvent {
         k.modifiers.remove(Km::CONTROL | Km::ALT);
     }
     k
-}
-
-/// Columns `s` takes.
-fn cells(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// Where `b` first reads the lower case ASCII text `q` in any case, from byte `from` on.
@@ -7651,9 +7659,13 @@ mod fix_tests {
             assert_eq!(seek(s.as_bytes(), b"needle", n + 1), Some(n + 76), "{n}");
         }
         let mut a = App::new();
-        *a.btx.borrow_mut() = ["\u{25cf} 界 ab界AB".into()].into();
+        *a.btx.borrow_mut() = [
+            "\u{25cf} 界 ab界AB".into(),
+            "\u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3} ab\u{301} ab".into(),
+        ]
+        .into();
         a.fs = Some(("ab".into(), (0, 0)));
-        assert_eq!(*a.fhits(), vec![(0, 5, 2), (0, 9, 2)]);
+        assert_eq!(*a.fhits(), vec![(0, 5, 2), (0, 9, 2), (1, 6, 2), (1, 9, 2)]);
     }
 
     #[test]
