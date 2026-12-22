@@ -450,14 +450,22 @@ fn init() -> Value {
     v
 }
 
+/// Commands of interactive Claude Code that noname has a window for.
+const OWN: [(&str, &str); 2] = [
+    (
+        "permissions",
+        "what Claude may do without asking, and what never",
+    ),
+    ("add-dir", "let Claude work in another folder too"),
+];
+
 /// Slash commands that `claude -p` answers with "isn't available in this environment"
 /// (measured with Claude Code 2.1.353); more are learned at run time from `unavailable_headless`.
 static TTY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-const TTY0: [(&str, &str); 31] = [
+const TTY0: [(&str, &str); 29] = [
     ("login", "sign in or switch Anthropic accounts"),
     ("logout", "sign out from your Anthropic account"),
-    ("add-dir", "add a working directory"),
     ("branch", "branch the conversation at this point"),
     (
         "export",
@@ -467,7 +475,6 @@ const TTY0: [(&str, &str); 31] = [
     ("ide", "manage IDE integrations"),
     ("keybindings", "edit Claude Code keybindings"),
     ("memory", "edit Claude memory files"),
-    ("permissions", "manage allow and deny tool permission rules"),
     ("plugin", "manage Claude Code plugins"),
     ("privacy-settings", "view and update privacy settings"),
     ("release-notes", "view Claude Code release notes"),
@@ -769,16 +776,7 @@ fn trusts(cfg: &Value, cwd: &std::path::Path) -> bool {
     let Some(n) = cwd.ancestors().position(|d| d.join(".git").exists()) else {
         return cwd.ancestors().any(ok);
     };
-    let main = cwd
-        .ancestors()
-        .nth(n)
-        // lint-allow(swallowed-error): a `.git` folder fails to read as a file, and only a worktree's `.git` file names a main checkout
-        .and_then(|d| std::fs::read_to_string(d.join(".git")).ok())
-        .and_then(|g| {
-            let p = g.trim().strip_prefix("gitdir:")?.trim().to_string();
-            p.find("/.git/worktrees/")
-                .map(|i| std::path::PathBuf::from(&p[..i]))
-        });
+    let main = cwd.ancestors().nth(n).and_then(crate::sys::main_checkout);
     cwd.ancestors().take(n + 1).any(ok) || main.is_some_and(|m| ok(&m))
 }
 
@@ -2702,6 +2700,7 @@ impl App {
             for (a, b) in CMDS
                 .iter()
                 .filter(|c| matches!(c.0, "status" | "config" | "usage" | "stats"))
+                .chain(&OWN)
             {
                 if !v.iter().any(|x| x.0 == *a) {
                     v.push((a.to_string(), b.to_string()));
@@ -2956,6 +2955,8 @@ impl App {
                 );
                 self.stitle = t;
             }
+            "permissions" | "allowed-tools" => self.prmopen(0, None),
+            "add-dir" => self.prmopen(crate::perms::FOLDERS, Some(arg)),
             "remote-control" | "rc" if self.claude() => {
                 let on = match arg.trim() {
                     "on" => true,
@@ -3029,6 +3030,17 @@ impl App {
                 self.sendcmd(r);
             }
         }
+    }
+
+    /// Opens the `/permissions` window on list `tab`, with `new` as the start of a new rule.
+    fn prmopen(&mut self, tab: usize, new: Option<&str>) {
+        // the window shows no rules of a project that cannot be found
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut p = crate::perms::Panel::open(tab, &cwd, std::path::Path::new(&claude_dir()));
+        if let Some(t) = new {
+            p.add(t.trim());
+        }
+        self.prm = Some(p);
     }
 
     /// Sends `/r` to Claude with the pasted text and the images its tokens stand for.
