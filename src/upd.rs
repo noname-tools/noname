@@ -115,6 +115,11 @@ impl Track {
         }
     }
 
+    /// The choice before this one, the other way round from [`Track::next`].
+    pub fn prev(self) -> Track {
+        self.next().next()
+    }
+
     fn parse(s: &str) -> Track {
         match s.trim() {
             "off" => Track::Off,
@@ -135,7 +140,8 @@ pub fn track() -> Track {
         .unwrap_or(Track::Stable)
 }
 
-fn no_update_env() -> bool {
+/// Whether `NONAME_NO_UPDATE` turns updates off, whatever the config file says.
+pub(crate) fn no_update_env() -> bool {
     std::env::var("NONAME_NO_UPDATE").is_ok_and(|v| env_on(&v))
 }
 

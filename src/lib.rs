@@ -2214,9 +2214,31 @@ impl App {
         }
     }
 
+    /// Steps the update track. With `NONAME_NO_UPDATE` (`held`) the row shows off and the saved
+    /// choice stays.
+    fn stepupd(&mut self, up: bool, held: bool) {
+        if upd::managed().is_some() {
+            return;
+        }
+        if held {
+            self.toast("updates are off while NONAME_NO_UPDATE is set");
+            return;
+        }
+        let t = upd::track();
+        let t = if up { t.next() } else { t.prev() };
+        match upd::set_track(t) {
+            Ok(()) => self.toast(format!("updates  {}", t.name())),
+            Err(e) => self.fail(format!(
+                "the update choice was not saved: {}  ·  check your config folder",
+                sys::why(&e)
+            )),
+        }
+    }
+
     /// Steps settings row `r` back one value (left arrow). Only rows with an ordered list of values react.
     fn nback(&mut self, r: Setting) {
         match r {
+            Setting::Updates => self.stepupd(/* up = */ false, upd::no_update_env()),
             Setting::DefaultEngine => {
                 engine::reg::set_default_pick(None);
                 self.toast("default engine  claude");
@@ -2235,17 +2257,7 @@ impl App {
     fn nrun(&mut self, r: Setting) {
         let on = |b: bool| if b { "on" } else { "off" };
         match r {
-            Setting::Updates if upd::managed().is_some() => {}
-            Setting::Updates => {
-                let t = upd::track().next();
-                match upd::set_track(t) {
-                    Ok(()) => self.toast(format!("updates  {}", t.name())),
-                    Err(e) => self.fail(format!(
-                        "the update choice was not saved: {}  ·  check your config folder",
-                        sys::why(&e)
-                    )),
-                }
-            }
+            Setting::Updates => self.stepupd(/* up = */ true, upd::no_update_env()),
             Setting::DefaultEngine => {
                 self.ns = None;
                 self.allmodels();
@@ -6300,6 +6312,17 @@ mod ctrlc_tests {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn left_steps_the_updates_row_and_the_env_variable_keeps_the_saved_choice() {
+        let mut a = App::new();
+        a.nback(Setting::Updates);
+        assert!(a.toast.take().is_some_and(|t| t.0.starts_with("updates")));
+        a.stepupd(/* up = */ true, /* held = */ true);
+        assert!(a.toast.is_some_and(|t| t.0.contains("NONAME_NO_UPDATE")));
+        assert_eq!(upd::Track::Stable.prev(), upd::Track::Off);
+        assert_eq!(upd::Track::Nightly.prev(), upd::Track::Stable);
+    }
 
     #[test]
     fn menu_rows_keep_their_order_and_labels() {
