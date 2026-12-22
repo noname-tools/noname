@@ -2581,7 +2581,7 @@ mod tests {
     fn a_late_definition_leaves_a_typing_user_alone() {
         let (s, mut c) = view("call\n");
         std::fs::write(s.join("b.txt"), "def\n").unwrap();
-        let other = s.join("b.txt").canonicalize().unwrap();
+        let other = crate::sys::unverbatim(s.join("b.txt").canonicalize().unwrap());
         let from = (c.tabs[0].path.clone(), (0, 0));
         c.asked = Some(from.clone());
         press(&mut c, K::Char('x'), M::NONE);
