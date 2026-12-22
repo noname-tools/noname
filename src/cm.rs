@@ -316,7 +316,18 @@ fn menu(sc: &str) -> Option<Menu> {
         .filter(|l| !l.trim().is_empty())
         .collect();
     let row = |l: &str| l.trim().trim_start_matches('❯').trim_start().to_string();
-    let first = v.iter().rposition(|l| row(l).starts_with("1. "))?;
+    let col = |l: &str| l.chars().take_while(|c| matches!(c, ' ' | '❯')).count();
+    // the marked answer says where the numbers stand: a list in a description is further in
+    let at = v
+        .iter()
+        .rfind(|l| {
+            l.trim_start().starts_with('❯') && row(l).starts_with(|c: char| c.is_ascii_digit())
+        })
+        .map(|l| col(l));
+    let own = |l: &str| at.is_none_or(|c| c == col(l));
+    let first = v
+        .iter()
+        .rposition(|l| own(l) && row(l).starts_with("1. "))?;
     let top = v[..first].iter().rposition(|l| border(l));
     let mut body: Vec<String> = v[top.map_or(0, |t| t + 1)..first]
         .iter()
@@ -337,12 +348,13 @@ fn menu(sc: &str) -> Option<Menu> {
             .map(str::to_string)
     });
     let mut opts: Vec<(String, String)> = vec![];
-    for l in &v[first..] {
-        let l = row(l);
+    for r in &v[first..] {
+        let l = row(r);
         if l.contains("esc to cancel") {
             break;
         }
-        if let Some(o) = l.strip_prefix(&format!("{}. ", opts.len() + 1)) {
+        let n = format!("{}. ", opts.len() + 1);
+        if let Some(o) = l.strip_prefix(&n).filter(|_| own(r)) {
             opts.push((o.trim().to_string(), String::new()));
         } else if let Some(o) = opts.last_mut() {
             let to = if asks.is_some() { &mut o.1 } else { &mut o.0 };
@@ -1357,6 +1369,19 @@ pub(crate) mod tests {
 
     fn opts(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter().map(|o| (o.0.into(), o.1.into())).collect()
+    }
+
+    #[test]
+    fn a_numbered_description_is_no_answer() {
+        let line = "─".repeat(80);
+        let sc = format!(
+            "{line}\n  Ask · Way\n\n  Which way?\n\n  ❯ 1. Fast\n       1. build it, then 2. ship it\n    2. Careful\n       1. test it first, 2. then ship it\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel"
+        );
+        assert_eq!(dialog(&sc), Some(2));
+        let m = menu(&sc).expect("a question");
+        let l: Vec<&str> = m.opts.iter().map(|o| o.0.as_str()).collect();
+        assert_eq!(l, ["Fast", "Careful"]);
+        assert_eq!(m.opts[1].1, "1. test it first, 2. then ship it");
     }
 
     #[test]
