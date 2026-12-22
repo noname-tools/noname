@@ -266,6 +266,14 @@ fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
     });
 }
 
+/// The command line `cmd` with its program looked up as `which` does: npm installs servers as
+/// `.cmd` files on Windows, which a bare name does not find.
+fn program(cmd: &[&str]) -> Command {
+    let mut c = Command::new(crate::sys::bin(cmd[0]));
+    c.args(&cmd[1..]);
+    c
+}
+
 impl Lsp {
     /// Starts the server `cmd` for the project at `root` and sends `initialize`.
     ///
@@ -273,9 +281,8 @@ impl Lsp {
     ///
     /// Fails when the server cannot be started.
     pub fn start(cmd: &[&str], root: &Path) -> std::io::Result<Lsp> {
-        let mut c = Command::new(cmd[0]);
-        c.args(&cmd[1..])
-            .current_dir(root)
+        let mut c = program(cmd);
+        c.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -671,6 +678,14 @@ mod tests {
         let u = uri(p);
         assert_eq!(u, want);
         assert_eq!(path(&u).unwrap(), p);
+    }
+
+    #[test]
+    fn a_server_starts_from_the_path_which_found() {
+        let sh = if cfg!(windows) { "cmd" } else { "sh" };
+        let c = program(&[sh, "--stdio"]);
+        assert!(Path::new(c.get_program()).is_absolute());
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--stdio"]);
     }
 
     #[test]
