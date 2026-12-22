@@ -838,7 +838,10 @@ fn idle(sc: &str) -> bool {
         && sc
             .lines()
             .any(|l| l.trim_start().starts_with('❯') && !l.contains(". "))
-        && sc.contains("shift+tab")
+        // the line below the prompt box; in the default mode it names no key for the mode
+        && ["shift+tab", "? for shortcuts", "manual mode on"]
+            .iter()
+            .any(|x| sc.contains(x))
 }
 
 /// The text on the screen `ps`.
@@ -1642,6 +1645,17 @@ pub(crate) mod tests {
         assert!(matches!(&next(&mut s)[..], [Se::Ask(m)] if m.what == "two"));
         s.ps.lock().unwrap().process(READY.as_bytes());
         assert!(matches!(&next(&mut s)[..], [Se::Gone]));
+    }
+
+    #[test]
+    fn the_default_mode_waits_for_input_too() {
+        let r = "\u{2500}".repeat(80);
+        for f in [
+            "⏸ manual mode on · ? for shortcuts · ← for agents",
+            "⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ] {
+            assert!(idle(&format!("{r}\n❯ \n{r}\n  {f}")), "{f}");
+        }
     }
 
     #[test]
