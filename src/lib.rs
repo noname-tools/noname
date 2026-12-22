@@ -685,8 +685,8 @@ pub struct App {
     pub bgw: Option<&'static str>,
     /// Whether the work account (token from the keyring) is in use.
     pub work: bool,
-    /// `Some` when a work token exists in the keyring, so the work account can be switched to.
-    pub wk: Option<()>,
+    /// `/switch` waiting for the work token from the keyring, and whether a turn ran when it was asked for.
+    wtq: Option<(bool, std::sync::mpsc::Receiver<Option<String>>)>,
     /// Rewind picker: selected user message and the chosen option (0 code and conversation, 1 conversation, 2 code), if open.
     pub rw: Option<(usize, Option<usize>)>,
     /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
@@ -1069,7 +1069,7 @@ impl App {
             keys: engine::Keys::new(),
             bgw: None,
             work: false,
-            wk: None,
+            wtq: None,
             rw: None,
             sug: None,
             ms: 0,
@@ -1257,6 +1257,7 @@ impl App {
         self.rspoll();
         self.rwpoll();
         self.impoll();
+        self.swpoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {

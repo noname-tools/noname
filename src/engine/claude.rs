@@ -665,7 +665,24 @@ impl StripEnv for Command {
     }
 }
 
-pub(crate) fn work_token() -> Option<String> {
+/// Whether the keyring has a work token, so the work account can be switched to.
+static WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks for the work token in the background: a locked keyring answers only once the user
+/// unlocks it. One look at a time.
+fn look_for_work() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Relaxed) {
+        return;
+    }
+    thread::spawn(|| {
+        WORK.store(work_token().is_some(), Relaxed);
+        ASKING.store(false, Relaxed);
+    });
+}
+
+fn work_token() -> Option<String> {
     let s = tsvc();
     #[cfg(windows)]
     let t = crate::sys::cred(&s);
@@ -2096,7 +2113,7 @@ impl App {
         a.mname = "…".into();
         a.effs = String::new();
         a.cwd = rel(&std::env::current_dir()?.to_string_lossy());
-        a.wk = work_token().map(|_| ());
+        look_for_work();
         a.work = TOK.lock().ok().is_some_and(|t| t.is_some());
         a.bgw = std::fs::read_to_string(crate::bgfile())
             // lint-allow(swallowed-error): no background file simply means no background is set
@@ -2318,7 +2335,7 @@ impl App {
     }
 
     fn swok(&self) -> bool {
-        self.wk.is_some()
+        WORK.load(std::sync::atomic::Ordering::Relaxed)
             && swcmd()
                 .is_none_or(|p| clr(&self.en).is_some_and(|l| l.cmds.iter().any(|c| c.0 == p)))
     }
@@ -2680,20 +2697,39 @@ impl App {
         });
     }
 
+    /// Switches between the personal and the work account, whose token the keyring gives in the background.
     pub(crate) fn lswitch(&mut self) {
-        let to_work = !self.work;
-        let tok = if to_work {
-            match work_token() {
-                Some(t) => Some(t),
-                None => {
-                    self.bs
-                        .push(B::Sys(format!("no work token in the keyring ({})", tsvc())));
-                    return;
-                }
-            }
-        } else {
-            None
+        if self.work {
+            self.account(None);
+        } else if self.wtq.is_none() {
+            self.wtq = Some((self.busy, crate::job(work_token)));
+            self.toast("asking the keyring...");
+        }
+    }
+
+    /// Finishes a switch to the work account once the keyring has answered.
+    pub(crate) fn swpoll(&mut self) {
+        let Some((was, r)) = &self.wtq else { return };
+        let got = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(t) => t,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
+        let started = self.busy && !*was;
+        self.wtq = None;
+        match got {
+            None => self
+                .bs
+                .push(B::Sys(format!("no work token in the keyring ({})", tsvc()))),
+            // a restart would cut off the message sent in the meantime
+            Some(_) if started => self.toast("a turn is running, /switch again when it is done"),
+            Some(t) => self.account(Some(t)),
+        }
+    }
+
+    /// Restarts Claude with the work account's token `tok`, or with the personal account.
+    fn account(&mut self, tok: Option<String>) {
+        let to_work = tok.is_some();
         if let Ok(mut t) = TOK.lock() {
             *t = tok;
         }
@@ -4436,6 +4472,24 @@ mod queue_tests {
             evs[1]["stderr"],
             "line 4\nline 5\nline 6\nline 7\nline 8\nline 9"
         );
+    }
+
+    #[test]
+    fn a_switch_waits_for_the_keyring_and_spares_a_new_turn() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.wtq = Some((false, rx));
+        a.swpoll();
+        assert!(a.wtq.is_some());
+        a.busy = true;
+        tx.send(Some("t".to_string())).unwrap();
+        a.swpoll();
+        assert!(a.wtq.is_none() && !a.work && a.busy);
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.wtq = Some((true, rx));
+        tx.send(None).unwrap();
+        a.swpoll();
+        assert!(matches!(a.bs.last(), Some(B::Sys(m)) if m.starts_with("no work token")));
     }
 
     #[test]
