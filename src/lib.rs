@@ -2658,9 +2658,18 @@ impl App {
     }
 
     /// The `@` token that ends at the cursor, as (character index of the `@`, text after it).
+    /// In a quoted path `@"…"` the cursor is before the closing quote.
     pub fn attok(&self) -> Option<(usize, String)> {
         let cs: Vec<char> = self.inp.chars().collect();
         let mut j = self.cur.min(cs.len());
+        if cs.get(j) == Some(&'"')
+            && let Some(q) = cs[..j].iter().rposition(|&c| c == '"' || c == '\n')
+            && q > 0
+            && cs[q - 1..=q] == ['@', '"']
+            && (q == 1 || cs[q - 2].is_whitespace())
+        {
+            return Some((q - 1, cs[q + 1..j].iter().collect()));
+        }
         while j > 0 && !cs[j - 1].is_whitespace() {
             j -= 1;
         }
@@ -2739,9 +2748,13 @@ impl App {
             },
             if dir { "" } else { " " }
         );
-        let n = ins.chars().count();
+        // the closing quote of a quoted path goes with it
+        let end =
+            self.cur + usize::from(cs.get(j + 1) == Some(&'"') && cs.get(self.cur) == Some(&'"'));
+        // in a quoted folder the cursor stays inside the quotes, to go deeper
+        let n = ins.chars().count() - usize::from(dir && ins.ends_with('"'));
         self.inp =
-            cs[..j].iter().collect::<String>() + &ins + &cs[self.cur..].iter().collect::<String>();
+            cs[..j].iter().collect::<String>() + &ins + &cs[end..].iter().collect::<String>();
         self.cur = j + n;
         self.ms = 0;
         self.fq = None;
@@ -3216,6 +3229,17 @@ impl App {
             p.paste(&s);
             return;
         }
+        if let Some((q, _)) = &mut self.fs {
+            q.push_str(
+                s.split(['\r', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .replace(PSEN, "")
+                    .as_str(),
+            );
+            self.fgo(0);
+            return;
+        }
         if self.rs.is_none() {
             self.snap((self.inp.clone(), self.cur));
             self.red.clear();
@@ -3237,7 +3261,7 @@ impl App {
         let n = s.trim_end().lines().count();
         let c = s.chars().count();
         if n > 4 || c > 800 {
-            if self.pst.iter().map(String::len).sum::<usize>() + s.len() > MAXPASTE {
+            if !self.pstroom(s.len()) {
                 self.toast("too much pasted text, send or clear it first");
                 return;
             }
@@ -3265,6 +3289,37 @@ impl App {
             return;
         }
         self.put(&s);
+    }
+
+    /// Whether another pasted block of `len` bytes fits. Only the blocks of unsent text can
+    /// fill up the limit; for the others, the oldest ones give way.
+    fn pstroom(&mut self, len: usize) -> bool {
+        let mut used = vec![false; self.pst.len()];
+        let drafts = self.drf.iter().chain(self.hed.iter().map(|x| &x.1));
+        for s in drafts.chain([&self.inp]) {
+            for (i, _) in s.match_indices(PTAG) {
+                if let Some((k, _)) = ptok(&s[i..])
+                    && let Some(u) = k.checked_sub(1).and_then(|k| used.get_mut(k))
+                {
+                    *u = true;
+                }
+            }
+        }
+        let held = self.pst.iter().zip(&used).filter(|x| *x.1);
+        if held.map(|x| x.0.len()).sum::<usize>() + len > MAXPASTE {
+            return false;
+        }
+        let mut all: usize = self.pst.iter().map(String::len).sum();
+        for (p, used) in self.pst.iter_mut().zip(used) {
+            if all + len <= MAXPASTE {
+                break;
+            }
+            if !used && p.len() > PGONE.len() {
+                all -= p.len() - PGONE.len();
+                *p = PGONE.into();
+            }
+        }
+        true
     }
 
     fn clipv(&mut self) {
@@ -3696,7 +3751,10 @@ impl App {
             let mut bl: Vec<String> = vec![];
             let mut cur: Option<String> = None;
             for l in t.lines() {
-                if l.trim_start().starts_with("```") {
+                let t = l.trim_start();
+                let r = t.trim_start_matches('`');
+                // as in `md`, a backtick after an opening fence makes it inline code
+                if t.len() - r.len() >= 3 && (cur.is_some() || !r.contains('`')) {
                     match cur.take() {
                         Some(c) => bl.push(c),
                         None => cur = Some(String::new()),
@@ -5682,6 +5740,9 @@ const MAXIMG: u64 = 64 << 20;
 
 /// The most pasted text, in bytes, kept for one message.
 const MAXPASTE: usize = 32 << 20;
+
+/// What a `[pasted #N]` token of the history stands for once its block made room for newer ones.
+const PGONE: &str = "[pasted text no longer kept]";
 
 fn ttl(a: &App) -> String {
     let d = match (a.proj.is_empty(), a.stitle.is_empty()) {
@@ -7885,5 +7946,40 @@ mod audit_fix_tests {
     #[test]
     fn the_command_menu_offers_code() {
         assert!(App::new().cmds().iter().any(|c| c.0 == "code"));
+    }
+
+    #[test]
+    fn the_at_menu_goes_deeper_in_a_folder_with_a_space() {
+        let mut a = App::new();
+        a.inp = "see @my".into();
+        a.cur = 7;
+        a.atpick("my dir/");
+        a.ins('a');
+        assert_eq!(a.attok(), Some((4, "my dir/a".into())));
+        a.atpick("my dir/a b.txt");
+        assert_eq!(a.inp, "see @\"my dir/a b.txt\" ");
+        assert_eq!((a.cur, a.attok()), (a.nch(), None));
+    }
+
+    #[test]
+    fn paste_with_the_find_bar_open_goes_into_the_search() {
+        let mut a = App::new();
+        a.fs = Some(("a ".into(), (0, 0)));
+        a.paste("needle\r\nmore".into());
+        assert_eq!(a.fs.map(|f| f.0).as_deref(), Some("a needle"));
+        assert_eq!(a.inp, "");
+    }
+
+    #[test]
+    fn sent_pastes_do_not_fill_up_the_limit() {
+        let mut a = App::new();
+        let blk = "x".repeat(MAXPASTE / 2 + 1);
+        a.paste(blk.clone());
+        let first = std::mem::take(&mut a.inp);
+        a.cur = 0;
+        a.hist.push(first.clone());
+        a.paste(blk);
+        assert!(a.inp.contains("pasted #2"), "{}", a.inp);
+        assert_eq!(a.expand(first.trim()), PGONE);
     }
 }

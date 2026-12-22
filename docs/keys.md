@@ -121,7 +121,7 @@ When you clear the input with `esc` or `ctrl+c`, the text goes into your history
 | `enter`, `tab` or `right` | put the path into the prompt as `@path` |
 | `esc` | hide the menu for this `@` word |
 
-Picking a folder leaves the cursor right after it, so you can keep typing to go deeper.
+Picking a folder leaves the cursor right after it, so you can keep typing to go deeper. A path with a space is put in quotes, and the cursor stays before the closing quote; press `esc` and then `right` to leave them.
 
 ## Panels
 
