@@ -1366,9 +1366,28 @@ pub fn utc_offset() -> i64 {
         i64::from(tm.tm_gmtoff)
     }
     #[cfg(windows)]
-    {
-        0
+    // SAFETY: both are valid, zeroed SYSTEMTIMEs that the calls fill in.
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let mut l: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        let mut u = l;
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+        let clock = |t: windows_sys::Win32::Foundation::SYSTEMTIME| {
+            [t.wDayOfWeek, t.wHour, t.wMinute, t.wSecond].map(i64::from)
+        };
+        offset(clock(l), clock(u))
     }
+}
+
+/// Seconds from the clock `u` to the clock `l`, each as day of the week, hour, minute and second,
+/// read at about the same moment less than a day apart.
+#[cfg(any(windows, test))]
+fn offset(l: [i64; 4], u: [i64; 4]) -> i64 {
+    let day = (l[0] - u[0] + 8).rem_euclid(7) - 1;
+    let secs = |t: [i64; 4]| t[1] * 3600 + t[2] * 60 + t[3];
+    // offsets are whole quarter hours, the two reads may be a moment apart
+    (day * 86_400 + secs(l) - secs(u) + 450).div_euclid(900) * 900
 }
 
 /// The current local month, counted from 0 (January) to 11 (December).
@@ -1915,6 +1934,18 @@ mod tests {
     #[test]
     fn explorer_gets_a_path_with_commas_in_quotes() {
         assert_eq!(quoted("C:/me/a,b c.txt"), r#""C:\me\a,b c.txt""#);
+    }
+
+    #[test]
+    fn the_offset_of_local_time_spans_days_and_weeks() {
+        assert_eq!(offset([2, 14, 0, 0], [2, 12, 0, 0]), 7200);
+        // Sunday in local time, still Saturday in UTC, and the other way round
+        assert_eq!(offset([0, 1, 30, 0], [6, 23, 30, 0]), 7200);
+        assert_eq!(offset([6, 20, 0, 0], [0, 3, 0, 0]), -7 * 3600);
+        assert_eq!(offset([3, 1, 0, 0], [2, 11, 0, 0]), 14 * 3600);
+        // Nepal, read across a second
+        assert_eq!(offset([2, 17, 44, 59], [2, 12, 0, 0]), 20_700);
+        assert_eq!(offset([2, 8, 29, 59], [2, 12, 0, 0]), -12_600);
     }
 
     #[test]
