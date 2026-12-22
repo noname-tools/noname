@@ -35,6 +35,9 @@ type Rwq = (
     std::sync::mpsc::Receiver<Result<Option<String>, String>>,
 );
 
+/// An image that fits and its media type, or the size of one that does not (0: not an image).
+type Shrunk = Result<(Vec<u8>, &'static str), usize>;
+
 /// One rewind choice as shown in the rewind picker.
 pub type RewindItem = (String, String, String);
 
@@ -688,6 +691,8 @@ pub struct App {
     pub rw: Option<(usize, Option<usize>)>,
     /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
     rwq: Option<Rwq>,
+    /// Pasted images being scaled down in the background.
+    imq: Vec<std::sync::mpsc::Receiver<Shrunk>>,
     /// Suggested next prompt, shown as ghost text in an empty input box.
     pub sug: Option<String>,
     /// Highlighted row of the `/` command menu or the `@` file menu.
@@ -1071,6 +1076,7 @@ impl App {
             rs: None,
             rsq: None,
             rwq: None,
+            imq: vec![],
             rq: String::new(),
             bp: None,
             tp: None,
@@ -1250,6 +1256,7 @@ impl App {
         self.clpoll();
         self.rspoll();
         self.rwpoll();
+        self.impoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {
@@ -1481,6 +1488,10 @@ impl App {
         }
         if self.rwq.is_some() {
             self.toast("still rewinding, one moment");
+            return;
+        }
+        if !self.imq.is_empty() {
+            self.toast("still shrinking the image, one moment");
             return;
         }
         let d = if self.hi.is_some() {
@@ -2810,9 +2821,18 @@ impl App {
         });
     }
 
-    /// Attaches image bytes `b` and inserts an `[image #N]` token; returns `false` with a toast when they are not an image or are too large.
-    pub fn attach(&mut self, b: Vec<u8>) -> bool {
-        match img::shrink(b) {
+    /// Attaches image bytes `b` and inserts an `[image #N]` token, or shows why not. An image that is too large is scaled down in the background first.
+    pub fn attach(&mut self, b: Vec<u8>) {
+        if b.len() <= img::MAX {
+            self.attached(img::shrink(b));
+        } else {
+            self.imq.push(job(move || img::shrink(b)));
+            self.toast("shrinking the image...");
+        }
+    }
+
+    fn attached(&mut self, r: Shrunk) {
+        match r {
             Ok((b, m)) => {
                 self.imgs.push((m, b));
                 let pre = self
@@ -2826,16 +2846,24 @@ impl App {
                     self.imgs.len()
                 );
                 self.put(&t);
-                true
             }
-            Err(0) => {
-                self.toast("not an image");
+            Err(0) => self.toast("not an image"),
+            Err(n) => self.toast(format!("image too large  {:.1} MB", n as f32 / 1e6)),
+        }
+    }
+
+    /// Attaches the images that were scaled down in the background.
+    fn impoll(&mut self) {
+        let mut got = vec![];
+        self.imq.retain(|r| match r.try_recv() {
+            Ok(x) => {
+                got.push(x);
                 false
             }
-            Err(n) => {
-                self.toast(format!("image too large  {:.1} MB", n as f32 / 1e6));
-                false
-            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        for x in got {
+            self.attached(x);
         }
     }
 
@@ -2846,9 +2874,7 @@ impl App {
                 continue;
             }
             match std::fs::read(&p) {
-                Ok(b) => {
-                    self.attach(b);
-                }
+                Ok(b) => self.attach(b),
                 Err(_) => self.toast(format!("cannot read {}", p.display())),
             }
         }
@@ -2936,9 +2962,7 @@ impl App {
 
     fn clipped(&mut self, c: img::Clip) {
         match c {
-            img::Clip::Img(b) => {
-                self.attach(b);
-            }
+            img::Clip::Img(b) => self.attach(b),
             img::Clip::Files(v) => self.files(v),
             img::Clip::Text(t) => self.paste(t),
             img::Clip::Empty if !self.clip.is_empty() => self.paste(self.clip.clone()),
@@ -6626,6 +6650,24 @@ mod fix_tests {
         a.rsopen(|| Ok(vec![]));
         tick_until(&mut a, |a| a.rsq.is_none());
         assert!(a.rs.is_none(), "an empty list closes the picker");
+    }
+
+    #[test]
+    fn a_large_image_is_shrunk_before_the_message_goes_out() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.imq.push(rx);
+        a.inp = "look at".into();
+        a.cur = a.nch();
+        a.submit();
+        assert_eq!(a.inp, "look at");
+        tx.send(Ok((vec![1], "image/jpeg"))).unwrap();
+        a.step();
+        assert_eq!(a.inp, "look at [image #1] ");
+        assert!(a.imq.is_empty());
+        a.attach(vec![0; img::MAX + 1]);
+        tick_until(&mut a, |a| a.imq.is_empty());
+        assert_eq!(a.toast.as_ref().map(|t| t.0.as_str()), Some("not an image"));
     }
 
     #[test]
