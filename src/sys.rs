@@ -634,9 +634,19 @@ mod win {
     };
 }
 
+/// The `NONAME_OPEN` template `v`, when its first word names a program. In a blank one, or one that
+/// starts with `{}`, the opened file itself would be the program.
+fn opener(v: Option<String>) -> Option<String> {
+    v.filter(|t| {
+        t.split_whitespace()
+            .next()
+            .is_some_and(|w| !w.contains("{}"))
+    })
+}
+
 /// Opens `path` at `line` (may be empty) with the command in `NONAME_OPEN` (`{}` is the path, `{line}` the line) or else the system opener. The opener runs detached.
 pub fn open(path: &str, line: &str) {
-    let mut c = if let Ok(t) = std::env::var("NONAME_OPEN") {
+    let mut c = if let Some(t) = opener(std::env::var("NONAME_OPEN").ok()) {
         let mut v = open_cmd(&t, path, line).into_iter();
         let mut c = Command::new(v.next().unwrap_or_default());
         c.args(v);
@@ -1765,6 +1775,17 @@ mod tests {
         let s = std::fs::read_to_string(&f).unwrap();
         assert!(s.contains("src/a.rs:1:2") && s.contains("src/b.rs:3:4"));
         assert_eq!(s.matches("] noname ").count(), 2);
+    }
+
+    #[test]
+    fn an_open_command_without_a_program_counts_as_unset() {
+        for t in ["", " ", "\t ", "{}", " {} --wait", "{}:{line}"] {
+            assert_eq!(opener(Some(t.into())), None, "{t:?}");
+        }
+        assert_eq!(opener(None), None);
+        for t in ["code", "code -g {}:{line}", "nvim +{line} {}"] {
+            assert_eq!(opener(Some(t.into())).as_deref(), Some(t));
+        }
     }
 
     #[test]

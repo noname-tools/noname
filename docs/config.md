@@ -204,7 +204,7 @@ scan ~/projects/project *
 | `NONAME_MODEL` | model for noname's own agent, as `PROVIDER/MODEL`. `--model` wins over it, and it wins over the saved model. See [engines.md](engines.md#apis-nonames-own-agent). |
 | `NONAME_NO_UPDATE` | turns automatic updates off. An empty value, `0`, `false`, `no` and `off` leave them on. See [install.md](install.md#updates). |
 | `NONAME_ENV` | environment to start in, when neither `--env` nor a first word names one. Ignored by `noname code`. |
-| `NONAME_OPEN` | command that opens a file you click in the chat. `{}` is the path, `{line}` the line number (`1` when there is none). Without `{}`, the path goes at the end. See [chat.md](chat.md#links-and-copying). |
+| `NONAME_OPEN` | command that opens a file you click in the chat. `{}` is the path, `{line}` the line number (`1` when there is none). Without `{}`, the path goes at the end. It has to start with a program: a blank value, or one that starts with `{}`, counts as not set. See [chat.md](chat.md#links-and-copying). |
 | `NONAME_ENGINE_LOG` | a file where noname appends every raw line Codex, opencode or Antigravity sends. Useful for bug reports. Only you can read the file, and it starts over once it passes 32 MB. If noname cannot write it, the chat says so. Other engines do not write to it. |
 | `NONAME_STRIP_ENV` | names of environment variables, separated by commas, that noname removes from Claude Code's environment when it starts it, for example `NONAME_STRIP_ENV=FOO,BAR`. Other engines are not affected. |
 | `NONAME_INSTALL_DIR` | read by the install scripts only: where to put the program instead of `~/.local/bin` or `%LOCALAPPDATA%\noname\bin`. See [install.md](install.md). |
