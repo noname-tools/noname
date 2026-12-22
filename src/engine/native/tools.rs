@@ -411,15 +411,18 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
         std::thread::sleep(Duration::from_millis(5));
     }
     let got = |k: &Mutex<Kept>| k.lock().unwrap_or_else(PoisonError::into_inner).text();
-    let mut out = got(&o.1);
-    let er = got(&e.1);
+    let clean = |k: &Mutex<Kept>| crate::engine::claude::strip_pub(&got(k));
+    let (out, er) = (clean(&o.1), clean(&e.1));
+    // each keeps its own end, and gets what the other one leaves free
+    let room = |other: &str| MAX - other.len().min(MAX / 2);
+    let (a, b) = (room(&er), room(&out));
+    let (mut out, er) = (middle(out, a), middle(er, b));
     if !er.is_empty() {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         out.push_str(&er);
     }
-    let out = middle(crate::engine::claude::strip_pub(&out));
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     let (ok, sum, note) = match st.and_then(|s| s.code()) {
         Some(0) => (
@@ -476,12 +479,12 @@ impl Kept {
     }
 }
 
-/// `s` as it is, or only its start and end when it is too long for the model.
-fn middle(s: String) -> String {
-    if s.len() <= MAX {
+/// `s` as it is, or only its start and end when it is longer than `max` bytes.
+fn middle(s: String, max: usize) -> String {
+    if s.len() <= max {
         return s;
     }
-    let (mut a, mut b) = (MAX / 2, s.len() - MAX / 2);
+    let (mut a, mut b) = (max / 2, s.len() - max / 2);
     while !s.is_char_boundary(a) {
         a -= 1;
     }
@@ -923,6 +926,13 @@ mod tests {
         assert!(o.text.starts_with("1\n2\n"));
         assert!(o.text.contains("[output cut]"));
         assert!(o.text.contains("THE_END"));
+        assert!(o.text.len() < MAX + 100, "{}", o.text.len());
+        // the warnings of a build do not push out the end of its output
+        let o = bash(
+            &json!({"command": "seq 1 5000; echo LAST_TEST; seq 1 9000 >&2; echo LAST_WARNING >&2"}),
+            &AtomicBool::new(false),
+        );
+        assert!(o.text.contains("LAST_TEST") && o.text.contains("LAST_WARNING"));
         assert!(o.text.len() < MAX + 100, "{}", o.text.len());
     }
 

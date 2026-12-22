@@ -684,7 +684,16 @@ fn question(t: &Value) -> String {
         x => x,
     };
     let ri = &t["rawInput"];
-    let paths: Vec<&str> = files(t).into_iter().map(short).collect();
+    // a link in the project may lead out of it, so the place it leads to is shown
+    let paths: Vec<String> = files(t)
+        .into_iter()
+        .map(|p| {
+            let at = std::path::Path::new(&Acp::cwd()).join(p);
+            super::native::tools::guarded(p)
+                .filter(|f| std::path::Path::new(f) != at)
+                .unwrap_or_else(|| short(p).to_string())
+        })
+        .collect();
     let a = input(ri, &COMMAND)
         .or_else(|| (!paths.is_empty()).then(|| paths.join("\n")))
         .or_else(|| input(ri, &ABOUT))
@@ -1481,6 +1490,17 @@ mod tests {
         let q = ask(json!({"toolCallId": "c", "title": "Run", "kind": "execute",
             "rawInput": {"script": "a"}}));
         assert_eq!(q, r#"Run  {"script":"a"}"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_shows_where_a_link_leads() {
+        let d = crate::scratch::Scratch::new("acp-link");
+        let (real, link) = (d.join("real.txt"), d.join("notes.txt"));
+        std::fs::write(&real, "x").expect("there is room for it");
+        std::os::unix::fs::symlink(&real, &link).expect("the folder is ours");
+        let q = question(&json!({"title": "Edit", "locations": [{"path": link}]}));
+        assert!(q.ends_with("real.txt"), "{q}");
     }
 
     #[test]
