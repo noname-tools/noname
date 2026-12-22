@@ -957,6 +957,19 @@ fn save(dir: &std::path::Path, n: &mut usize, imgs: &[(&str, &[u8])]) -> io::Res
     Ok(v)
 }
 
+/// Puts the message `first` on the command line `a`. With images `fs`, or too long for one argument,
+/// it comes back instead, to be typed in once Claude Code is ready.
+#[cfg(unix)]
+fn opening(a: &mut Vec<String>, fs: Vec<PathBuf>, first: &str) -> Option<(Vec<PathBuf>, String)> {
+    // Linux takes at most 128 KiB in one argument
+    if fs.is_empty() && first.len() < 128 * 1024 {
+        a.extend(["--".into(), first.into()]);
+        None
+    } else {
+        Some((fs, first.to_string()))
+    }
+}
+
 #[cfg(unix)]
 impl Sess {
     pub(crate) fn start(
@@ -983,12 +996,7 @@ impl Sess {
         ];
         a.extend(flags.iter().cloned());
         let mut nimg = 0;
-        let pend = if imgs.is_empty() {
-            a.extend(["--".into(), first.into()]);
-            None
-        } else {
-            Some((save(&dir, &mut nimg, imgs)?, first.to_string()))
-        };
+        let pend = opening(&mut a, save(&dir, &mut nimg, imgs)?, first);
         let tr = PathBuf::from(format!(
             "{}/{id}.jsonl",
             crate::engine::claude::pdir_pub(cwd)
@@ -1649,6 +1657,17 @@ pub(crate) mod tests {
         sc += &format!("    5. Type something else\n{line}\n    6. Chat about this\n\n");
         sc += "  enter to select · esc to cancel";
         assert_eq!(dialog(&sc), Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_message_too_long_for_an_argument_is_typed_in() {
+        let mut a = vec![];
+        let big = "x".repeat(200_000);
+        assert_eq!(opening(&mut a, vec![], &big), Some((vec![], big.clone())));
+        assert!(a.is_empty());
+        assert_eq!(opening(&mut a, vec![], "hi"), None);
+        assert_eq!(a, ["--", "hi"]);
     }
 
     #[test]
