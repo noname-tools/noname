@@ -925,6 +925,8 @@ pub struct App {
     pub proj: String,
     /// Set by `/project off`: the chat keeps having no project.
     noproj: bool,
+    /// Set by `/project`: the user chose, which counts more than what was saved.
+    pown: bool,
     /// The engine session the project was last saved for.
     psid: String,
     /// Models offered by the engine.
@@ -1278,6 +1280,7 @@ impl App {
             stitle: String::new(),
             proj: String::new(),
             noproj: false,
+            pown: false,
             psid: String::new(),
             models: MID_ALL
                 .iter()
@@ -1393,10 +1396,16 @@ impl App {
         }
         let sid = self.proj_key();
         if !sid.is_empty() && sid != self.psid {
-            if !self.proj.is_empty() {
+            // the first id of a continued chat (`-c`) may already have a project
+            let saved = (self.psid.is_empty() && !self.pown)
+                .then(|| proj::of_session(&sid))
+                .flatten();
+            self.psid = sid.clone();
+            if let Some(p) = saved {
+                self.setproj(&p);
+            } else if !self.proj.is_empty() {
                 proj::save_session(&sid, &self.proj);
             }
-            self.psid = sid;
         }
     }
 
@@ -1431,11 +1440,13 @@ impl App {
         } else if a == "off" || a == "-" {
             self.proj.clear();
             self.noproj = true;
+            self.pown = true;
             proj::announce("");
             proj::save_session(&self.proj_key(), "");
             self.toast("project  off");
         } else {
             let (p, new) = proj::learn(a);
+            self.pown = true;
             self.setproj(&p);
             self.toast(if new {
                 format!("project  {p}  (new, added to the list)")
@@ -7208,6 +7219,38 @@ mod fix_tests {
         let (_, root, file) = solo_at(&cwd, Some("sub/../a.rs"));
         assert_eq!(root, cwd);
         assert!(file.is_some_and(|f| f.ends_with("a.rs")));
+    }
+
+    #[test]
+    fn a_continued_engine_chat_gets_its_project_back() {
+        let codex = |args: &[&str]| {
+            let args = args.iter().map(|x| x.to_string()).collect();
+            App::with_engine(engine::by_name("codex", args).unwrap()).unwrap()
+        };
+        let go = |a: &mut App, id: &str| {
+            a.feed(serde_json::json!({"type": "thread.started", "thread_id": id}));
+        };
+        let mut a = codex(&[]);
+        a.setproj("cont-saved");
+        go(&mut a, "cont-thread");
+        // the first message of the continued chat finds no project, or another one by the folder
+        for found in ["", "cont-folder"] {
+            let mut a = codex(&["-c"]);
+            a.proj = found.to_string();
+            go(&mut a, "cont-thread");
+            assert_eq!(a.proj, "cont-saved", "found {found:?}");
+            assert_eq!(
+                proj::of_session("cont-thread").as_deref(),
+                Some("cont-saved")
+            );
+        }
+        // one the user set by hand counts more than the saved one
+        let mut a = codex(&["-c"]);
+        a.projcmd("conthand");
+        let name = a.proj.clone();
+        go(&mut a, "cont-thread");
+        assert_eq!(a.proj, name);
+        assert_eq!(proj::of_session("cont-thread"), Some(name));
     }
 
     #[test]

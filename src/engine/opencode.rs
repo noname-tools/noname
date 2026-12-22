@@ -465,10 +465,19 @@ fn front(src: &str) -> (String, Tpl) {
             .map(|d| d.trim().trim_matches(['"', '\'']).to_string())
             .unwrap_or_default()
     };
+    // these two go to the command line, so a YAML comment behind them is cut off
+    let word = |k: &str| {
+        let v = head
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
+            .unwrap_or_default();
+        let v = v.split(" #").next().unwrap_or_default().trim();
+        v.trim_matches(['"', '\'']).to_string()
+    };
     let t = Tpl {
         text: body.trim().to_string(),
-        agent: get("agent"),
-        model: get("model"),
+        agent: word("agent"),
+        model: word("model"),
     };
     (get("description"), t)
 }
@@ -1043,6 +1052,14 @@ mod tests {
         assert_eq!(refusal("see !`this`", &own), None);
         let (_, t) = front("---\nagent: reader\nmodel: \"a/b\"\n---\nGo");
         assert_eq!((t.agent.as_str(), t.model.as_str()), ("reader", "a/b"));
+    }
+
+    #[test]
+    fn a_comment_in_the_front_matter_is_not_part_of_the_model() {
+        let (_, t) = front("---\nagent: reader # reads only\nmodel: \"a/b\"  # fast\n---\nGo");
+        assert_eq!((t.agent.as_str(), t.model.as_str()), ("reader", "a/b"));
+        let (_, t) = front("---\nmodel: # the chosen one\n---\nGo");
+        assert_eq!(t.model, "");
     }
 
     #[test]

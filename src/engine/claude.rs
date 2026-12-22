@@ -869,18 +869,28 @@ fn strip_env(c: &mut Command, names: &str) {
 /// Whether the keyring has a work token, so the work account can be switched to.
 static WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether [`look_for_work`] still waits for the keyring.
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Looks for the work token in the background: a locked keyring answers only once the user
 /// unlocks it. One look at a time.
 fn look_for_work() {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    static ASKING: AtomicBool = AtomicBool::new(false);
-    if ASKING.swap(true, Relaxed) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+    if ASKING.swap(true, AcqRel) {
         return;
     }
     thread::spawn(|| {
         WORK.store(work_token().is_some(), Relaxed);
-        ASKING.store(false, Relaxed);
+        ASKING.store(false, Release);
     });
+}
+
+/// Waits until `asking` ends, at most `max`.
+fn wait_for(asking: &std::sync::atomic::AtomicBool, max: std::time::Duration) {
+    let t0 = Instant::now();
+    while asking.load(std::sync::atomic::Ordering::Acquire) && t0.elapsed() < max {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn work_token() -> Option<String> {
@@ -926,11 +936,13 @@ fn tokenv(c: &mut Command) {
     if let Some(n) = profile() {
         c.env("CLAUDE_CONFIG_DIR", profdir(&n));
     }
-    account(
-        c,
-        TOK.lock().ok().and_then(|t| t.clone()),
-        WORK.load(std::sync::atomic::Ordering::Relaxed),
-    );
+    let tok = TOK.lock().ok().and_then(|t| t.clone());
+    // whether a token from outside may stay is up to the keyring. The first claude asks right after noname
+    // did, and would run on another account than the ones after it
+    if tok.is_none() && std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
+        wait_for(&ASKING, std::time::Duration::from_secs(1));
+    }
+    account(c, tok, WORK.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 /// Signs `c` in with `tok`. Without one a token from outside stays, except when `/switch` can go to a `work`
@@ -5678,6 +5690,23 @@ mod arg_tests {
         assert_eq!(to(None, false), []);
         assert_eq!(to(None, true), [None]);
         assert_eq!(to(Some("t"), true), [Some("t".into())]);
+    }
+
+    #[test]
+    fn a_locked_keyring_holds_up_claude_for_a_moment_only() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::Release};
+        let asking = AtomicBool::new(true);
+        wait_for(&asking, std::time::Duration::from_millis(20));
+        assert!(asking.load(Relaxed), "it did not wait for the answer");
+        let t0 = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(std::time::Duration::from_millis(20));
+                asking.store(false, Release);
+            });
+            wait_for(&asking, std::time::Duration::from_secs(60));
+        });
+        assert!(t0.elapsed().as_secs() < 50);
     }
 
     #[test]
