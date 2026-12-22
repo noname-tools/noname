@@ -3,6 +3,7 @@
 //! The binary in `main.rs` draws the interface; this library holds the application state ([`App`]),
 //! the engines that talk to the CLIs, and the platform helpers.
 
+mod at;
 pub mod bg;
 mod cm;
 pub mod code;
@@ -773,6 +774,8 @@ pub struct App {
     /// The `@` query that `fsug` was built for.
     pub fq: Option<String>,
     fqt: u64,
+    /// The files `@` offers when the engine has no search of its own, and how many `fsug` was built from.
+    fidx: Option<(at::Index, usize)>,
     /// The `@` query whose menu was dismissed with Esc, so it stays hidden.
     pub fhide: Option<String>,
     /// Input text for which `esc` closed the slash-command menu; the menu stays hidden until the text changes.
@@ -1114,6 +1117,7 @@ impl App {
             fsug: vec![],
             fq: None,
             fqt: 0,
+            fidx: None,
             fhide: None,
             mhide: None,
             edit: false,
@@ -2416,15 +2420,36 @@ impl App {
             self.fhide = None;
             return;
         };
-        if self.fq.as_ref() == Some(&q) || self.t < self.fqt + 2 {
+        if self.t < self.fqt + 2 {
+            return;
+        }
+        if self.fq.as_ref() == Some(&q) {
+            // the walk goes on while the menu is open
+            if !self.claude()
+                && let Some((x, n)) = &mut self.fidx
+                && x.len() > *n
+            {
+                self.fqt = self.t;
+                *n = x.len();
+                self.fsug = x.find(&q);
+            }
             return;
         }
         self.fqt = self.t;
-        self.fq = Some(q.clone());
-        if !self.fsuggest(&q) {
-            self.fsug = localfiles(&q);
-            self.ms = 0;
+        let new = self.fq.replace(q.clone()).is_none();
+        if self.fsuggest(&q) {
+            return;
         }
+        // every new `@` looks again, but never with two walks at once
+        if self.fidx.as_ref().is_none_or(|(x, _)| new && x.done()) {
+            let root = std::env::current_dir().unwrap_or_default();
+            self.fidx = Some((at::Index::new(root), 0));
+        }
+        if let Some((x, n)) = &mut self.fidx {
+            *n = x.len();
+            self.fsug = x.find(&q);
+        }
+        self.ms = 0;
     }
 
     /// File suggestions for the `@` token at the cursor, or none when the menu is hidden.
@@ -3898,73 +3923,6 @@ pub(crate) fn job<T: Send + 'static>(
         let _ = tx.send(f());
     });
     rx
-}
-
-/// Up to 12 files and folders under the current directory that fuzzy-match `q`, best first; hidden entries and build folders are skipped.
-pub fn localfiles(q: &str) -> Vec<String> {
-    let root = std::env::current_dir().unwrap_or_default();
-    let mut all = vec![];
-    let mut st = vec![root.clone()];
-    while let Some(d) = st.pop() {
-        // lint-allow(swallowed-error): folders that cannot be read are skipped in the file picker
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with('.')
-                || matches!(
-                    n.as_str(),
-                    "target" | "node_modules" | "dist" | "build" | "__pycache__"
-                )
-            {
-                continue;
-            }
-            let rel = p
-                .strip_prefix(&root)
-                .map(|x| x.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                all.push(format!("{rel}/"));
-                if all.len() < 20000 {
-                    st.push(p);
-                }
-            } else {
-                all.push(rel);
-            }
-        }
-        if all.len() > 20000 {
-            break;
-        }
-    }
-    let ql = q.to_lowercase();
-    let mut hits: Vec<(i64, String)> = all
-        .into_iter()
-        .filter_map(|p| {
-            let pl = p.to_lowercase();
-            let mut it = pl.chars();
-            if !ql.chars().all(|c| it.any(|x| x == c)) {
-                return None;
-            }
-            let base = pl
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let sc = if base.starts_with(&ql) {
-                0
-            } else if pl.contains(&ql) {
-                1000
-            } else {
-                3000
-            } + p.len() as i64;
-            Some((sc, p))
-        })
-        .collect();
-    hits.sort();
-    hits.into_iter().take(12).map(|x| x.1).collect()
 }
 
 /// Diff text of `path` from the workspace diff `d` as (marker character, text), hunk headers included.
@@ -6641,6 +6599,13 @@ mod fix_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the background result did not arrive");
+    }
+
+    #[test]
+    fn an_at_word_lists_files_found_in_the_background() {
+        let mut a = App::new();
+        a.paste("@Cargo.to".into());
+        tick_until(&mut a, |a| a.atmenu().iter().any(|f| f == "Cargo.toml"));
     }
 
     #[test]
