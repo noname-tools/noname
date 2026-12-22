@@ -27,12 +27,18 @@ Copy-Item (Join-Path $tmp "noname.exe") (Join-Path $dir "noname.exe") -Force
 Remove-Item -Recurse -Force $tmp
 Write-Host "installed to $dir\noname.exe"
 
-$path = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not ($path -split ";" | Where-Object { $_ -eq $dir })) {
+# read and written unexpanded: [Environment] would turn entries such as %USERPROFILE%\bin into fixed text
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+$path = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+if (-not ($path -split ";" | Where-Object { [Environment]::ExpandEnvironmentVariables($_) -eq $dir })) {
     $new = if ($path) { "$($path.TrimEnd(';'));$dir" } else { $dir }
-    [Environment]::SetEnvironmentVariable("Path", $new, "User")
+    $key.SetValue("Path", $new, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    # setting and removing a variable tells running programs that the environment changed
+    [Environment]::SetEnvironmentVariable("noname_install", "1", "User")
+    [Environment]::SetEnvironmentVariable("noname_install", $null, "User")
     Write-Host "added $dir to your PATH, open a new terminal to use noname"
 }
+$key.Close()
 
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
     Write-Host "noname needs Claude Code: https://claude.com/claude-code"
