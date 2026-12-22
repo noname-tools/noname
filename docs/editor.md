@@ -65,7 +65,7 @@ A tab with unsaved changes shows `●`. noname asks before it throws work away, 
 - `ctrl+q` in `noname code` with unsaved tabs: `ctrl+q` again quits without saving.
 - `ctrl+s` when the file changed on disk since you opened it: `ctrl+s` again overwrites it.
 
-Files that are not valid UTF-8 open read-only. Saving keeps the file's own line endings.
+Files that are not valid UTF-8 open read-only. Files over 8 MB, binary files, pipes and devices do not open. Saving keeps the file's own line endings, also when it mixes them; a new line gets the ending of the line above.
 
 ### Tabs are remembered
 
@@ -102,6 +102,8 @@ In the gutter, each line is compared with the last committed version of the file
 | cyan `▎` | changed on disk just now (see above) |
 
 The branch shows on the right of the status line.
+
+A repository can set up its own filter programs, as git-crypt and nbstripout do. noname lets git run them only in a folder you trust, see [Trusting a folder](#trusting-a-folder). Without trust, a file whose filter would hide the difference shows as changed, and changes inside submodules do not show.
 
 ## Searching
 
@@ -142,6 +144,8 @@ Most language servers run code from the project. rust-analyzer runs build script
 `ctrl+k` trusts the folder, and `ctrl+k` again stops trusting it and stops the servers. Trusted folders are listed one per line in the `trusted` file in the config folder.
 
 `clangd` only reads files, so it starts without trust.
+
+Trust also covers the filter programs of a git repository, see [Git marks](#git-marks).
 
 ### What you get
 
@@ -203,14 +207,14 @@ Keys that vim does not use, like `ctrl+s`, `ctrl+p` or `f12`, keep working as us
 | `x` `X` | delete the character under / before the cursor |
 | `D` `C` | delete / change to the end of the line |
 | `J` | join with the next line |
-| `r` + a character | replace the character |
+| `r` + a character | replace the character, `enter` breaks the line there |
 | `p` `P` | paste after / before |
 | `u` `ctrl+r` | undo / redo |
 | `v` `V` | visual mode, by character / by line |
 | `/` `n` `N` | find, next, previous |
 | `:` | command |
 
-A number before a key repeats it, like `3j` or `5x`.
+A number before a key repeats it, like `3j` or `5x`. Numbers before and after an operator multiply: `2d3w` deletes six words.
 
 ### Operators
 

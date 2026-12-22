@@ -172,9 +172,15 @@ fn flat(root: &Path, open: &HashSet<PathBuf>) -> Vec<Row> {
     out
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
+/// Output of a git command that only reads. The commands used here run nothing the repository names
+/// in its own config, except the filters of `git status`, see [`status`].
+fn git(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Option<String> {
     let o = crate::sys::guard(
         Command::new("git")
+            // A partial clone fetches missing objects from the remote in its config. The second
+            // variable stops that in git versions that do not know the first.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
             .arg("-C")
             .arg(root)
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -241,17 +247,46 @@ pub fn files(root: &Path) -> Vec<String> {
     v
 }
 
+/// Git options that turn off every filter program configured for `root`, or `None` when one cannot be turned off.
+fn no_filters(root: &Path) -> Option<Vec<String>> {
+    let s = git(root, &["config", "--list", "--name-only", "-z"])?;
+    let mut v = Vec::new();
+    for k in s.split('\0').filter(|k| k.starts_with("filter.")) {
+        // `-c` takes the name up to the first `=`, and a name that is not UTF-8 did not survive the decoding.
+        if k.contains(['=', char::REPLACEMENT_CHARACTER]) {
+            return None;
+        }
+        let off = if k.ends_with(".required") {
+            "false"
+        } else {
+            ""
+        };
+        v.extend(["-c".to_string(), format!("{k}={off}")]);
+    }
+    Some(v)
+}
+
 /// Git marks for changed and new files under `root`, by absolute path; folders get the mark of what they contain.
-pub fn status(root: &Path) -> HashMap<PathBuf, Git> {
+/// Git compares contents through filter programs that the repository can name, so they only run when `trust` is set.
+pub fn status(root: &Path, trust: bool) -> HashMap<PathBuf, Git> {
     let mut m = HashMap::new();
     let Some(top) = git(root, &["rev-parse", "--show-toplevel"]) else {
         return m;
     };
     let top = PathBuf::from(top.trim());
-    let Some(s) = git(
-        root,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
-    ) else {
+    let mut args = Vec::new();
+    if !trust {
+        let Some(off) = no_filters(root) else {
+            return m;
+        };
+        args = off;
+    }
+    args.extend(["status", "--porcelain", "-z", "--untracked-files=all"].map(String::from));
+    if !trust {
+        // Looking into a submodule starts another git with the filters of that repository.
+        args.push("--ignore-submodules=dirty".into());
+    }
+    let Some(s) = git(root, &args) else {
         return m;
     };
     let mut it = s.split('\0').filter(|x| x.len() > 3);
@@ -278,7 +313,8 @@ pub fn status(root: &Path) -> HashMap<PathBuf, Git> {
 pub fn head(p: &Path) -> Option<Vec<String>> {
     let dir = p.parent()?;
     let name = p.file_name()?.to_str()?;
-    let s = git(dir, &["show", &format!("HEAD:./{name}")])?;
+    // Unlike `show`, this never prints a commit, whose diff would go through the repository's own programs.
+    let s = git(dir, &["cat-file", "blob", &format!("HEAD:./{name}")])?;
     Some(s.lines().map(str::to_string).collect())
 }
 
@@ -409,6 +445,100 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         t.reveal(&s.join("src/inner"));
         assert_eq!(t.rows[t.sel].path, s.join("src/inner"));
+    }
+
+    fn run(d: &Path, a: &[&str]) {
+        let o = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("-C")
+            .arg(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{a:?}: {o:?}");
+    }
+
+    /// A repository at `d` with `a.txt` committed.
+    fn repo(d: &Path) {
+        std::fs::create_dir_all(d).unwrap();
+        run(d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        run(d, &["add", "."]);
+        run(d, &["commit", "-qm", "x"]);
+    }
+
+    /// Changes `a.txt` in the repository at `d` and gives it a filter that leaves the file `ran` behind.
+    fn filter(d: &Path, name: &[u8], kind: &str) {
+        let add = |f: &str, parts: &[&[u8]]| {
+            let p = d.join(f);
+            let mut b = std::fs::read(&p).unwrap_or_default();
+            b.extend(parts.concat());
+            std::fs::write(p, b).unwrap();
+        };
+        let cmd = format!("\"]\n\t{kind} = \"touch ran; cat\"\n");
+        add(".git/config", &[b"[filter \"", name, cmd.as_bytes()]);
+        add(".gitattributes", &[b"*.txt filter=", name, b"\n"]);
+        std::fs::write(d.join("a.txt"), "two\n").unwrap();
+    }
+
+    #[test]
+    fn filters_wait_for_trust() {
+        for (name, kind, marks) in [
+            (&b"x"[..], "clean", true),
+            (b"x", "process", true),
+            (b"a=b", "clean", false),
+            (b"\xff", "clean", false),
+        ] {
+            let s = crate::scratch::Scratch::new("code-filter");
+            let d = s.path().canonicalize().unwrap();
+            repo(&d);
+            filter(&d, name, kind);
+            let m = status(&d, /* trust = */ false);
+            assert!(!d.join("ran").exists(), "{name:?} {kind}");
+            assert_eq!(m.values().any(|g| *g == Git::Mod), marks, "{name:?} {kind}");
+            status(&d, /* trust = */ true);
+            assert!(d.join("ran").exists(), "{name:?} {kind}");
+        }
+    }
+
+    #[test]
+    fn filters_of_a_submodule_wait_for_trust() {
+        let s = crate::scratch::Scratch::new("code-sub");
+        let (d, sub) = (s.path(), s.join("sub"));
+        repo(&sub);
+        repo(d);
+        filter(&sub, b"x", "clean");
+        status(d, /* trust = */ false);
+        assert!(!sub.join("ran").exists());
+        status(d, /* trust = */ true);
+        assert!(sub.join("ran").exists());
+    }
+
+    #[test]
+    fn head_reads_files_only() {
+        let s = crate::scratch::Scratch::new("code-head");
+        let d = s.path();
+        repo(d);
+        assert_eq!(head(&d.join("a.txt")), Some(vec!["one".to_string()]));
+        let c = git(d, &["rev-parse", "HEAD"]).unwrap();
+        let link = format!("160000,{},a.txt", c.trim());
+        run(d, &["update-index", "--cacheinfo", &link]);
+        run(d, &["commit", "-qm", "y"]);
+        assert_eq!(head(&d.join("a.txt")), None);
+    }
+
+    #[test]
+    fn missing_objects_are_not_fetched() {
+        let s = crate::scratch::Scratch::new("code-partial");
+        let (a, b) = (s.join("a"), s.join("b"));
+        repo(&a);
+        run(&a, &["config", "uploadpack.allowFilter", "true"]);
+        let args = "clone -q --no-local --no-checkout --filter=blob:none a b";
+        run(s.path(), &args.split(' ').collect::<Vec<_>>());
+        assert_eq!(branch(&b), branch(&a));
+        assert_eq!(head(&b.join("a.txt")), None);
     }
 
     #[test]

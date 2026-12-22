@@ -48,6 +48,9 @@ pub struct Item {
     pub filter: String,
     /// Key the server wants the list sorted by.
     pub sort: String,
+    /// What `text` replaces instead of that word, when the server names it: the first column, and
+    /// how many characters after the cursor.
+    pub over: Option<(usize, usize)>,
 }
 
 /// What a server sent that the view has to act on.
@@ -567,7 +570,11 @@ impl Lsp {
                             .or_else(|| it["insertText"].as_str())
                             .unwrap_or(&label)
                             .to_string();
+                        let r = &it["textEdit"]["range"];
+                        let (a, b) = (self.unpos(&p, &r["start"]), self.unpos(&p, &r["end"]));
+                        let ok = r.is_object() && (a.0, b.0) == (at.0, at.0);
                         Item {
+                            over: (ok && a.1 <= at.1 && at.1 <= b.1).then(|| (a.1, b.1 - at.1)),
                             filter: it["filterText"].as_str().unwrap_or(&label).to_string(),
                             detail: it["detail"]
                                 .as_str()
@@ -676,17 +683,17 @@ mod tests {
         assert_eq!(f, b"Content-Length: 7\r\n\r\n{\"a\":1}");
     }
 
-    #[test]
-    fn parses_diagnostics_and_answers_server_requests() {
+    /// A server that knows the file `x` with the line `t`, and the sender of its messages.
+    fn fake(t: &str) -> (Lsp, std::sync::mpsc::Sender<Value>, PathBuf) {
         let x = PathBuf::from(if cfg!(windows) { "C:\\x.rs" } else { "/x.rs" });
         let (tx, rx) = channel();
         let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .unwrap();
-        let inp = child.stdin.take().unwrap();
-        let mut l = Lsp {
+            .expect("the program is there");
+        let inp = child.stdin.take().expect("its input is piped");
+        let l = Lsp {
             child,
             inp,
             rx,
@@ -695,10 +702,39 @@ mod tests {
             ready: true,
             queue: Vec::new(),
             ver: HashMap::new(),
-            lines: HashMap::new(),
+            lines: HashMap::from([(x.clone(), vec![t.into()])]),
             err: Default::default(),
         };
-        l.lines.insert(x.clone(), vec!["a😀bad".into()]);
+        (l, tx, x)
+    }
+
+    #[test]
+    fn completions_name_what_they_replace() {
+        let (mut l, tx, x) = fake("😀obj.ab");
+        l.complete(&x, (0, 5)).unwrap();
+        let item = |a: Value, b: Value| json!({"label": "x", "textEdit": {"newText": "x", "range": {"start": a, "end": b}}});
+        let at = |y: u32, c: u32| json!({"line": y, "character": c});
+        tx.send(json!({"id": l.id, "result": [
+            item(at(0, 5), at(0, 8)),
+            item(at(0, 6), at(0, 6)),
+            // neither of these holds the cursor, and the last one names no range
+            item(at(0, 7), at(0, 8)),
+            item(at(1, 0), at(1, 2)),
+            {"label": "x"},
+        ]}))
+        .unwrap();
+        let ev = l.poll();
+        let [Event::Items(p, pos, v)] = &ev[..] else {
+            panic!("no completions: {ev:?}");
+        };
+        assert_eq!((p, *pos), (&x, (0, 5)));
+        let over: Vec<_> = v.iter().map(|i| i.over).collect();
+        assert_eq!(over, [Some((4, 2)), Some((5, 0)), None, None, None]);
+    }
+
+    #[test]
+    fn parses_diagnostics_and_answers_server_requests() {
+        let (mut l, tx, x) = fake("a😀bad");
         tx.send(
             json!({"method": "workspace/configuration", "id": 5, "params": {"items": [{"section": "rust-analyzer"}, {}]}}),
         )
