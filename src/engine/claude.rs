@@ -1295,6 +1295,15 @@ pub(crate) fn fval(args: &[String], ns: &[&str]) -> Option<String> {
     r
 }
 
+/// The permission mode the arguments of claude ask for, as an index into [`PM`].
+fn flag_mode(args: &[String]) -> Option<usize> {
+    if args.iter().any(|x| x == "--dangerously-skip-permissions") {
+        return PM.iter().position(|x| *x == "bypassPermissions");
+    }
+    let m = fval(args, &["--permission-mode"])?;
+    PM.iter().position(|x| *x == m)
+}
+
 fn cm_settings(on: bool, has_settings: bool) -> Vec<String> {
     if on && !has_settings {
         vec![
@@ -2790,9 +2799,9 @@ impl App {
             .filter(|k| crate::bg::exists(k));
         a.brq = Some(crate::job(crate::sys::branch));
         let mut args = args;
-        if !args
-            .iter()
-            .any(|x| x.starts_with("--permission-mode") || x == "--dangerously-skip-permissions")
+        if let Some(i) = flag_mode(&args) {
+            a.mode = i;
+        } else if !args.iter().any(|x| x.starts_with("--permission-mode"))
             && let Some(i) = crate::defmode().filter(|i| *i > 0)
         {
             args.extend(["--permission-mode".into(), PM[i].into()]);
@@ -5490,6 +5499,15 @@ mod model_tests {
 #[cfg(test)]
 mod arg_tests {
     use super::*;
+
+    #[test]
+    fn a_mode_flag_sets_the_mode_in_the_footer() {
+        let mode = |a: &[&str]| flag_mode(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(mode(&["--dangerously-skip-permissions"]), Some(4));
+        assert_eq!(mode(&["--permission-mode", "plan"]), Some(2));
+        assert_eq!(mode(&["--permission-mode=acceptEdits"]), Some(1));
+        assert_eq!(mode(&["--allow-dangerously-skip-permissions"]), None);
+    }
 
     #[test]
     fn code_mode_env_follows_the_setting() {
