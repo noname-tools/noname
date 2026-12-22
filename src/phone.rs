@@ -18,16 +18,13 @@ pub(crate) struct Ph {
 
 /// The shared folder: `slashphone` under `XDG_CACHE_HOME` or `~/.cache`.
 pub(crate) fn dir() -> PathBuf {
-    let b = std::env::var("XDG_CACHE_HOME")
-        .unwrap_or_else(|_| format!("{}/.cache", crate::sys::home()));
-    PathBuf::from(b).join("slashphone")
+    PathBuf::from(crate::sys::xdg("XDG_CACHE_HOME", ".cache")).join("slashphone")
 }
 
 pub(crate) fn available() -> bool {
     static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *A.get_or_init(|| {
-        let cfg = std::env::var("XDG_CONFIG_HOME")
-            .unwrap_or_else(|_| format!("{}/.config", crate::sys::home()));
+        let cfg = crate::sys::xdg("XDG_CONFIG_HOME", ".config");
         set_up(
             &dir(),
             &[

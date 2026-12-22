@@ -104,12 +104,12 @@ fn cut(hist: &[Value], back: usize) -> Result<usize, String> {
 
 fn sdir() -> PathBuf {
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("LOCALAPPDATA") {
+    if let Some(a) = crate::sys::envdir("LOCALAPPDATA") {
         return PathBuf::from(a).join("noname").join("sessions");
     }
-    let b = std::env::var("XDG_DATA_HOME")
-        .unwrap_or_else(|_| format!("{}/.local/share", crate::sys::home()));
-    PathBuf::from(b).join("noname").join("sessions")
+    PathBuf::from(crate::sys::xdg("XDG_DATA_HOME", ".local/share"))
+        .join("noname")
+        .join("sessions")
 }
 
 fn now() -> u64 {
