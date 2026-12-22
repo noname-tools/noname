@@ -217,6 +217,7 @@ impl Vim {
     fn leave_visual(&mut self, b: &mut Buf) {
         b.anc = None;
         b.vline = false;
+        b.vchar = false;
         self.mode = Mode::Normal;
     }
 
@@ -290,6 +291,10 @@ impl Vim {
                 return Act::Done;
             }
             return Act::Pass;
+        }
+        if b.anc.is_none() && matches!(self.mode, Mode::Visual | Mode::Line) {
+            // An editor key such as ctrl+x has used up the selection.
+            self.leave_visual(b);
         }
         let ch = match k.code {
             K::Char('r') if ct => {
@@ -402,7 +407,7 @@ impl Vim {
             }
             'v' => {
                 b.anc = Some(b.cur);
-                b.vline = false;
+                b.vchar = true;
                 self.mode = Mode::Visual;
             }
             'V' => {
@@ -696,6 +701,7 @@ impl Vim {
                 } else {
                     self.mode = to;
                     b.vline = to == Mode::Line;
+                    b.vchar = to == Mode::Visual;
                 }
                 Act::Done
             }

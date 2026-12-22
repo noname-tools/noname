@@ -55,6 +55,8 @@ pub struct Buf {
     pub rev: u64,
     /// Whether the selection covers whole lines (vim's `V`).
     pub vline: bool,
+    /// Whether the selection includes the character at its end (vim's `v`).
+    pub vchar: bool,
     tabs: bool,
     crlf: bool,
     eol: bool,
@@ -140,6 +142,7 @@ impl Buf {
             ro: false,
             rev: 0,
             vline: false,
+            vchar: false,
             tabs: false,
             crlf: false,
             eol: true,
@@ -265,13 +268,11 @@ impl Buf {
                 ((0, 0), (b, self.len(b)))
             });
         }
-        (a != self.cur).then(|| {
-            if a < self.cur {
-                (a, self.cur)
-            } else {
-                (self.cur, a)
-            }
-        })
+        let (a, mut z) = (a.min(self.cur), a.max(self.cur));
+        if self.vchar {
+            z.1 = (z.1 + 1).min(self.len(z.0));
+        }
+        (a != z).then_some((a, z))
     }
 
     /// Text between `a` and `b` (ordered).

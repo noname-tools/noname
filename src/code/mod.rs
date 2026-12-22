@@ -976,6 +976,7 @@ impl Code {
             };
             if let Some(b) = self.cur() {
                 b.vline = false;
+                b.vchar = false;
             }
             self.say(if self.vim.is_some() {
                 "vim keys on  ·  f2 turns them off"
@@ -2652,6 +2653,27 @@ mod tests {
             press(&mut c, K::Char(ch), M::NONE);
         }
         (s, c)
+    }
+
+    #[test]
+    fn copy_and_cut_take_all_of_a_visual_selection() {
+        for (ks, clip, left) in [
+            ("vll", "abc", "def"),
+            ("lllvhh", "bcd", "aef"),
+            ("v", "a", "bcdef"),
+        ] {
+            let (_s, mut c) = vim_view("abcdef\n", ks);
+            press(&mut c, K::Char('c'), M::CONTROL);
+            assert_eq!(c.clip, clip);
+            press(&mut c, K::Char('x'), M::CONTROL);
+            assert_eq!(c.clip, clip);
+            assert_eq!(c.tabs[0].l, [left]);
+            press(&mut c, K::Char('x'), M::NONE);
+            assert_eq!(c.tabs[0].l[0].len(), left.len() - 1, "back in normal mode");
+        }
+        let (_s, mut c) = vim_view("abcdef\n", "vll");
+        c.paste("X");
+        assert_eq!(c.tabs[0].l, ["Xdef"]);
     }
 
     #[test]
