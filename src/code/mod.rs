@@ -325,6 +325,7 @@ impl Code {
             }
         }
         let (was, asked) = (self.tree.sel, self.tree.loading());
+        let first = self.tree.rows.get(self.tree.top).map(|r| r.path.clone());
         if self.tree.poll() {
             if asked {
                 // the selection may have moved, so the tree scrolls to it again
@@ -333,7 +334,10 @@ impl Code {
                 // what other programs add or remove above must not scroll the view; at the very top
                 // a new first row is to be seen
                 if self.tree.top > 0 {
-                    self.tree.top = (self.tree.top + self.tree.sel).saturating_sub(was);
+                    let kept = first.and_then(|p| self.tree.rows.iter().position(|r| r.path == p));
+                    // the first row itself is gone: go by how far the selection moved
+                    self.tree.top =
+                        kept.unwrap_or((self.tree.top + self.tree.sel).saturating_sub(was));
                 }
                 self.tsel = Some(self.tree.sel);
             }
@@ -2701,6 +2705,40 @@ mod tests {
             (3, 0),
             "the new first row is seen"
         );
+    }
+
+    #[test]
+    fn the_view_stays_on_its_rows_when_the_selection_is_far_away() {
+        let (s, mut c) = view("x\n");
+        for i in 0..20 {
+            std::fs::write(s.join(format!("f{i:02}")), "y").unwrap();
+        }
+        c.tree.build();
+        let wait = |c: &mut Code, n: usize| {
+            for _ in 0..6_000 {
+                c.gt = None;
+                c.tick();
+                if c.tree.rows.len() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(c.tree.rows.len(), n);
+        };
+        let first = |c: &Code| c.tree.rows[c.tree.top].path.clone();
+        wait(&mut c, 21);
+        // the wheel has scrolled past the selection; a file appears between the two
+        (c.tree.sel, c.tree.top, c.tsel) = (0, 10, Some(0));
+        let seen = first(&c);
+        std::fs::write(s.join("e"), "y").unwrap();
+        wait(&mut c, 22);
+        assert_eq!(first(&c), seen, "added above the view, below the selection");
+        // the selection is below the view; a file appears between the two
+        (c.tree.sel, c.tree.top, c.tsel) = (20, 5, Some(20));
+        let seen = first(&c);
+        std::fs::write(s.join("f15a"), "y").unwrap();
+        wait(&mut c, 23);
+        assert_eq!(first(&c), seen, "added below the view, above the selection");
     }
 
     #[test]
