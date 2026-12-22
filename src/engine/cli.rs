@@ -47,8 +47,8 @@ pub(crate) trait Proto: 'static {
     fn cfg_model(&self) -> String;
     /// The command for one message and the text to write to its stdin, if any.
     fn build(&self, r: &Req) -> (Command, Option<String>);
-    /// Called before each message.
-    fn begin(&mut self) {}
+    /// Called before each message; `fresh` when it starts a new session.
+    fn begin(&mut self, _fresh: bool) {}
     /// Turns one JSON line into events. `Ev::Model` and session ids are picked up by `Cli`.
     fn parse(&mut self, e: &Value, sid: &mut Option<String>) -> Vec<Ev>;
     /// Takes one stderr line.
@@ -228,13 +228,13 @@ impl<P: Proto> Engine for Cli<P> {
     }
 
     fn send(&mut self, p: &Prompt) -> Result<(), String> {
-        self.p.begin();
+        let fresh = self.tid.is_none() && !self.last;
+        self.p.begin(fresh);
         self.err.clear();
         self.said = false;
         // the CLIs have no flag for extra skill folders, so a new session hears about them first;
         // a resumed one heard it when it began
         let sk = super::skills(&self.env);
-        let fresh = self.tid.is_none() && !self.last;
         let mut pre = vec![];
         let hint = !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/');
         if hint {

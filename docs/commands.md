@@ -118,7 +118,7 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 | `/mcps` | lists MCP servers and their state |
 | `/stats` | shows token usage and cost |
 
-The menu also lists opencode's own commands and skills. noname reads them in the background when opencode starts, which takes about a second. Any other `/NAME` is passed to opencode as its own command or skill.
+The menu also lists opencode's own commands and skills. noname reads them in the background when opencode starts, which takes about a second. With opencode 1, any other `/NAME` is passed to opencode as its own command or skill. opencode 2 cannot run a command by name, so noname sends the template of the command as the prompt and asks the model to load a skill. The commands built into opencode 2, such as `/init`, have no template and are not available.
 
 **Antigravity** (`agy`): its menu commands (`/model`, `/effort`, `/usage`, `/quota`, `/config`, `/settings`, `/logout`, `/help`, `/mcp`, `/permissions`, `/plan`, `/agents`, `/skills`, `/hooks`) need its own TUI, so noname tells you to start with `--model`, `--effort` or `--agent` instead. Any other `/NAME` is passed to Antigravity, which expands its own commands and skills.
 

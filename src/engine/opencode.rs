@@ -29,10 +29,10 @@ impl Proto for Opencode {
     }
 
     fn build(&self, r: &Req) -> (Command, Option<String>) {
-        build(r)
+        build(r, &own())
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, _fresh: bool) {
         self.tok = 0;
     }
 
@@ -126,8 +126,9 @@ impl Proto for Opencode {
             }
             return Reply::Model(m);
         }
-        if let Some(v) = cli_args(c, arg) {
-            run_cli(v);
+        let own = own();
+        if let Some(v) = cli_args(c, arg, own.v2) {
+            run_cli(v, arg.to_string());
             return Reply::Toast(format!("/{c}: asking opencode..."));
         }
         // opencode knows its own commands and skills (/researcher, ...): let it run them
@@ -136,10 +137,11 @@ impl Proto for Opencode {
         } else {
             format!("/{c} {arg}")
         };
-        if split_cmd(&r).is_some() {
-            return Reply::Send(r);
+        match split_cmd(&r) {
+            // opencode 2 takes no command by name, so one without a template cannot run
+            Some((n, _)) if !own.v2 || own.cmds.iter().any(|x| x.name == n) => Reply::Send(r),
+            _ => Reply::Unknown,
         }
-        Reply::Unknown
     }
 
     fn lists(&self) -> bool {
@@ -248,57 +250,242 @@ pub(crate) fn cfg_model() -> String {
     "opencode".into()
 }
 
-static OC_CMDS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(vec![]);
+/// How a command or skill of opencode is run.
+#[derive(Clone, Debug, PartialEq)]
+enum How {
+    /// `opencode run --command NAME`, which only opencode 1 has.
+    Flag,
+    /// Its template is the prompt.
+    Template(String),
+    /// The prompt asks the model to load the skill of this id.
+    Skill(String),
+}
 
-/// Reads opencode's own commands and skills in the background (`opencode debug config` and
-/// `opencode debug skill`, about a second), so the / menu can list them once they are in.
+/// One of opencode's own commands or skills.
+#[derive(Clone, Debug, PartialEq)]
+struct Cmd {
+    name: String,
+    desc: String,
+    how: How,
+}
+
+/// What `load_cmds` found out about the installed opencode.
+#[derive(Clone, Debug, Default)]
+struct Own {
+    /// Whether it is opencode 2 or newer.
+    v2: bool,
+    cmds: Vec<Cmd>,
+}
+
+static OWN: std::sync::Mutex<Own> = std::sync::Mutex::new(Own {
+    v2: false,
+    cmds: vec![],
+});
+
+/// The state of `load_cmds`; empty before it is done or when it failed.
+fn own() -> Own {
+    OWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Reads opencode's version and its own commands and skills in the background, about a second,
+/// so the / menu can list them once they are in.
 pub(crate) fn load_cmds() {
     std::thread::spawn(|| {
-        let run = |w: &str| {
-            Command::new(crate::sys::bin("opencode"))
-                .args(["debug", w])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default()
+        let run = |a: &[&str]| {
+            let mut c = Command::new(crate::sys::bin("opencode"));
+            c.args(a);
+            // lint-allow(result-to-default): without an answer the menu has no commands of opencode's own
+            output(c, "opencode", Duration::from_secs(20)).map_or(String::new(), |(_, o, _)| o)
         };
-        let v = parse_cmds(&run("config"), &run("skill"));
-        *OC_CMDS.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        let v2 = major(&run(&["--version"])).is_some_and(|m| m >= 2);
+        let config = run(&["debug", "config"]);
+        let cmds = if v2 {
+            let here = std::env::current_dir().unwrap_or_default();
+            let at = format!(
+                "/api/skill?location%5Bdirectory%5D={}",
+                escape(&here.to_string_lossy())
+            );
+            // lint-allow(result-to-default): without the skill list the menu still has the commands
+            let skills = api(&["GET", &at]).unwrap_or_default();
+            cmds2(&config, &skills)
+        } else {
+            parse_cmds(&config, &run(&["debug", "skill"]))
+        };
+        *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Own { v2, cmds };
     });
 }
 
-/// The commands and skills `load_cmds` found; empty before it is done or when it failed.
-pub(crate) fn cmds() -> Vec<(String, String)> {
-    OC_CMDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// The major version in the output of `opencode --version`, `1.2.3` or `opencode v2.4.2`.
+fn major(t: &str) -> Option<u32> {
+    let v = t.split_whitespace().last()?;
+    v.trim_start_matches('v').split('.').next()?.parse().ok()
 }
 
-/// (name, description) from the `command` map of the resolved config and the skill list;
-/// a command wins over a skill of the same name. Text before the JSON is skipped.
-fn parse_cmds(config: &str, skills: &str) -> Vec<(String, String)> {
-    let json = |t: &str, open: char| {
-        t.find(open).and_then(|i| {
-            serde_json::Deserializer::from_str(&t[i..])
-                .into_iter::<Value>()
-                .next()?
-                .ok()
+/// `s` escaped for the query of a URL.
+fn escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
         })
+        .collect()
+}
+
+/// The commands and skills found, as (name, description) for the menu.
+pub(crate) fn cmds() -> Vec<(String, String)> {
+    own().cmds.into_iter().map(|c| (c.name, c.desc)).collect()
+}
+
+/// The first JSON value in `t` that starts with `open`; text before it is skipped.
+fn json_at(t: &str, open: char) -> Option<Value> {
+    let i = t.find(open)?;
+    serde_json::Deserializer::from_str(&t[i..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+}
+
+/// The commands and skills of opencode 2: `config` is the list `opencode debug config` prints,
+/// files and folders in the order they apply, and `skills` the answer of `/api/skill`. The
+/// commands built into opencode have no template and are left out.
+fn cmds2(config: &str, skills: &Value) -> Vec<Cmd> {
+    let mut m = std::collections::BTreeMap::new();
+    let mut add = |name: String, desc: &str, t: String| {
+        let how = How::Template(t);
+        let desc = one(desc, 80);
+        m.insert(name.clone(), Cmd { name, desc, how });
     };
-    let mut v: Vec<(String, String)> = json(config, '{')
+    let docs = json_at(config, '[');
+    for d in docs
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for (n, c) in d["info"]["commands"].as_object().into_iter().flatten() {
+            add(n.clone(), &sv(c, "description"), sv(c, "template"));
+        }
+        if d["type"] != "directory" {
+            continue;
+        }
+        for sub in ["command", "commands"] {
+            let dir = std::path::Path::new(&sv(d, "path")).join(sub);
+            for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = f.path();
+                if p.extension().is_some_and(|x| x == "md")
+                    && let Some(n) = p.file_stem().and_then(|x| x.to_str())
+                    && let Ok(src) = std::fs::read_to_string(&p)
+                {
+                    let (desc, body) = front(&src);
+                    add(n.to_string(), &desc, body);
+                }
+            }
+        }
+    }
+    let mut v: Vec<Cmd> = m.into_values().collect();
+    for s in skills["data"].as_array().into_iter().flatten() {
+        let (id, desc) = (sv(s, "id"), one(&sv(s, "description"), 80));
+        if !id.is_empty() && !v.iter().any(|x| x.name == id) {
+            v.push(Cmd {
+                name: id.clone(),
+                desc,
+                how: How::Skill(id),
+            });
+        }
+    }
+    v
+}
+
+/// The description and the template of a command file, a markdown file with front matter.
+fn front(src: &str) -> (String, String) {
+    let src = src.replace("\r\n", "\n");
+    let Some((head, body)) = src
+        .strip_prefix("---\n")
+        .and_then(|r| r.split_once("\n---"))
+    else {
+        return (String::new(), src.trim().to_string());
+    };
+    let desc = head
+        .lines()
+        .find_map(|l| l.strip_prefix("description:"))
+        .map(|d| d.trim().trim_matches(['"', '\'']).to_string())
+        .unwrap_or_default();
+    (desc, body.trim().to_string())
+}
+
+/// Template `t` with the arguments `a` filled in like opencode does: `$ARGUMENTS` is all of
+/// them, `$1` to `$9` one word each, the highest one also taking the rest. A template without
+/// any of these gets the arguments below it.
+fn expand(t: &str, a: &str) -> String {
+    let words: Vec<&str> = a.split_whitespace().collect();
+    let last = (1..=9).rev().find(|n| t.contains(&format!("${n}")));
+    if last.is_none() && !t.contains("$ARGUMENTS") {
+        return format!("{t}\n\n{a}").trim().to_string();
+    }
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        if let Some(r) = rest.strip_prefix("ARGUMENTS") {
+            out.push_str(a);
+            rest = r;
+        } else if let Some(n) = rest.chars().next().and_then(|c| c.to_digit(10))
+            && n > 0
+        {
+            let n = n as usize;
+            let end = if last == Some(n) { words.len() } else { n };
+            out.push_str(&words.get(n - 1..end).unwrap_or_default().join(" "));
+            rest = &rest[1..];
+        } else {
+            out.push('$');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The prompt to send for message `x` and the command for `--command`, if it runs with one.
+fn prompt<'a>(x: &'a str, own: &Own) -> (String, Option<&'a str>) {
+    let Some((n, a)) = split_cmd(x) else {
+        return (x.to_string(), None);
+    };
+    match own.cmds.iter().find(|c| c.name == n).map(|c| &c.how) {
+        Some(How::Template(t)) => (expand(t, a), None),
+        Some(How::Skill(id)) => {
+            let t = format!("Load the skill \"{id}\" and follow it.\n\n{a}");
+            (t.trim().to_string(), None)
+        }
+        None if own.v2 => (x.to_string(), None),
+        Some(How::Flag) | None => (a.to_string(), Some(n)),
+    }
+}
+
+/// The commands and skills of opencode 1, from the `command` map of the resolved config and the skill list;
+/// a command wins over a skill of the same name. Text before the JSON is skipped.
+fn parse_cmds(config: &str, skills: &str) -> Vec<Cmd> {
+    let cmd = |name: String, v: &Value| Cmd {
+        name,
+        desc: one(&sv(v, "description"), 80),
+        how: How::Flag,
+    };
+    let mut v: Vec<Cmd> = json_at(config, '{')
         .and_then(|c| c.get("command")?.as_object().cloned())
         .into_iter()
         .flatten()
-        .map(|(n, c)| (n, one(&sv(&c, "description"), 80)))
+        .map(|(n, c)| cmd(n, &c))
         .collect();
-    for s in json(skills, '[')
+    for s in json_at(skills, '[')
         .as_ref()
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
         let n = sv(s, "name");
-        if !n.is_empty() && !v.iter().any(|x| x.0 == n) {
-            v.push((n, one(&sv(s, "description"), 80)));
+        if !n.is_empty() && !v.iter().any(|x| x.name == n) {
+            v.push(cmd(n, s));
         }
     }
     v
@@ -326,26 +513,28 @@ pub(crate) fn builtins() -> Vec<(String, String)> {
 
 static OC_OUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
 
-/// The `opencode` CLI arguments for one of `builtins` with its argument, or None.
-pub(crate) fn cli_args(c: &str, arg: &str) -> Option<Vec<String>> {
+/// The `opencode` CLI arguments for one of `builtins` with its argument, or None. opencode 2
+/// (`v2`) lists agents elsewhere and has no filter for models.
+fn cli_args(c: &str, arg: &str, v2: bool) -> Option<Vec<String>> {
     let v: &[&str] = match c {
         "models" => &["models"],
         "sessions" => &["session", "list"],
+        "agents" if v2 => &["debug", "agents"],
         "agents" => &["agent", "list"],
         "mcps" => &["mcp", "list"],
         "stats" => &["stats"],
         _ => return None,
     };
     let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
-    if c == "models" && !arg.is_empty() {
+    if c == "models" && !arg.is_empty() && !v2 {
         v.push(arg.to_string());
     }
     Some(v)
 }
 
 /// Runs `opencode ARGS` in the background (these take one or two seconds); `take_out` hands
-/// the cleaned output over once it is in.
-pub(crate) fn run_cli(args: Vec<String>) {
+/// the output, cleaned and filtered by `arg`, over once it is in.
+fn run_cli(args: Vec<String>, arg: String) {
     std::thread::spawn(move || {
         let o = Command::new(crate::sys::bin("opencode"))
             .args(&args)
@@ -359,7 +548,7 @@ pub(crate) fn run_cli(args: Vec<String>) {
             }
             Err(e) => format!("opencode {}: {e}", args.join(" ")),
         };
-        let t = clean(&args, &crate::engine::claude::strip_pub(&t));
+        let t = clean(&args, &arg, &crate::engine::claude::strip_pub(&t));
         OC_OUT.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     });
 }
@@ -369,18 +558,35 @@ pub(crate) fn take_out() -> Vec<String> {
     std::mem::take(&mut *OC_OUT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Trims the output; `agent list` prints every permission rule as JSON, so only the
-/// unindented name lines are kept.
-fn clean(args: &[String], t: &str) -> String {
+/// Trims the output. `agent list` prints every permission rule as JSON, so only the unindented
+/// name lines are kept, and `debug agents` is JSON altogether. `models` keeps the models of
+/// provider `arg`.
+fn clean(args: &[String], arg: &str, t: &str) -> String {
     let t = t.trim();
-    if args.first().is_some_and(|a| a == "agent") {
-        return t
-            .lines()
-            .filter(|l| !l.starts_with([' ', '\t', '[', ']', '{', '}']))
-            .collect::<Vec<_>>()
-            .join("\n");
+    let keep = |f: &dyn Fn(&&str) -> bool| t.lines().filter(f).collect::<Vec<_>>().join("\n");
+    match args.first().map(String::as_str) {
+        Some("agent") => keep(&|l| !l.starts_with([' ', '\t', '[', ']', '{', '}'])),
+        Some("debug") => match json_at(t, '[').as_ref().and_then(Value::as_array) {
+            Some(a) => a
+                .iter()
+                .filter(|x| x["hidden"] != true)
+                .map(|x| {
+                    let d = one(&sv(x, "description"), 80);
+                    format!("{} ({})  {d}", sv(x, "id"), sv(x, "mode"))
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => t.to_string(),
+        },
+        Some("models") if !arg.is_empty() => {
+            let p = format!("{arg}/");
+            let v = keep(&|l| l.starts_with(&p));
+            if v.is_empty() { t.to_string() } else { v }
+        }
+        _ => t.to_string(),
     }
-    t.to_string()
 }
 
 /// The user message to fork before when the last `back` turns go, given the newest user
@@ -466,7 +672,7 @@ fn api(args: &[&str]) -> Result<Value, String> {
     })
 }
 
-/// `/name args` -> (`name`, `args`), for running an opencode command or skill with `--command`.
+/// `/name args` -> (`name`, `args`), for running an opencode command or skill.
 pub(crate) fn split_cmd(x: &str) -> Option<(&str, &str)> {
     let r = x.strip_prefix('/')?;
     let (n, a) = r.split_once(char::is_whitespace).unwrap_or((r, ""));
@@ -477,7 +683,7 @@ pub(crate) fn split_cmd(x: &str) -> Option<(&str, &str)> {
 }
 
 /// One `opencode run` per message, like the Codex engine runs one `codex exec`.
-fn build(r: &Req) -> (Command, Option<String>) {
+fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
     let (imgs, t, x) = (r.p.imgs, r.p.t, r.p.text);
     let mut cmd = Command::new(crate::sys::bin("opencode"));
     cmd.args(["run", "--format", "json", "--thinking"]);
@@ -506,11 +712,7 @@ fn build(r: &Req) -> (Command, Option<String>) {
         cmd.arg("-c");
     }
     cmd.args(r.args);
-    // a slash command or skill runs with --command, and the rest of the line is its $ARGUMENTS
-    let (x, name) = match split_cmd(x) {
-        Some((n, a)) => (a, Some(n)),
-        None => (x, None),
-    };
+    let (x, name) = prompt(x, own);
     if let Some(n) = name {
         cmd.args(["--command", n]);
     }
@@ -524,7 +726,7 @@ fn build(r: &Req) -> (Command, Option<String>) {
             cmd.arg("-f").arg(f);
         }
     }
-    (cmd, Some(x.to_string()))
+    (cmd, Some(x))
 }
 
 fn tool(p: &Value) -> Option<Ev> {
@@ -554,7 +756,7 @@ fn tool(p: &Value) -> Option<Ev> {
         if f.is_empty() { sv(inp, "path") } else { f }
     };
     let (k, a) = match nm.as_str() {
-        "bash" => (Tk::Bash, one(&sv(inp, "command"), 140)),
+        "bash" | "shell" => (Tk::Bash, one(&sv(inp, "command"), 140)),
         "edit" | "write" | "patch" | "multiedit" | "apply_patch" => (Tk::Edit, base(&path)),
         "read" | "list" => (Tk::Read, base(&path)),
         "grep" | "glob" => (Tk::Grep, sv(inp, "pattern")),
@@ -576,7 +778,11 @@ fn tool(p: &Value) -> Option<Ev> {
         sv(s, "output")
     });
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-    let exit = s["metadata"]["exit"].as_i64().unwrap_or(0);
+    // opencode 2 keeps the tool's own metadata one level deeper
+    let exit = ["/metadata/exit", "/metadata/metadata/exit"]
+        .iter()
+        .find_map(|k| s.pointer(k)?.as_i64())
+        .unwrap_or(0);
     let sum = match (k, st) {
         (_, St::Run) => String::new(),
         (Tk::Bash, _) if exit != 0 => format!("exit {exit}"),
@@ -667,35 +873,135 @@ mod tests {
         let cfg = r#"note
 {"model":"x","command":{"nemotron":{"description":"Run on Nemotron","template":"$ARGUMENTS"},"dots":{}}}"#;
         let sk = r#"[{"name":"deep-research","description":"Deep research.\nmore"},{"name":"nemotron","description":"dup"}]"#;
+        let cmd = |n: &str, d: &str| Cmd {
+            name: n.into(),
+            desc: d.into(),
+            how: How::Flag,
+        };
         assert_eq!(
             parse_cmds(cfg, sk),
             [
-                ("dots".to_string(), String::new()),
-                ("nemotron".into(), "Run on Nemotron".into()),
-                ("deep-research".into(), "Deep research.".into()),
+                cmd("dots", ""),
+                cmd("nemotron", "Run on Nemotron"),
+                cmd("deep-research", "Deep research."),
             ]
         );
         assert!(parse_cmds("", "error").is_empty());
     }
 
     #[test]
+    fn opencode_2_commands_come_with_their_template() {
+        let d = crate::scratch::Scratch::new("occmds");
+        let dir = d.join("command");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("fruit.md"),
+            "---\ndescription: \"Say a word\"\n---\nSay kiwi: $ARGUMENTS\n",
+        )
+        .unwrap();
+        let cfg = serde_json::json!([
+            {"type": "document", "info": {"commands": {
+                "cfg": {"template": "Do $1", "description": "from config"},
+                "fruit": {"template": "overridden"}
+            }}},
+            {"type": "directory", "path": d.path().to_string_lossy()}
+        ]);
+        let sk = serde_json::json!({"data": [{"id": "deep", "name": "Deep", "description": "Dig."}, {"id": "cfg"}]});
+        let own = Own {
+            v2: true,
+            cmds: cmds2(&format!("{cfg:#}"), &sk),
+        };
+        let menu: Vec<_> = own.cmds.iter().map(|c| (&*c.name, &*c.desc)).collect();
+        assert_eq!(
+            menu,
+            [
+                ("cfg", "from config"),
+                ("fruit", "Say a word"),
+                ("deep", "Dig.")
+            ]
+        );
+        assert_eq!(prompt("/fruit now", &own), ("Say kiwi: now".into(), None));
+        let (p, flag) = prompt("/deep rust", &own);
+        assert!(p.contains("skill \"deep\"") && p.ends_with("rust") && flag.is_none());
+        assert_eq!(prompt("/init", &own), ("/init".into(), None));
+        assert_eq!(
+            prompt("/init x", &Own::default()),
+            ("x".into(), Some("init"))
+        );
+    }
+
+    #[test]
+    fn templates_take_their_arguments() {
+        assert_eq!(expand("a $ARGUMENTS b", "x y"), "a x y b");
+        assert_eq!(expand("$1 then $2", "x y z"), "x then y z");
+        assert_eq!(expand("$2|$1", "x"), "|x");
+        assert_eq!(
+            expand("costs $ and $HOME: $1", "$1"),
+            "costs $ and $HOME: $1"
+        );
+        assert_eq!(expand("plain", "x"), "plain\n\nx");
+        assert_eq!(expand("plain", ""), "plain");
+    }
+
+    #[test]
+    fn versions_and_paths_are_read() {
+        assert_eq!(major("opencode v2.4.2\n"), Some(2));
+        assert_eq!(major("1.2.27\n"), Some(1));
+        assert_eq!(major(""), None);
+        assert_eq!(escape("/a b/ü"), "%2Fa%20b%2F%C3%BC");
+    }
+
+    #[test]
+    fn opencode_2_shell_calls_show_as_commands() {
+        let p = serde_json::json!({"tool": "shell", "id": "c1", "state": {"status": "completed", "input": {"command": "exit 3"}, "output": "", "metadata": {"metadata": {"exit": 3}}}});
+        let Some(Ev::Call { call, .. }) = tool(&p) else {
+            panic!("a shell call is a tool call");
+        };
+        assert!(call.k == Tk::Bash && call.st == St::Err && call.sum == "exit 3");
+    }
+
+    #[test]
     fn builtins_map_to_cli() {
         assert_eq!(
-            cli_args("sessions", ""),
+            cli_args("sessions", "", false),
             Some(vec!["session".into(), "list".into()])
         );
         assert_eq!(
-            cli_args("models", "opencode"),
+            cli_args("models", "opencode", false),
             Some(vec!["models".into(), "opencode".into()])
         );
-        assert_eq!(cli_args("stats", "x"), Some(vec!["stats".into()]));
-        assert_eq!(cli_args("researcher", ""), None);
-        assert!(builtins().iter().all(|(n, _)| cli_args(n, "").is_some()));
+        assert_eq!(cli_args("stats", "x", false), Some(vec!["stats".into()]));
+        assert_eq!(cli_args("researcher", "", false), None);
+        let all = |v2| {
+            builtins()
+                .iter()
+                .all(|(n, _)| cli_args(n, "", v2).is_some())
+        };
+        assert!(all(false) && all(true));
         let a = ["agent".to_string(), "list".into()];
         assert_eq!(
-            clean(&a, "build (primary)\n  [\n  {\n  }\n]\nplan (primary)\n"),
+            clean(
+                &a,
+                "",
+                "build (primary)\n  [\n  {\n  }\n]\nplan (primary)\n"
+            ),
             "build (primary)\nplan (primary)"
         );
+    }
+
+    #[test]
+    fn opencode_2_output_is_filtered_here() {
+        assert_eq!(
+            cli_args("models", "a", true),
+            Some(vec!["models".to_string()])
+        );
+        let m = ["models".to_string()];
+        assert_eq!(clean(&m, "a", "a/x\nb/y\na/z\n"), "a/x\na/z");
+        assert_eq!(clean(&m, "", "a/x\nb/y\n"), "a/x\nb/y");
+        let a = cli_args("agents", "", true).unwrap();
+        assert_eq!(a, ["debug", "agents"]);
+        let t = r#"[{"id": "build", "mode": "primary", "description": "Works."}, {"id": "x", "mode": "all", "hidden": true}]"#;
+        assert_eq!(clean(&a, "", t), "build (primary)  Works.");
     }
 
     #[test]
@@ -809,7 +1115,7 @@ mod tests {
         }
         assert_eq!(sid.as_deref(), Some("s1"));
         assert!(matches!(o.finish()[..], [Ev::Recap { tok: 1200, .. }]));
-        o.begin();
+        o.begin(true);
         assert!(o.finish().is_empty());
     }
 

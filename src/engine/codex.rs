@@ -17,6 +17,10 @@ use crate::{Ln, St, Tk};
 pub(crate) struct Codex {
     /// Whether this turn already showed its error; `error` and `turn.failed` repeat it.
     failed: bool,
+    /// The session the last turn ran in.
+    thread: String,
+    /// The tokens that session used so far, `None` when it was resumed and they are not known.
+    used: Option<u64>,
 }
 
 impl Proto for Codex {
@@ -30,14 +34,23 @@ impl Proto for Codex {
         build(r)
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, fresh: bool) {
         self.failed = false;
+        if fresh {
+            self.thread.clear();
+            self.used = Some(0);
+        }
     }
 
     fn parse(&mut self, e: &Value, sid: &mut Option<String>) -> Vec<Ev> {
         match e["type"].as_str().unwrap_or("") {
             "thread.started" => {
-                *sid = Some(sv(e, "thread_id"));
+                let id = sv(e, "thread_id");
+                if !self.thread.is_empty() && self.thread != id {
+                    self.used = None;
+                }
+                self.thread = id.clone();
+                *sid = Some(id);
                 vec![]
             }
             "item.started" | "item.updated" | "item.completed" => {
@@ -46,12 +59,14 @@ impl Proto for Codex {
                     .collect()
             }
             "turn.completed" => {
-                let u = &e["usage"];
-                let tok = ["input_tokens", "cached_input_tokens", "output_tokens"]
-                    .iter()
-                    .map(|k| u[*k].as_u64().unwrap_or(0))
-                    .sum::<u64>();
-                vec![Ev::Recap { tok, secs: None }]
+                // codex reports the whole session, and its input already holds the cached part
+                let n = |k: &str| e["usage"][k].as_u64().unwrap_or(0);
+                let all = n("input_tokens") + n("output_tokens");
+                let tok = self.used.and_then(|u| all.checked_sub(u));
+                self.used = Some(all);
+                tok.map(|tok| Ev::Recap { tok, secs: None })
+                    .into_iter()
+                    .collect()
             }
             "turn.failed" | "error" => {
                 let m = e["error"]["message"]
@@ -379,11 +394,7 @@ fn cfg_model() -> String {
 fn build(r: &Req) -> (Command, Option<String>) {
     let (imgs, t) = (r.p.imgs, r.p.t);
     let mut cmd = Command::new(crate::sys::bin("codex"));
-    cmd.arg("exec");
-    if r.tid.is_some() || r.last {
-        cmd.arg("resume");
-    }
-    cmd.args(["--json", "--skip-git-repo-check"]);
+    cmd.args(["exec", "--json", "--skip-git-repo-check"]);
     match r.p.mode {
         2 => {
             cmd.args(["-s", "read-only"]);
@@ -396,6 +407,10 @@ fn build(r: &Req) -> (Command, Option<String>) {
         }
     }
     cmd.args(r.args);
+    // `codex exec resume` knows fewer options than `codex exec` (no `-s`), so they go before it
+    if r.tid.is_some() || r.last {
+        cmd.arg("resume");
+    }
     for (k, (m, b)) in imgs.iter().enumerate() {
         let n = format!(
             "noname-{}-{t}-{k}.{}",
@@ -480,12 +495,36 @@ mod tests {
         assert!(matches!(&first[..], [Ev::Reply(t)] if t == "**codex:** stream disconnected"));
         let again = ev(json!({"type": "turn.failed", "error": {"message": "stream disconnected"}}));
         assert!(again.is_empty());
-        c.begin();
+        c.begin(false);
         let next = c.parse(
             &json!({"type": "turn.failed", "error": {"message": "x"}}),
             &mut None,
         );
         assert_eq!(next.len(), 1);
+    }
+
+    #[test]
+    fn a_turn_counts_its_own_tokens_and_cached_ones_once() {
+        let mut c = Codex::default();
+        let mut turn = |fresh, id: &str, inp: u64, out: u64| {
+            c.begin(fresh);
+            c.parse(
+                &json!({"type": "thread.started", "thread_id": id}),
+                &mut None,
+            );
+            let u =
+                json!({"input_tokens": inp, "cached_input_tokens": inp / 2, "output_tokens": out});
+            let e = json!({"type": "turn.completed", "usage": u});
+            match c.parse(&e, &mut None)[..] {
+                [Ev::Recap { tok, .. }] => Some(tok),
+                _ => None,
+            }
+        };
+        assert_eq!(turn(true, "a", 1000, 50), Some(1050));
+        assert_eq!(turn(false, "a", 2200, 100), Some(1250));
+        assert_eq!(turn(false, "b", 9000, 100), None);
+        assert_eq!(turn(false, "b", 9500, 200), Some(600));
+        assert_eq!(turn(true, "c", 10, 1), Some(11));
     }
 
     #[test]
@@ -497,11 +536,19 @@ mod tests {
         assert_eq!(i.as_deref(), Some("-x\nline two"));
         c.last = true;
         let (v, _) = args(&c, "x");
-        assert_eq!(v[1], "resume");
-        assert_eq!(v[v.len() - 3..], ["--last", "--", "-"]);
+        assert_eq!(v[v.len() - 4..], ["resume", "--last", "--", "-"]);
         c.tid = Some("abc".into());
         let (v, _) = args(&c, "x");
         assert!(!v.contains(&"--last".to_string()));
-        assert_eq!(v[v.len() - 3..], ["--", "abc", "-"]);
+        assert_eq!(v[v.len() - 4..], ["resume", "--", "abc", "-"]);
+    }
+
+    #[test]
+    fn options_come_before_resume_which_does_not_know_them_all() {
+        let mut c = Cli::new(Codex::default(), vec!["-m".into(), "gpt-x".into()]);
+        c.tid = Some("abc".into());
+        let (v, _) = args(&c, "x");
+        let at = |x: &str| v.iter().position(|a| a == x).unwrap();
+        assert!(at("-s") < at("resume") && at("-m") < at("resume"));
     }
 }
