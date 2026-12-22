@@ -481,10 +481,11 @@ type Scan = (Option<i64>, i64, Vec<Rec>);
 
 fn scan(f: &std::path::Path, after: i64, upto: i64, tz: i64) -> Scan {
     let (mut first, mut last, mut recs) = (None, 0, vec![]);
-    let Ok(txt) = std::fs::read_to_string(f) else {
+    let Ok(b) = std::fs::read(f) else {
         return (first, last, recs);
     };
-    for line in txt.lines() {
+    // a line cut in the middle of a letter must not hide the rest of the session
+    for line in String::from_utf8_lossy(&b).lines() {
         let Some(i) = line.find("\"timestamp\":\"") else {
             continue;
         };
@@ -727,7 +728,6 @@ pub(crate) fn moved(folder: &str) -> (Option<i64>, Vec<std::path::PathBuf>) {
 
 /// The day (local time) of the earliest log line in the `projects` folders /clear moved away.
 pub(crate) fn start(roots: &[std::path::PathBuf], tz: i64) -> Option<i64> {
-    use std::io::BufRead;
     let mut todo = roots.to_vec();
     let mut min: Option<i64> = None;
     while let Some(d) = todo.pop() {
@@ -748,13 +748,10 @@ pub(crate) fn start(roots: &[std::path::PathBuf], tz: i64) -> Option<i64> {
             let Ok(fh) = std::fs::File::open(&p) else {
                 continue;
             };
-            let t = std::io::BufReader::new(fh)
-                .lines()
-                .map_while(Result::ok)
-                .find_map(|l| {
-                    let i = l.find("\"timestamp\":\"")?;
-                    epoch(l.get(i + 13..i + 13 + 24)?)
-                });
+            let t = crate::sys::lines(fh).find_map(|l| {
+                let i = l.find("\"timestamp\":\"")?;
+                epoch(l.get(i + 13..i + 13 + 24)?)
+            });
             if let Some(t) = t {
                 let dy = (t + tz).div_euclid(86_400);
                 min = Some(min.map_or(dy, |m| m.min(dy)));
@@ -1593,6 +1590,23 @@ mod tests {
         assert_eq!(b["totalMessages"], 3, "{b}");
         let k: Value = serde_json::from_str(&std::fs::read_to_string(&keep).unwrap()).unwrap();
         assert_eq!(k["st"]["lastComputedDate"], "2026-11-24");
+    }
+
+    #[test]
+    fn a_broken_letter_hides_only_its_own_line() {
+        let dir = crate::scratch::Scratch::new("bad-utf8");
+        let mut b = b"{\"type\":\"user\",\"x\":\"\xc3\n".to_vec();
+        for (id, h) in [("u1", 12), ("u2", 13)] {
+            let l = json!({"type": "assistant", "uuid": id, "timestamp": format!("2026-11-24T{h}:00:00.000Z"),
+                "message": {"model": "m", "usage": {"input_tokens": 100}}});
+            b.extend(format!("{l}\n").bytes());
+            b.extend(b"\xff\n");
+        }
+        std::fs::write(dir.join("a.jsonl"), b).unwrap();
+        let (roots, d) = ([dir.path().to_path_buf()], day("2026-11-24").unwrap());
+        let v = live(&roots, d - 1, d, 0);
+        assert_eq!(v["modelUsage"]["m"]["inputTokens"], 200, "{v}");
+        assert_eq!(start(&roots, 0), Some(d));
     }
 
     #[test]
