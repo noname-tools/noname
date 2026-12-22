@@ -61,7 +61,7 @@ Colours are hex, with or without `#`, as six digits or three (`#f00` is `#ff0000
 
 noname does not paint the whole screen with `base`. The chat sits on your terminal's own background, so pick a `base` close to it.
 
-A theme file with the name of a built-in theme, like `default.theme`, replaces that theme. noname reads the theme files when it starts, so restart it after you add or change one.
+A theme file with the name of a built-in theme, like `default.theme`, replaces that theme. noname reads the theme files when it starts and again each time you use `/theme`, so a new or changed file needs no restart.
 
 ## Backgrounds
 
