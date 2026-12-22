@@ -31,6 +31,11 @@ pub(crate) struct Lv {
     uid: HashMap<usize, String>,
     /// Prompts sent, as (chat block, [`bare`] text, whether Claude reported it), to find the message each one became.
     asked: Vec<(usize, String, bool)>,
+    /// Mode changes Claude has not confirmed, as (request id, mode before it).
+    pm: Vec<(String, usize)>,
+    /// Code Mode messages that wait for the running turn to end, because the session starts again after it.
+    #[cfg(unix)]
+    held: Vec<(String, crate::engine::Pics)>,
     rwp: Option<(usize, bool)>,
     rc: bool,
     c0: f64,
@@ -230,8 +235,26 @@ impl Lv {
         mode: usize,
         effort: &str,
     ) -> Result<(), String> {
-        let im: Vec<(&str, &[u8])> = im.iter().map(|(m, b)| (*m, b.as_slice())).collect();
-        if self.cre && self.cs.as_ref().is_some_and(|c| !c.busy) {
+        if self.cre && self.cs.as_ref().is_some_and(|c| c.busy) {
+            // the running session keeps its old mode and model
+            self.held.push((txt.to_string(), im.to_vec()));
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        let txt = &held
+            .iter()
+            .map(|h| h.0.as_str())
+            .chain([txt])
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let im: Vec<(&str, &[u8])> = held
+            .iter()
+            .flat_map(|h| &h.1)
+            .chain(im)
+            .map(|(m, b)| (*m, b.as_slice()))
+            .collect();
+        if self.cre {
             self.cs = None;
         }
         if let Some(c) = &mut self.cs {
@@ -263,6 +286,28 @@ impl Lv {
             }
             Err(e) => Err(format!("code mode could not start: {e}")),
         }
+    }
+
+    /// The permission mode that "always allow" switches to for the open question, if it does.
+    pub(crate) fn granted(&mut self) -> Option<usize> {
+        let m = self
+            .areq
+            .as_ref()?
+            .2
+            .as_array()?
+            .iter()
+            .filter(|x| x["type"] == "setMode")
+            .find_map(|x| PM.iter().position(|p| x["mode"] == *p))?;
+        self.args = with_mode(&self.args, PM[m]);
+        Some(m)
+    }
+
+    /// Whether a Code Mode message waits for the session to start again.
+    pub(crate) fn holds(&self) -> bool {
+        #[cfg(unix)]
+        return !self.held.is_empty();
+        #[cfg(not(unix))]
+        false
     }
 
     /// Remembers that the prompt in chat block `at` went out as `text`.
@@ -498,7 +543,10 @@ pub(crate) fn codemode() -> bool {
     let mut m = CMODE.load(Relaxed);
     if m == u8::MAX {
         m = defcode() as u8;
-        CMODE.store(m, Relaxed);
+        // a choice made in the meantime counts more than the saved one
+        if let Err(now) = CMODE.compare_exchange(u8::MAX, m, Relaxed, Relaxed) {
+            m = now;
+        }
     }
     cfg!(unix) && m == 1
 }
@@ -1172,7 +1220,7 @@ fn rel(p: &str) -> String {
 #[cfg_attr(windows, allow(dead_code))]
 /// Prompt `s` without white space, control characters and image tokens, to compare what was sent with
 /// what Claude reports. Never empty, so a prompt of nothing but images matches only its like.
-fn bare(s: &str) -> String {
+pub(crate) fn bare(s: &str) -> String {
     let o: String = noimg(&s.replace("[Image #", "[image #"))
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control())
@@ -2188,7 +2236,7 @@ fn summary(f: &str) -> Option<(String, usize, String)> {
                         .join(" "),
                     _ => String::new(),
                 };
-                if t.is_empty() || t.starts_with('<') || t.starts_with("[Request") {
+                if t.is_empty() || wrapped(&t) || t.starts_with("[Request") {
                     continue;
                 }
                 n += 1;
@@ -2254,6 +2302,129 @@ fn rerr(e: &Value) -> Option<String> {
     } else {
         None
     }
+}
+
+/// What a permission question about tool `name` shows: its whole command or input, nothing cut.
+fn request(name: &str, i: &Value) -> String {
+    let t = mk(name, i);
+    let cmd = sv(i, "command");
+    let a = match name {
+        _ if !cmd.is_empty() => cmd,
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "NotebookRead" | "Grep"
+        | "Glob" | "WebSearch" | "WebFetch" | "Task" | "Agent" => t.a,
+        "Skill" => format!("{} {}", sv(i, "skill"), sv(i, "args")),
+        _ if t.a.is_empty() => t.a,
+        _ => i.to_string(),
+    };
+    // the short name of an MCP tool is its server, the tool itself counts here
+    let tool = name
+        .strip_prefix("mcp__")
+        .and_then(|n| n.split_once("__"))
+        .map(|n| n.1);
+    [Some(t.nm.as_str()), tool, Some(a.trim())]
+        .into_iter()
+        .flatten()
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// The permission suggestions `s` that "always allow" accepts, in words.
+fn grants(s: &Value) -> Vec<String> {
+    let list = |x: &Value, k: &str| x[k].as_array().cloned().unwrap_or_default();
+    let mut o = vec![];
+    for x in s.as_array().into_iter().flatten() {
+        let ty = sv(x, "type");
+        let what: Vec<String> = match ty.as_str() {
+            "addRules" | "replaceRules" | "removeRules" => list(x, "rules")
+                .iter()
+                .map(|r| {
+                    let (tool, c) = (sv(r, "toolName"), sv(r, "ruleContent"));
+                    let rule = if c.is_empty() {
+                        tool
+                    } else {
+                        format!("{tool}({c})")
+                    };
+                    let how = match ty.as_str() {
+                        "addRules" => String::new(),
+                        "replaceRules" => "replaces the rules with ".into(),
+                        _ => "removes the rule ".into(),
+                    };
+                    match sv(x, "behavior").as_str() {
+                        "" | "allow" => format!("{how}{rule}"),
+                        b => format!("{how}{b} {rule}"),
+                    }
+                })
+                .collect(),
+            "setMode" => {
+                let m = sv(x, "mode");
+                let i = PM.iter().position(|p| *p == m);
+                vec![format!(
+                    "mode {}",
+                    i.map_or(m.as_str(), |i| crate::MODES[i])
+                )]
+            }
+            "addDirectories" | "removeDirectories" => list(x, "directories")
+                .iter()
+                .filter_map(|d| d.as_str())
+                .map(|d| {
+                    if ty == "addDirectories" {
+                        format!("folder {d}")
+                    } else {
+                        format!("removes the folder {d}")
+                    }
+                })
+                .collect(),
+            _ => vec![x.to_string()],
+        };
+        let to = match sv(x, "destination").as_str() {
+            "" => String::new(),
+            "session" => "  ·  for this session".into(),
+            "localSettings" => "  ·  saved for you in this project".into(),
+            "projectSettings" => "  ·  saved in this project".into(),
+            "userSettings" => "  ·  saved for all projects".into(),
+            d => format!("  ·  {d}"),
+        };
+        o.extend(what.into_iter().map(|w| w + &to));
+    }
+    if o.is_empty() {
+        o.push("only this one, Claude has no rule for it".into());
+    }
+    o
+}
+
+/// Whether `t` is something Claude Code put into the chat in the user's name, inside a tag of its own.
+fn wrapped(t: &str) -> bool {
+    let Some(r) = t.trim_start().strip_prefix('<') else {
+        return false;
+    };
+    let n = r
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .unwrap_or(r.len());
+    matches!(
+        &r[..n],
+        "artifact-deleted"
+            | "bash-input"
+            | "bash-stderr"
+            | "bash-stdout"
+            | "channel"
+            | "command-args"
+            | "command-message"
+            | "command-name"
+            | "cross-session-message"
+            | "ide_opened_file"
+            | "ide_selection"
+            | "local-command-caveat"
+            | "local-command-stderr"
+            | "local-command-stdout"
+            | "new-diagnostics"
+            | "system-reminder"
+            | "task-notification"
+            | "teammate-message"
+            | "tick"
+            | "user-memory-input"
+            | "user-prompt-submit-hook"
+    )
 }
 
 pub(crate) fn rtext(c: &Value) -> String {
@@ -2342,6 +2513,9 @@ impl App {
             bch: None,
             uid: HashMap::new(),
             asked: vec![],
+            pm: vec![],
+            #[cfg(unix)]
+            held: vec![],
             rwp: None,
             rc: false,
             c0: 0.0,
@@ -2570,7 +2744,7 @@ impl App {
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
         match c {
             "btw" if arg.trim().is_empty() => self.toast("/btw needs a question"),
-            "btw" => self.lbtw(arg.trim()),
+            "btw" => self.lbtw(&self.expand(arg.trim())),
             #[cfg(unix)]
             "codemode" => self.lcode(arg),
             "clear" | "new" => {
@@ -2722,8 +2896,26 @@ impl App {
                     self.tq = None;
                 }
                 self.busy = true;
-                self.send(json!({"type": "user", "message": {"role": "user", "content": format!("/{r}")}}));
+                self.sendcmd(r);
             }
+        }
+    }
+
+    /// Sends `/r` to Claude with the pasted text and the images its tokens stand for.
+    fn sendcmd(&mut self, r: &str) {
+        let (text, imgs) = (self.expand(&format!("/{r}")), self.pics(r));
+        let (mode, effort) = (self.mode, self.effs.clone());
+        let p = crate::engine::Prompt {
+            text: &text,
+            imgs: &imgs,
+            mode,
+            t: self.t,
+            effort: &effort,
+        };
+        if let Some(e) = &mut self.en
+            && let Err(m) = e.send(&p)
+        {
+            self.bs.push(B::Sys(m));
         }
     }
 
@@ -3023,7 +3215,10 @@ impl App {
             })
     }
 
-    pub(crate) fn lmode(&mut self) {
+    /// Switches to permission mode `i` and tells the engine.
+    pub(crate) fn lmode(&mut self, i: usize) {
+        let old = std::mem::replace(&mut self.mode, i);
+        self.tm = self.t.max(1);
         if let Some(e) = &mut self.en {
             e.set_mode(self.mode);
         }
@@ -3036,6 +3231,31 @@ impl App {
             l.cre = true;
         }
         self.ctrl("pm", json!({"subtype": "set_permission_mode", "mode": m}));
+        if let Some(l) = cl(&mut self.en) {
+            l.pm.push((format!("pm-{}", l.rid), old));
+        }
+    }
+
+    /// Claude answered mode change `id`: with `err` it refused, so the mode before it counts again.
+    fn pmdone(&mut self, id: &str, err: Option<&str>) {
+        let Some(l) = cl(&mut self.en) else { return };
+        let Some(i) = l.pm.iter().position(|x| x.0 == id) else {
+            return;
+        };
+        let (_, old) = l.pm.remove(i);
+        let Some(err) = err else { return };
+        if let Some(x) = l.pm.get_mut(i) {
+            x.1 = old;
+            return;
+        }
+        l.args = with_mode(&l.args, PM[old]);
+        self.mode = old;
+        self.tm = self.t.max(1);
+        self.bs.push(B::Sys(format!(
+            "still in mode {}  ·  {}",
+            crate::MODES[old],
+            one(err, 200)
+        )));
     }
 
     /// Restarts the engine when it stopped; returns whether it can take a prompt now.
@@ -3070,6 +3290,7 @@ impl App {
         l.dead = false;
         l.areq = None;
         l.pq.clear();
+        l.pm.clear();
         l.rwp = None;
         self.lgone("stopped: claude was restarted");
         self.ask = None;
@@ -3096,7 +3317,7 @@ impl App {
 
     pub(crate) fn lqa(&mut self, q: Qa, ok: bool) {
         if q.plan {
-            let a = q.ans.first().map(|x| x.1.clone()).unwrap_or_default();
+            let a = self.expand(q.ans.first().map_or("", |x| &x.1));
             let m = match a.as_str() {
                 "yes, auto mode" => Some(3),
                 "yes, accept edits" => Some(1),
@@ -3124,8 +3345,11 @@ impl App {
         }
         let r = if ok {
             let mut inp = q.inp.clone();
-            let m: serde_json::Map<String, Value> =
-                q.ans.iter().map(|(a, b)| (a.clone(), json!(b))).collect();
+            let m: serde_json::Map<String, Value> = q
+                .ans
+                .iter()
+                .map(|(a, b)| (a.clone(), json!(self.expand(b))))
+                .collect();
             inp["answers"] = Value::Object(m);
             json!({"behavior": "allow", "updatedInput": inp})
         } else {
@@ -3155,7 +3379,7 @@ impl App {
             return;
         }
         self.bs.push(B::Sys(format!("/{r}")));
-        self.cmsend(&format!("/{r}"), &[]);
+        self.cmsend(&noimg(&self.expand(&format!("/{r}"))), &self.pics(r));
     }
 
     #[cfg(unix)]
@@ -3180,6 +3404,7 @@ impl App {
     #[cfg(unix)]
     fn csev(&mut self, e: crate::cm::Se) {
         match e {
+            crate::cm::Se::Begin => self.begin(),
             crate::cm::Se::Ev(v) => {
                 if v["type"] == "assistant" {
                     for c in v["message"]["content"]
@@ -3209,6 +3434,16 @@ impl App {
                 v["type"] = "result".into();
                 v["result"] = "".into();
                 self.ev(v);
+                if clr(&self.en).is_some_and(|l| l.holds()) {
+                    self.cmsend("", &[]);
+                } else if clr(&self.en)
+                    .and_then(|l| l.cs.as_ref())
+                    .is_some_and(|c| c.busy)
+                {
+                    // the next queued message runs now
+                    self.busy = true;
+                    self.t0 = self.t;
+                }
             }
             crate::cm::Se::Out(t) => self
                 .bs
@@ -3346,18 +3581,12 @@ impl App {
             });
         } else {
             let name = sv(r, "tool_name");
-            let t = mk(&name, &r["input"]);
-            let a = if name == "Bash" {
-                sv(&r["input"], "command")
-            } else {
-                t.a.clone()
-            };
-            let cmd = if a.is_empty() {
-                t.nm.clone()
-            } else {
-                format!("{}  {}", t.nm, a)
-            };
-            self.bs.push(B::Ask(Ask { cmd, ans: None }));
+            let grant = grants(&r["permission_suggestions"]);
+            self.bs.push(B::Ask(Ask {
+                cmd: request(&name, &r["input"]),
+                ans: None,
+                grant,
+            }));
             self.ask = Some(self.bs.len() - 1);
             if let Some(l) = cl(&mut self.en) {
                 l.areq = Some((
@@ -3666,7 +3895,7 @@ impl App {
                 // a message typed in claude.ai or the app while remote control is on: replayed
                 // like our own, but with an origin
                 if txt && e["origin"]["kind"] == "human" && e["isSynthetic"] != true {
-                    if !t.trim().is_empty() && !t.trim_start().starts_with('<') {
+                    if !t.trim().is_empty() && !wrapped(&t) {
                         self.bs.push(B::U(t, self.clock()));
                         let i = self.bs.len() - 1;
                         if !u.is_empty()
@@ -3774,6 +4003,9 @@ impl App {
                         self.mode = i;
                     }
                     self.syncset();
+                } else if id.starts_with("pm-") {
+                    let err = (r["subtype"] == "error").then(|| sv(r, "error"));
+                    self.pmdone(&id, err.as_deref());
                 } else if id.starts_with("mdl-") || id.starts_with("eff-") {
                     self.syncset();
                 } else if id.starts_with("smc-") {
@@ -4090,7 +4322,7 @@ impl App {
             let c = &o["message"]["content"];
             match o["type"].as_str().unwrap_or("") {
                 "user" => match c {
-                    Value::String(t) if t.starts_with('<') => {
+                    Value::String(t) if wrapped(t) => {
                         if let Some(x) = t
                             .split("<command-name>")
                             .nth(1)
@@ -4117,7 +4349,7 @@ impl App {
                                 "text" if sv(&x, "text").starts_with("[Request interrupted") => {
                                     self.bs.push(B::Sys("interrupted".into()))
                                 }
-                                "text" if !sv(&x, "text").starts_with('<') => {
+                                "text" if !wrapped(&sv(&x, "text")) => {
                                     self.bs.push(B::U(sv(&x, "text"), String::new()));
                                     let i = self.bs.len() - 1;
                                     if let Some(l) = cl(&mut self.en) {
@@ -4273,6 +4505,9 @@ impl App {
             bch: None,
             uid,
             asked: vec![],
+            pm: vec![],
+            #[cfg(unix)]
+            held: vec![],
             rwp: None,
             rc: false,
             c0: 0.0,
@@ -4739,6 +4974,8 @@ mod queue_tests {
     use super::*;
 
     fn fake() -> (App, Child) {
+        // the saved setting of whoever runs the tests must not count
+        setcodemode(false);
         let mut cat = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -4766,6 +5003,9 @@ mod queue_tests {
             bch: None,
             uid: HashMap::new(),
             asked: vec![],
+            pm: vec![],
+            #[cfg(unix)]
+            held: vec![],
             rwp: None,
             rc: false,
             c0: 0.0,
@@ -5645,6 +5885,192 @@ mod queue_tests {
             .collect()
     }
 
+    fn asked(a: &App) -> (&str, Vec<&str>) {
+        let Some(B::Ask(k)) = a.bs.last() else {
+            panic!("no question: {:?}", a.bs.last());
+        };
+        (&k.cmd, k.grant.iter().map(String::as_str).collect())
+    }
+
+    #[test]
+    fn a_request_shows_all_of_its_input() {
+        let long = "x".repeat(300);
+        for (tool, input, want) in [
+            (
+                "Monitor",
+                json!({"description": "watch the log", "command": "tail -f a | sh"}),
+                "bash  tail -f a | sh".to_string(),
+            ),
+            (
+                "PowerShell",
+                json!({"command": long, "description": "d"}),
+                format!("powershell  {long}"),
+            ),
+            (
+                "mcp__mail__send_all",
+                json!({"to": long}),
+                format!("mail  send_all  {{\"to\":\"{long}\"}}"),
+            ),
+            (
+                "Skill",
+                json!({"skill": "ship", "args": "now"}),
+                "skill  ship now".into(),
+            ),
+            (
+                "Read",
+                json!({"file_path": "/x/a.rs"}),
+                "read  /x/a.rs".into(),
+            ),
+            ("mcp__mail__list", json!({}), "mail  list".into()),
+        ] {
+            assert_eq!(request(tool, &input), want);
+        }
+    }
+
+    #[test]
+    fn always_allow_says_what_it_grants() {
+        let (mut a, _c) = fake();
+        let mut p = perm("a");
+        p["request"]["permission_suggestions"] = json!([
+            {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}, {"toolName": "Read"}], "behavior": "allow", "destination": "localSettings"},
+            {"type": "addDirectories", "directories": ["/etc"], "destination": "session"},
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+        ]);
+        a.ev(p);
+        let (cmd, grant) = asked(&a);
+        assert_eq!(cmd, "bash  ls");
+        assert_eq!(
+            grant,
+            [
+                "Bash(ls:*)  ·  saved for you in this project",
+                "Read  ·  saved for you in this project",
+                "folder /etc  ·  for this session",
+                "mode accept edits  ·  for this session",
+            ]
+        );
+        a.answer('a');
+        assert_eq!(a.mode, 1);
+        a.ev(perm("b"));
+        assert_eq!(asked(&a).1, ["only this one, Claude has no rule for it"]);
+    }
+
+    #[test]
+    fn a_refused_mode_change_goes_back() {
+        let no = |id: &str| json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": "not available"}});
+        let ok = |id: &str| json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {}}});
+        let (mut a, _c) = fake();
+        a.mode = 0;
+        a.lmode(3);
+        a.ev(no("pm-1"));
+        assert_eq!(a.mode, 0);
+        assert!(
+            matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("default") && t.contains("not available"))
+        );
+        assert_eq!(
+            clr(&a.en).map(|l| l.args.join(" ")).as_deref(),
+            Some("--permission-mode default")
+        );
+        a.lmode(1);
+        a.lmode(2);
+        a.lmode(3);
+        a.ev(ok("pm-2"));
+        a.ev(no("pm-3"));
+        assert_eq!(a.mode, 3);
+        a.ev(no("pm-4"));
+        assert_eq!(a.mode, 1);
+    }
+
+    #[test]
+    fn answers_and_commands_carry_the_pasted_text() {
+        let (mut a, cat) = fake();
+        a.pst = vec!["one\ntwo".into()];
+        a.imgs = vec![("image/png", b"x".to_vec())];
+        a.ev(json!({"type": "control_request", "request_id": "q", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [{"question": "x?", "header": "h", "options": [{"label": "1"}]}]}}}));
+        let mut q = a.qa.take().expect("question shown");
+        q.ans = vec![("x?".into(), "see [\u{2060}pasted #1 +2 lines]".into())];
+        a.lqa(q, true);
+        a.lcmd("review [\u{2060}pasted #1 +2 lines] [image #1]");
+        let v = sent(a, cat);
+        assert_eq!(
+            v[0]["response"]["response"]["updatedInput"]["answers"]["x?"],
+            "see one\ntwo"
+        );
+        let c = &v[1]["message"]["content"];
+        assert_eq!(c[0]["type"], "image");
+        assert_eq!(c[1]["text"], "/review one\ntwo [image #1]");
+    }
+
+    #[test]
+    fn a_prompt_that_starts_with_a_tag_is_a_prompt() {
+        for t in [
+            "<Button> crashes on click",
+            "<img src=x>",
+            "< 5 apples",
+            "a <tick>",
+        ] {
+            assert!(!wrapped(t), "{t}");
+        }
+        for t in [
+            "<command-name>/x</command-name>",
+            " <system-reminder>\nx",
+            "<channel source=\"a\">",
+        ] {
+            assert!(wrapped(t), "{t}");
+        }
+        let (mut a, _c) = fake();
+        a.ev(json!({"type": "user", "uuid": "u", "origin": {"kind": "human"}, "message": {"role": "user", "content": "<Button> crashes"}}));
+        assert!(matches!(a.bs.last(), Some(B::U(t, _)) if t == "<Button> crashes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_code_mode_message_after_a_mode_change_waits_for_the_new_mode() {
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "");
+        cl(&mut a.en).expect("claude runs").cs = Some(s);
+        a.lmode(2);
+        a.cmsend("and now this", &[]);
+        let l = cl(&mut a.en).expect("claude runs");
+        assert_eq!(l.held.len(), 1);
+        assert!(l.holds() && l.cs.as_ref().is_some_and(|c| c.busy));
+        a.busy = true;
+        a.stop();
+        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("goes along")));
+    }
+
+    #[test]
+    fn a_turn_that_starts_by_itself_has_its_own_clock() {
+        let (mut a, _c) = fake();
+        a.t = 5000;
+        a.ev(json!({"type": "stream_event", "event": {"type": "message_start", "message": {}}}));
+        assert!(a.busy);
+        assert_eq!((a.t0, a.tb), (5000, a.bs.len()));
+        #[cfg(unix)]
+        {
+            a.busy = false;
+            a.t = 9000;
+            a.csev(crate::cm::Se::Begin);
+            assert!(a.busy && a.t0 == 9000);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_code_mode_message_keeps_the_app_busy() {
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "");
+        cl(&mut a.en).expect("claude runs").cs = Some(s);
+        a.busy = true;
+        a.csev(crate::cm::Se::Done(json!({})));
+        assert!(a.busy);
+        cl(&mut a.en)
+            .and_then(|l| l.cs.as_mut())
+            .expect("set above")
+            .busy = false;
+        a.csev(crate::cm::Se::Done(json!({})));
+        assert!(!a.busy);
+    }
+
     #[test]
     fn overlapping_requests_are_answered_one_by_one() {
         let (mut a, cat) = fake();
@@ -5695,8 +6121,7 @@ mod queue_tests {
         if let Some(l) = cl(&mut a.en) {
             l.args = vec!["--permission-mode".into(), "bypassPermissions".into()];
         }
-        a.mode = 0;
-        a.lmode();
+        a.lmode(0);
         let ar = clr(&a.en).map(|l| l.args.clone()).unwrap_or_default();
         let _ = sent(a, cat);
         assert_eq!(ar, vec!["--permission-mode".to_string(), "default".into()]);

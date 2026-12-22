@@ -562,12 +562,14 @@ pub struct Tool {
 }
 
 /// A permission question for a command, shown in the chat.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Ask {
     /// The command that needs permission.
     pub cmd: String,
     /// The answer given: `y` yes, `n` no, `a` yes and always; `None` while waiting.
     pub ans: Option<char>,
+    /// What `a` allows from now on, one entry per line; empty when the engine does not say.
+    pub grant: Vec<String>,
 }
 
 /// One question of a question dialog.
@@ -1474,7 +1476,10 @@ impl App {
                 self.ctx = (self.ctx + 1.5).min(99.0);
             }
             Sp::Ask(c) => {
-                self.bs.push(B::Ask(Ask { cmd: c, ans: None }));
+                self.bs.push(B::Ask(Ask {
+                    cmd: c,
+                    ..Default::default()
+                }));
                 self.ask = Some(self.bs.len() - 1);
             }
             Sp::Todo(v) => self.todo = v,
@@ -1678,6 +1683,8 @@ impl App {
 
     fn dlgsync(&mut self) {
         let k = match (&self.qa, self.ask) {
+            // the keys go to what lies on top; closing it starts the wait again
+            _ if self.over() => None,
             (Some(q), _) => Some(format!("q{}#{}", q.id, q.i)),
             (None, Some(i)) => Some(format!("a{i}")),
             _ => None,
@@ -1687,6 +1694,19 @@ impl App {
         }
     }
 
+    /// Whether a picker, menu or bar is open that takes the keys before a question does.
+    fn over(&self) -> bool {
+        self.fs.is_some()
+            || self.rw.is_some()
+            || self.pk.is_some()
+            || self.tk.is_some()
+            || self.ns.is_some()
+            || self.pp.is_some()
+            || self.tp.is_some()
+            || self.bp.is_some()
+            || self.rs.is_some()
+    }
+
     fn armed(&self) -> bool {
         self.dlg.as_ref().is_some_and(|d| self.t >= d.1 + QGRACE)
     }
@@ -1694,6 +1714,7 @@ impl App {
     fn qkey(&mut self, k: KeyEvent) -> bool {
         let armed = self.armed();
         let idle = self.inp.is_empty();
+        let pic = self.content(&self.inp).is_some();
         let nav = self.dlg.as_ref().is_some_and(|d| d.2);
         let Some(q) = &mut self.qa else { return false };
         let cur = &q.qs[q.i];
@@ -1742,6 +1763,10 @@ impl App {
             KeyCode::Enter if other => {
                 let t = self.inp.trim().to_string();
                 if t.is_empty() {
+                    return true;
+                }
+                if pic {
+                    self.toast("an answer cannot carry an image, send it as a message");
                     return true;
                 }
                 self.inp.clear();
@@ -2172,9 +2197,7 @@ impl App {
             wcfg(&f, MODES[i]);
         }
         if self.mode != i {
-            self.mode = i;
-            self.tm = self.t.max(1);
-            self.lmode();
+            self.lmode(i);
         }
         self.toast(format!("default permission  {}", MODES[i]));
     }
@@ -3690,7 +3713,7 @@ impl App {
             self.rwkey(k);
             return;
         }
-        if self.qa.is_some() && self.qkey(k) {
+        if self.qa.is_some() && !self.over() && self.qkey(k) {
             return;
         }
         if self.pk.is_some() {
@@ -3936,10 +3959,13 @@ impl App {
                 self.cut(j, self.cur)
             }
             KeyCode::BackTab => {
-                self.mode = self.nextmode();
-                self.tm = self.t.max(1);
-                self.lmode();
-                self.toast(format!("mode  {}", MODES[self.mode]))
+                self.lmode(self.nextmode());
+                let when = if self.busy && self.code_on() {
+                    "  ·  from the next turn on"
+                } else {
+                    ""
+                };
+                self.toast(format!("mode  {}{when}", MODES[self.mode]))
             }
             KeyCode::Char(c) if !ct => self.ins(c),
             KeyCode::Backspace if self.tokl().is_some() => {
@@ -6950,6 +6976,25 @@ mod fix_tests {
     }
 
     #[test]
+    fn an_open_picker_keeps_its_keys_from_a_question() {
+        let mut a = App::new();
+        a.t = 100;
+        a.pp = Some(0);
+        a.qa = Some(qa("r5"));
+        a.step();
+        a.t += QGRACE;
+        kc(&mut a, KeyCode::Down);
+        kc(&mut a, KeyCode::Enter);
+        assert!(a.pp.is_none() && a.mode == 1);
+        assert!(a.qa.as_ref().is_some_and(|q| q.sel == 0));
+        kc(&mut a, KeyCode::Enter);
+        assert!(a.qa.is_some());
+        a.t += QGRACE;
+        kc(&mut a, KeyCode::Enter);
+        assert!(a.qa.is_none());
+    }
+
+    #[test]
     fn dialog_with_draft_answers_after_navigation() {
         let mut a = App::new();
         a.t = 100;
@@ -6971,7 +7016,7 @@ mod fix_tests {
         a.t = 100;
         a.bs.push(B::Ask(Ask {
             cmd: "git push".into(),
-            ans: None,
+            ..Default::default()
         }));
         a.ask = Some(a.bs.len() - 1);
         a.step();
@@ -7042,7 +7087,7 @@ mod fix_tests {
         let mut a = App::new();
         a.bs.push(B::Ask(Ask {
             cmd: "x".into(),
-            ans: None,
+            ..Default::default()
         }));
         a.ask = Some(0);
         a.t = 100;
