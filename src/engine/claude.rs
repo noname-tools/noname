@@ -347,16 +347,8 @@ impl Lv {
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let mut f: Vec<String> = vec!["--permission-mode".into(), PM[mode].into()];
-        if let Some(v) = fval(&self.args, &["--model"]).filter(|v| !v.is_empty()) {
-            f.extend(["--model".into(), v]);
-        }
-        let ef = Some(effort.to_string())
-            .filter(|v| EFF.contains(&v.as_str()))
-            .or_else(|| fval(&self.args, &["--effort"]).filter(|v| !v.is_empty()));
-        if let Some(v) = ef {
-            f.extend(["--effort".into(), v]);
-        }
+        let ef = Some(effort).filter(|v| EFF.contains(v));
+        let f = cm_flags(&self.args, PM[mode], None, ef);
         let old = Some(self.sid.clone()).filter(|x| {
             !x.is_empty() && std::path::Path::new(&format!("{}/{x}.jsonl", pdir(&cwd))).exists()
         });
@@ -1297,6 +1289,20 @@ fn with_mode(args: &[String], m: &str) -> Vec<String> {
         .cloned()
         .collect();
     with_opt(&a, "--permission-mode", m)
+}
+
+/// The start flags `args` as a Code Mode session takes them, with permission mode `mode` and, where
+/// given, another model and effort.
+#[cfg(unix)]
+fn cm_flags(args: &[String], mode: &str, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+    let mut f = with_mode(&fresh(args), mode);
+    if let Some(v) = model {
+        f = with_model(&f, v);
+    }
+    if let Some(v) = effort {
+        f = with_opt(&f, "--effort", v);
+    }
+    f
 }
 
 /// The value of the last of the flags `ns` in `args`, given as `FLAG VALUE` or `FLAG=VALUE`.
@@ -4299,7 +4305,16 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".into());
-        let run = match crate::cm::Run::start(&task, Some(model.as_str()), mode, &cwd) {
+        #[cfg(unix)]
+        let flags = {
+            let args = clr(&self.en).map_or(&[][..], |l| &l.args);
+            let model = Some(model.trim()).filter(|m| !m.is_empty());
+            cm_flags(args, mode, model, None)
+        };
+        // the code agent needs a unix pty, `start` says so
+        #[cfg(not(unix))]
+        let flags: Vec<String> = vec![];
+        let run = match crate::cm::Run::start(&task, &flags, &cwd) {
             Ok(r) => r,
             Err(e) => {
                 self.mres(&rid, fail(format!("could not start the code agent: {e}")));
@@ -7239,6 +7254,33 @@ mod queue_tests {
         let (mut a, _c) = fake();
         a.ev(json!({"type": "user", "uuid": "u", "origin": {"kind": "human"}, "message": {"role": "user", "content": "<Button> crashes"}}));
         assert!(matches!(a.bs.last(), Some(B::U(t, _)) if t == "<Button> crashes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_mode_takes_the_start_flags() {
+        let args: Vec<String> = [
+            "--disallowedTools",
+            "Bash",
+            "--add-dir=/x",
+            "--mcp-config",
+            "m.json",
+            "--append-system-prompt",
+            "be brief",
+            "--resume",
+            "old",
+            "--model",
+            "a",
+            "--dangerously-skip-permissions",
+        ]
+        .map(String::from)
+        .to_vec();
+        let f = cm_flags(&args, "plan", Some("b"), Some("low"));
+        assert_eq!(
+            f.join(" "),
+            "--disallowedTools Bash --add-dir=/x --mcp-config m.json --append-system-prompt be brief \
+             --permission-mode plan --model b --effort low"
+        );
     }
 
     #[cfg(unix)]

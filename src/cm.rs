@@ -110,6 +110,103 @@ fn hooks(sig: &std::path::Path) -> Value {
     json!({"hooks": {"Stop": h, "StopFailure": h}})
 }
 
+/// Start flags a session on a terminal of its own cannot work with: without hooks the end of a turn
+/// goes unseen, and in a worktree of its own so does the transcript.
+#[cfg(unix)]
+const UNFIT: [&str; 5] = ["--bare", "--safe-mode", "--worktree", "-w", "--tmux"];
+
+/// The arguments for `claude` in folder `cwd`: `args` with one `--settings`, a file next to `sig` that
+/// holds noname's hooks and what the `--settings` in `args` say, because `claude` reads the flag once.
+#[cfg(unix)]
+fn with_hooks(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Vec<String>> {
+    let (mut rest, mut theirs) = (vec![], None);
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        let name = x.split_once('=').map_or(x.as_str(), |f| f.0);
+        if x == "--" {
+            // the first message follows, which is no flag
+            rest.push(x.clone());
+            rest.extend(it.by_ref().cloned());
+        } else if x == "--settings" {
+            theirs = it.next().map(String::as_str);
+        } else if let Some(v) = x.strip_prefix("--settings=") {
+            theirs = Some(v);
+        } else if UNFIT.contains(&name) {
+            return Err(io::Error::other(format!("it does not work with {name}")));
+        } else {
+            rest.push(x.clone());
+        }
+    }
+    let mut st = theirs.map_or_else(|| Ok(json!({})), |v| user_settings(v, cwd))?;
+    add_hooks(&mut st, hooks(sig)).ok_or_else(|| {
+        io::Error::other("your --settings have hooks in a form Claude Code does not know")
+    })?;
+    if st["disableAllHooks"] == true {
+        return Err(io::Error::other(
+            "your --settings turn all hooks off, and it needs one to see the end of a turn",
+        ));
+    }
+    // as a file: settings can hold keys, which other users could read off a command line
+    let file = sig.with_file_name("settings.json");
+    std::fs::write(&file, st.to_string())?;
+    let mut a = vec!["--settings".into(), file.to_string_lossy().into_owned()];
+    a.extend(rest);
+    Ok(a)
+}
+
+/// The settings a `--settings` value stands for: inline JSON, or a file relative to `cwd`.
+#[cfg(unix)]
+fn user_settings(v: &str, cwd: &str) -> io::Result<Value> {
+    let inline = v.trim().starts_with('{') && v.trim().ends_with('}');
+    // inline settings are not repeated in the error: they can hold keys
+    let name = if inline { "" } else { v };
+    let text = if inline {
+        Ok(v.to_string())
+    } else {
+        let p = std::path::Path::new(cwd).join(v);
+        std::fs::metadata(&p).and_then(|m| {
+            // reading a pipe could wait for good, and this runs on the drawing thread
+            if m.is_file() {
+                std::fs::read_to_string(&p)
+            } else {
+                Err(io::Error::other("it is no regular file"))
+            }
+        })
+    };
+    let text = text.map_err(|e| {
+        io::Error::other(format!(
+            "your --settings file {name} cannot be read: {}",
+            crate::sys::why(&e)
+        ))
+    })?;
+    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| io::Error::other(format!("your --settings {name} are no JSON object")))
+}
+
+/// Adds the hooks of `ours` behind those of `st`; `None` when `st` has its hooks in another form.
+#[cfg(unix)]
+fn add_hooks(st: &mut Value, ours: Value) -> Option<()> {
+    let all = st
+        .as_object_mut()?
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    let all = all.as_object_mut()?;
+    for (event, list) in ours["hooks"].as_object()? {
+        let to = all.entry(event.as_str()).or_insert_with(|| json!([]));
+        to.as_array_mut()?.extend(list.as_array()?.iter().cloned());
+    }
+    Some(())
+}
+
+/// Removes the temp folder of a session that did not start.
+#[cfg(unix)]
+fn discard(dir: &std::path::Path) {
+    // lint-allow(drop-call-result): the start error is what the user hears of, and the folder is in the temp dir
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 type Pty = (
     std::process::Child,
@@ -160,7 +257,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
-    let st = hooks(sig);
+    let args = with_hooks(args, cwd, sig)?;
     let (rows, cols) = (50u16, 200u16);
     let (m, s) = pty_pair(rows, cols)?;
     let mut c = Command::new(crate::sys::bin("claude"));
@@ -168,9 +265,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
         c.env_remove(k);
     }
     crate::engine::claude::tokenv_pub(&mut c);
-    c.arg("--settings")
-        .arg(st.to_string())
-        .args(args)
+    c.args(args)
         .current_dir(cwd)
         .env("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "1")
         .env("TERM", "xterm-256color")
@@ -443,7 +538,7 @@ fn lines(part: &mut Vec<u8>) -> Vec<String> {
 
 impl Run {
     #[cfg(windows)]
-    pub(crate) fn start(_: &str, _: Option<&str>, _: &str, _: &str) -> io::Result<Run> {
+    pub(crate) fn start(_: &str, _: &[String], _: &str) -> io::Result<Run> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the code agent needs a unix pty",
@@ -451,21 +546,14 @@ impl Run {
     }
 
     #[cfg(unix)]
-    pub(crate) fn start(task: &str, model: Option<&str>, mode: &str, cwd: &str) -> io::Result<Run> {
+    pub(crate) fn start(task: &str, flags: &[String], cwd: &str) -> io::Result<Run> {
         let id = uuid();
         let dir = crate::sys::tmpdir("cm")?;
         let sig = dir.join("stop");
-        let mut a: Vec<String> = vec![
-            "--session-id".into(),
-            id.clone(),
-            "--permission-mode".into(),
-            mode.into(),
-        ];
-        if let Some(md) = model.filter(|x| !x.trim().is_empty()) {
-            a.extend(["--model".into(), md.trim().into()]);
-        }
+        let mut a: Vec<String> = vec!["--session-id".into(), id.clone()];
+        a.extend(flags.iter().cloned());
         a.extend(["--".into(), task.into()]);
-        let (ch, m, ps) = pty(&a, cwd, &sig)?;
+        let (ch, m, ps) = pty(&a, cwd, &sig).inspect_err(|_| discard(&dir))?;
         let tr = PathBuf::from(format!(
             "{}/{id}.jsonl",
             crate::engine::claude::pdir_pub(cwd)
@@ -905,7 +993,7 @@ impl Sess {
         ));
         // lint-allow(result-to-default): a transcript that does not exist yet starts reading at 0
         let pos = std::fs::metadata(&tr).map(|m| m.len()).unwrap_or(0);
-        let (ch, m, ps) = pty(&a, cwd, &sig)?;
+        let (ch, m, ps) = pty(&a, cwd, &sig).inspect_err(|_| discard(&dir))?;
         let w = std::fs::File::from(m.try_clone()?);
         Ok(Sess {
             ch,
@@ -1593,6 +1681,52 @@ pub(crate) mod tests {
         let c = &h["hooks"]["Stop"][0]["hooks"][0]["command"];
         assert_eq!(c, "touch '/tmp/it'\\''s/stop'");
         assert_eq!(h["hooks"]["StopFailure"], h["hooks"]["Stop"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_of_the_user_are_merged_with_the_hooks() {
+        let dir = crate::sys::tmpdir("cstest").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let own = r#"{"model":"m","hooks":{"Stop":[{"hooks":[]}],"PreToolUse":[1]}}"#;
+        std::fs::write(dir.join("mine.json"), own).unwrap();
+        let flags = |v: &str| -> Vec<String> {
+            ["--settings", v, "--add-dir", "/x", "--", "--bare"]
+                .map(String::from)
+                .to_vec()
+        };
+        for v in ["mine.json", own] {
+            let a = with_hooks(&flags(v), &cwd, &dir.join("stop")).unwrap();
+            assert_eq!(a[2..], ["--add-dir", "/x", "--", "--bare"]);
+            assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1);
+            let st: Value = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+            assert_eq!(st["model"], "m");
+            assert_eq!(st["hooks"]["PreToolUse"], json!([1]));
+            assert_eq!(st["hooks"]["Stop"].as_array().unwrap().len(), 2);
+            assert_eq!(st["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_mode_does_not_start_without_what_it_cannot_take_over() {
+        let dir = crate::sys::tmpdir("cstest").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("bad.json"), "no json").unwrap();
+        for (flag, why) in [
+            ("--settings=gone.json", "cannot be read"),
+            ("--settings=.", "no regular file"),
+            ("--settings=bad.json", "no JSON"),
+            (r#"--settings={"hooks":[]}"#, "form"),
+            (r#"--settings={"disableAllHooks":true}"#, "hooks off"),
+            ("--worktree=x", "--worktree"),
+            ("--bare", "--bare"),
+        ] {
+            let e = with_hooks(&[flag.into()], &cwd, &dir.join("stop")).unwrap_err();
+            assert!(e.to_string().contains(why), "{flag}: {e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A session on a terminal of its own that shows `screen`, with `sleep` in place of Claude Code.

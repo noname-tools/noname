@@ -166,6 +166,8 @@ A permission mode or model you switch to during a turn counts from the next turn
 
 When Claude asks for permission or has a question, a [question panel](chat.md#questions-from-the-agent) with its answers opens above the input. The whole command is in a box in the chat. Pick an answer with the arrow keys or its number and press `enter`. `esc` says no and ends the turn.
 
+The flags you started noname with apply in Code Mode and to code agents too, such as `--disallowedTools`, `--add-dir`, `--mcp-config` or `--append-system-prompt`. Your `--settings` (a file or inline JSON) are combined with the hooks noname needs. When they cannot be read or are no JSON, Code Mode does not start and the chat says why. It does not start with `--bare`, `--safe-mode`, `--worktree` or `--tmux` either. Flags that Claude Code reads only with `-p`, such as `--max-budget-usd`, have no effect there.
+
 While it is on, the footer shows `code mode` next to the model. When you turn it off in a session that already used it, noname resumes the same session in the normal way.
 
 Before the first use, Claude Code needs your confirmation once. Run this in a terminal and choose "Yes, turn on Code Mode":
