@@ -23,6 +23,8 @@ struct Edit {
     del: String,
     ins: String,
     cur: Pos,
+    /// Line ends, as in [`Buf::crlf`], of the one of `del` and `ins` that is not in the text.
+    nl: Vec<bool>,
 }
 
 /// An open file.
@@ -58,8 +60,11 @@ pub struct Buf {
     /// Whether the selection includes the character at its end (vim's `v`).
     pub vchar: bool,
     tabs: bool,
-    crlf: bool,
+    /// For each line whether it ends in `\r\n` rather than `\n`.
+    crlf: Vec<bool>,
     eol: bool,
+    /// Whether the file held nothing but a line end when it was loaded.
+    blank: bool,
     mtime: Option<SystemTime>,
     und: Vec<Edit>,
     red: Vec<Edit>,
@@ -144,8 +149,9 @@ impl Buf {
             vline: false,
             vchar: false,
             tabs: false,
-            crlf: false,
+            crlf: Vec::new(),
             eol: true,
+            blank: false,
             mtime: m.modified().ok(),
             und: Vec::new(),
             red: Vec::new(),
@@ -162,16 +168,24 @@ impl Buf {
             Err(_) => (String::from_utf8_lossy(raw).into_owned(), true),
         };
         self.ro = ro;
-        self.crlf = t.contains("\r\n");
         self.eol = t.is_empty() || t.ends_with('\n');
-        let body = t.strip_suffix('\n').unwrap_or(&t);
-        self.l = body
-            .split('\n')
-            .map(|x| x.strip_suffix('\r').unwrap_or(x).to_string())
-            .collect();
+        self.l.clear();
+        self.crlf.clear();
+        for x in t.split_inclusive('\n') {
+            let (x, cr) = match (x.strip_suffix("\r\n"), x.strip_suffix('\n')) {
+                (Some(x), _) => (x, true),
+                (None, Some(x)) => (x, false),
+                // The last line has no end yet; it gets one like its neighbour when a line follows.
+                (None, None) => (x, self.crlf.last() == Some(&true)),
+            };
+            self.l.push(x.to_string());
+            self.crlf.push(cr);
+        }
         if self.l.is_empty() {
             self.l.push(String::new());
+            self.crlf.push(false);
         }
+        self.blank = self.l == [""] && !t.is_empty();
         let ind: Vec<&String> = self
             .l
             .iter()
@@ -184,10 +198,14 @@ impl Buf {
 
     /// Whole text with the file's own line endings.
     pub fn text(&self) -> String {
-        let nl = if self.crlf { "\r\n" } else { "\n" };
-        let mut t = self.l.join(nl);
-        if self.eol && !(self.l.len() == 1 && self.l[0].is_empty()) {
-            t.push_str(nl);
+        let eol = self.eol && (self.blank || self.l != [""]);
+        let last = self.l.len() - 1;
+        let mut t = String::new();
+        for (i, (l, cr)) in self.l.iter().zip(&self.crlf).enumerate() {
+            t.push_str(l);
+            if i < last || eol {
+                t.push_str(if *cr { "\r\n" } else { "\n" });
+            }
         }
         t
     }
@@ -301,7 +319,8 @@ impl Buf {
         }
     }
 
-    fn splice_raw(&mut self, a: Pos, b: Pos, ins: &str) -> Pos {
+    /// Replaces the text between `a` and `b` with `ins`, whose line ends are `nl` and, past those, like the one of line `a`.
+    fn splice_raw(&mut self, a: Pos, b: Pos, ins: &str, mut nl: Vec<bool>) -> Pos {
         let head = self.l[a.0][..blen(&self.l[a.0], a.1)].to_string();
         let tail = self.l[b.0][blen(&self.l[b.0], b.1)..].to_string();
         let mut parts: Vec<String> = ins.split('\n').map(str::to_string).collect();
@@ -309,6 +328,8 @@ impl Buf {
         parts[0] = head + &parts[0];
         parts[last].push_str(&tail);
         self.l.splice(a.0..=b.0, parts);
+        nl.resize(last, self.crlf[a.0]);
+        self.crlf.splice(a.0..b.0, nl);
         self.rev += 1;
         Buf::end_of(a, ins)
     }
@@ -322,6 +343,7 @@ impl Buf {
         if del.is_empty() && ins.is_empty() {
             return;
         }
+        let nl = self.crlf[a.0..b.0].to_vec();
         let one = del.is_empty() && ins.chars().count() == 1 && ins != "\n";
         let mut grouped = false;
         if one
@@ -343,6 +365,7 @@ impl Buf {
                 del,
                 ins: ins.to_string(),
                 cur: self.cur,
+                nl: nl.clone(),
             });
             if self.und.len() > 1000 {
                 self.und.remove(0);
@@ -351,7 +374,7 @@ impl Buf {
         }
         self.join = one;
         self.red.clear();
-        self.cur = self.splice_raw(a, b, ins);
+        self.cur = self.splice_raw(a, b, ins, nl);
         self.anc = None;
         self.want = col(&self.l[self.cur.0], self.cur.1);
         self.dirty = true;
@@ -361,16 +384,17 @@ impl Buf {
     /// Undoes (`re` false) or redoes (`re` true) the last change. Returns `false` when there is nothing to do.
     pub fn undo(&mut self, re: bool) -> bool {
         let e = if re { self.red.pop() } else { self.und.pop() };
-        let Some(e) = e else {
+        let Some(mut e) = e else {
             return false;
         };
+        let end = Buf::end_of(e.at, if re { &e.del } else { &e.ins });
+        let now = self.crlf[e.at.0..end.0].to_vec();
+        let nl = std::mem::replace(&mut e.nl, now);
         if re {
-            let end = Buf::end_of(e.at, &e.del);
-            self.cur = self.splice_raw(e.at, end, &e.ins);
+            self.cur = self.splice_raw(e.at, end, &e.ins, nl);
             self.und.push(e);
         } else {
-            let end = Buf::end_of(e.at, &e.ins);
-            self.splice_raw(e.at, end, &e.del);
+            self.splice_raw(e.at, end, &e.del, nl);
             self.cur = e.cur;
             self.red.push(e);
         }
@@ -667,6 +691,39 @@ mod tests {
         assert_eq!(mk("a\r\nb\r\n").1.text(), "a\r\nb\r\n");
         assert_eq!(mk("a\nb").1.text(), "a\nb");
         assert_eq!(mk("").1.text(), "");
+        for t in ["\n", "\r\n", "\n\n", "a\nb\r\nc\n", "a\r\nb\n\nc", "a\nb\r"] {
+            assert_eq!(mk(t).1.text(), t);
+        }
+    }
+
+    #[test]
+    fn edits_leave_the_other_line_endings_alone() {
+        let (_s, mut b) = mk("a\nb\r\nc\nd\r\n");
+        b.goto((1, 1));
+        b.newline();
+        assert_eq!(b.text(), "a\nb\r\n\r\nc\nd\r\n");
+        b.splice((0, 1), (3, 0), "");
+        assert_eq!(b.text(), "ac\nd\r\n");
+        b.undo(/* re = */ false);
+        assert_eq!(b.text(), "a\nb\r\n\r\nc\nd\r\n");
+        b.undo(/* re = */ false);
+        assert_eq!(b.text(), "a\nb\r\nc\nd\r\n");
+        b.undo(/* re = */ true);
+        b.undo(/* re = */ true);
+        assert_eq!(b.text(), "ac\nd\r\n");
+        b.undo(/* re = */ false);
+        b.undo(/* re = */ false);
+        b.splice((0, 0), (3, 1), "A\nB\nC\nD");
+        assert_eq!(b.text(), "A\nB\r\nC\nD\r\n");
+        let (_s, mut b) = mk("a\r\nb");
+        b.goto((1, 1));
+        b.insert("\nc");
+        assert_eq!(b.text(), "a\r\nb\r\nc");
+        let (_s, mut b) = mk("");
+        b.insert("x");
+        assert_eq!(b.text(), "x\n");
+        b.del(/* back = */ true);
+        assert_eq!(b.text(), "");
     }
 
     #[test]
