@@ -687,7 +687,14 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
         ];
         extra.push(lr(
             hd,
-            vec![Span::styled(format!("{}/{}", v.len(), all.len()), st(FA()))],
+            vec![Span::styled(
+                if a.rsq.is_some() {
+                    "reading sessions...".to_string()
+                } else {
+                    format!("{}/{}", v.len(), all.len())
+                },
+                st(FA()),
+            )],
             w,
         ));
         extra.push(Line::default());

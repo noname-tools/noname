@@ -683,6 +683,8 @@ pub struct App {
     pub ms: usize,
     /// Resume picker: the session list and the selected row, if open.
     pub rs: Option<(Vec<RewindItem>, usize)>,
+    /// The session list the open resume picker waits for, read in the background.
+    pub rsq: Option<std::sync::mpsc::Receiver<Result<Vec<RewindItem>, String>>>,
     /// Filter text typed in the resume picker.
     pub rq: String,
     /// Background picker: selected row and the background to restore on Esc, if open.
@@ -1054,6 +1056,7 @@ impl App {
             sug: None,
             ms: 0,
             rs: None,
+            rsq: None,
             rq: String::new(),
             bp: None,
             tp: None,
@@ -1230,6 +1233,7 @@ impl App {
         }
         self.frpoll();
         self.clpoll();
+        self.rspoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {
@@ -2983,6 +2987,41 @@ impl App {
         )
     }
 
+    /// Opens the resume picker at once and fills it when `list`, run in the background, is done.
+    pub(crate) fn rsopen(
+        &mut self,
+        list: impl FnOnce() -> Result<Vec<RewindItem>, String> + Send + 'static,
+    ) {
+        self.rs = Some((vec![], 0));
+        self.rsq = Some(job(list));
+    }
+
+    /// Puts the session list into the resume picker once it is in; closing the picker drops it.
+    fn rspoll(&mut self) {
+        let Some(r) = &self.rsq else { return };
+        if self.rs.is_none() {
+            self.rsq = None;
+            return;
+        }
+        let why = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(Ok(v)) if !v.is_empty() => {
+                self.rs = Some((v, 0));
+                self.rsq = None;
+                return;
+            }
+            Ok(Ok(_)) => "no sessions here".to_string(),
+            Ok(Err(m)) => m,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                "the sessions could not be listed".to_string()
+            }
+        };
+        self.rsq = None;
+        self.rs = None;
+        self.rq.clear();
+        self.toast(why);
+    }
+
     /// Resume picker rows that match the filter in `rq`.
     pub fn rhits(&self) -> Vec<(String, String, String)> {
         let Some((v, _)) = &self.rs else {
@@ -3564,6 +3603,7 @@ impl App {
                     self.rq.push(c);
                     *sel = 0
                 }
+                KeyCode::Enter if self.rsq.is_some() => {}
                 KeyCode::Enter => {
                     let id = hits.get(*sel).map(|x| x.0.clone());
                     self.rs = None;
@@ -3796,6 +3836,17 @@ fn one_line(s: &str, n: usize) -> String {
     } else {
         l.to_string()
     }
+}
+
+/// Runs `f` on its own thread; the receiver gets its result, or disconnects when it panicked.
+pub(crate) fn job<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
 }
 
 /// Up to 12 files and folders under the current directory that fuzzy-match `q`, best first; hidden entries and build folders are skipped.
@@ -6527,6 +6578,38 @@ mod fix_tests {
         std::fs::write(d.join("b.theme"), " ".repeat(70_000)).unwrap();
         assert!(pal::themefile(&d.join("a.theme")).is_some());
         assert!(pal::themefile(&d.join("b.theme")).is_none());
+    }
+
+    /// Ticks until `done`, for results that come from a background thread.
+    fn tick_until(a: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..500 {
+            a.step();
+            if done(a) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the background result did not arrive");
+    }
+
+    #[test]
+    fn the_resume_picker_opens_before_its_list_is_in() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        a.rsopen(move || {
+            rx.recv().expect("the test lets the list go");
+            Ok(vec![("id".into(), "title".into(), String::new())])
+        });
+        a.step();
+        assert!(a.rs.is_some() && a.rhits().is_empty());
+        a.key(Ke::new(K::Enter, M::NONE));
+        assert!(a.rs.is_some(), "enter waits for the list");
+        tx.send(()).unwrap();
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert_eq!(a.rhits().len(), 1);
+        a.rsopen(|| Ok(vec![]));
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert!(a.rs.is_none(), "an empty list closes the picker");
     }
 
     #[test]
