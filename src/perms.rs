@@ -120,14 +120,17 @@ fn managed() -> PathBuf {
 
 /// The folder whose `.claude` has the rules only for this user: the top of the main checkout, as in Claude
 /// Code, or `cwd` outside of a repository, when the home folder is one, and on Windows.
-pub(crate) fn root(cwd: &Path) -> PathBuf {
-    let top = cwd.ancestors().find(|d| d.join(".git").exists());
-    match top {
-        Some(t) if !cfg!(windows) && t != Path::new(&sys::home()) => {
-            sys::main_checkout(t).unwrap_or_else(|| t.to_path_buf())
-        }
-        _ => cwd.to_path_buf(),
-    }
+fn root(cwd: &Path) -> PathBuf {
+    main(cwd)
+        .filter(|_| !cfg!(windows))
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// The top of the main checkout of the repository `cwd` is in, unless the home folder is one.
+pub(crate) fn main(cwd: &Path) -> Option<PathBuf> {
+    let top = cwd.ancestors().find(|d| d.join(".git").exists())?;
+    (top != Path::new(&sys::home()))
+        .then(|| sys::main_checkout(top).unwrap_or_else(|| top.to_path_buf()))
 }
 
 /// Turns an error in `part` of the settings file with the content `text` into the line it is in.

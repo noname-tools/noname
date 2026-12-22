@@ -55,10 +55,8 @@ type Row = (String, String, String);
 pub(crate) enum Did {
     /// The rows of the list that waits for them.
     Rows(Vec<Row>),
-    /// A line for the chat.
+    /// A note for the chat, one line or more.
     Say(String),
-    /// Text for the chat.
-    Text(String),
     /// The user is signed out.
     Out,
     /// A copy was made of session `from`: its id, and the name it gets.
@@ -101,18 +99,22 @@ impl App {
                     c.say("these keys are for Claude Code's own screen, not for noname");
                 }
             }
-            "logout" => self.ownlist(
-                "sign out from your Anthropic account?",
-                vec![
-                    row("sign out", "", "logout"),
-                    row("stay signed in", "", "stay"),
-                ],
-            ),
+            "logout" => {
+                let note = self.stopping().unwrap_or_default();
+                self.ownlist(
+                    "sign out from your Anthropic account?",
+                    vec![
+                        row("sign out", &note, "logout"),
+                        row("stay signed in", "", "stay"),
+                    ],
+                );
+            }
             "memory" => {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let own = PathBuf::from(claude::claude_dir());
                 // the notes belong to the repository, all its folders and worktrees share them
-                let auto = claude::pdir_pub(&crate::perms::root(&cwd).to_string_lossy());
+                let main = crate::perms::main(&cwd).unwrap_or_else(|| cwd.clone());
+                let auto = claude::pdir_pub(&main.to_string_lossy());
                 self.ownlist(
                     "memory  ·  enter opens it in the editor",
                     memories(&cwd, &own, Path::new(&auto)),
@@ -128,7 +130,7 @@ impl App {
                             sys::why(&e)
                         )
                     })?;
-                    Ok(Did::Text(news(&t)))
+                    Ok(Did::Say(news(&t)))
                 }));
             }
             "skills" => self.skills(),
@@ -145,8 +147,9 @@ impl App {
         } else {
             "noname comes back when you are done".to_string()
         };
-        if let Some(n) = self.running() {
-            note.push_str(&format!(", but {n} stop"));
+        if let Some(n) = self.stopping() {
+            // first, as a narrow window cuts the end off
+            note = format!("{n}  ·  {note}");
         }
         self.ownlist(
             &format!("/{c} only works in Claude Code's own screen"),
@@ -164,6 +167,11 @@ impl App {
             1 => Some("1 background task".into()),
             n => Some(format!("{n} background tasks")),
         }
+    }
+
+    fn stopping(&self) -> Option<String> {
+        self.running()
+            .map(|n| format!("{n} stop{}", if n.starts_with("1 ") { "s" } else { "" }))
     }
 
     fn ownlist(&mut self, title: &str, items: Vec<Row>) {
@@ -193,6 +201,7 @@ impl App {
             }
             "save" => self.savechat(PathBuf::from(x)),
             "branch" => self.branch(x, /* sure = */ true),
+            "logout" if self.busy => self.toast("try again when the turn is done"),
             "logout" => self.claudecli(&["auth", "logout"], |_| Did::Out),
             "plugin" => {
                 let v: Vec<String> = x.split('\t').map(str::to_string).collect();
@@ -238,11 +247,10 @@ impl App {
                     }
                 }
                 Ok(Did::Say(m)) => self.bs.push(B::Sys(m)),
-                Ok(Did::Text(t)) => self.bs.push(B::T(t)),
                 Ok(Did::Out) => {
-                    if let Some(l) = claude::cl(&mut self.en) {
+                    if self.claude() {
                         // the running claude still has the old account
-                        l.renew();
+                        self.anew();
                     }
                     self.bs
                         .push(B::Sys("signed out  ·  /login signs you in again".into()));
@@ -699,8 +707,13 @@ fn hookrows(fs: &[crate::perms::Source]) -> (Vec<Row>, Vec<String>) {
 
 /// The rows for the answer `o` of `claude plugin list --json`.
 fn pluginrows(o: &str) -> Vec<Row> {
-    // lint-allow(result-to-default): anything else than the list means there is nothing to show
-    let v: Vec<Value> = serde_json::from_str(o).unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<Vec<Value>>(o) else {
+        return vec![row(
+            "the list could not be read",
+            "/plugin list shows what claude says",
+            "stay",
+        )];
+    };
     v.iter()
         .filter_map(|p| {
             let id = p["id"].as_str()?;
@@ -868,7 +881,8 @@ mod tests {
         );
         assert_eq!(v[0].2, "plugin\ta@m\tdisable\tuser");
         assert_eq!(v[1].2, "plugin\tb@m\tenable\tproject");
-        assert!(pluginrows("not json").is_empty());
+        assert!(pluginrows("[]").is_empty());
+        assert_eq!(pluginrows("not json")[0].2, "stay");
     }
 
     #[test]
@@ -888,9 +902,14 @@ mod tests {
         assert!(
             a.pk.as_ref().unwrap().items[0]
                 .1
-                .ends_with("but 2 background tasks stop")
+                .starts_with("2 background tasks stop")
         );
+        a.tasks.pop();
+        assert!(a.owncmd("logout", ""));
+        assert_eq!(a.pk.as_ref().unwrap().items[0].1, "1 background task stops");
         a.busy = true;
+        a.ownpick("logout");
+        assert!(a.own.is_empty(), "signing out waits for the turn");
         a.ownpick("go\tlogin");
         assert!(a.ext.is_none(), "a turn started in the meantime");
     }

@@ -355,11 +355,6 @@ impl Lv {
         self.int = Some(Instant::now());
     }
 
-    /// Makes the next message start claude again.
-    pub(crate) fn renew(&mut self) {
-        self.cre = true;
-    }
-
     /// Whether a Code Mode message waits for the session to start again.
     pub(crate) fn holds(&self) -> bool {
         #[cfg(unix)]
@@ -1389,7 +1384,9 @@ pub(crate) fn twin(sid: &str) -> io::Result<String> {
         return Err(io::Error::other("this session cannot be copied"));
     }
     let dir = pdir(&std::env::current_dir()?.to_string_lossy());
-    let f = std::fs::read_to_string(format!("{dir}/{sid}.jsonl"))?;
+    // a line that was cut off in the middle of a character stops nothing
+    let f = std::fs::read(format!("{dir}/{sid}.jsonl"))?;
+    let f = String::from_utf8_lossy(&f);
     fork(&claude_dir(), &dir, sid, &f.lines().collect::<Vec<_>>())
 }
 
@@ -3186,6 +3183,20 @@ impl App {
         Some(a)
     }
 
+    /// Starts claude again in the same session, so it reads its login and settings again.
+    pub(crate) fn anew(&mut self) {
+        let sid = self.session_id();
+        if !sid.is_empty() {
+            // a command may have changed the session, so the chat is read again
+            self.lresume(&sid);
+        } else if let Err(e) = self.respawn() {
+            self.fail(format!(
+                "claude did not start: {}  ·  check that `claude` runs in a terminal",
+                crate::sys::why(&e)
+            ));
+        }
+    }
+
     /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
     pub(crate) fn lback(&mut self, cmd: &str, r: io::Result<String>) {
         let cwd = std::env::current_dir()
@@ -3199,18 +3210,7 @@ impl App {
         if let (Some(id), Some(l)) = (&to, cl(&mut self.en)) {
             l.sid = id.clone();
         }
-        let sid = self.session_id();
-        if sid.is_empty() {
-            if let Err(e) = self.respawn() {
-                self.fail(format!(
-                    "claude did not start: {}  ·  check that `claude` runs in a terminal",
-                    crate::sys::why(&e)
-                ));
-            }
-        } else {
-            // the command may have changed the session, so the chat is read again
-            self.lresume(&sid);
-        }
+        self.anew();
         match r {
             Ok(o) => {
                 self.bs.push(B::Sys(format!("/{cmd} ran in Claude Code")));
