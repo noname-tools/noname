@@ -1437,6 +1437,9 @@ mod tests {
         assert!(a.ask.is_some());
         a.answer('n');
         a.setdefmode(2);
+        let f = crate::modefile();
+        assert!(std::path::Path::new(&f).starts_with(std::env::temp_dir()));
+        assert_eq!(crate::readopt(&f).as_deref(), Some("plan"));
         perm(&mut a, "edit");
         assert!(a.ask.is_none());
         assert_eq!(answered(&s)["optionId"], "no");

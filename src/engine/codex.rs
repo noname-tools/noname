@@ -368,8 +368,8 @@ fn unwrap(c: &str) -> String {
 }
 
 fn cfg_model() -> String {
-    let h =
-        std::env::var("CODEX_HOME").unwrap_or_else(|_| format!("{}/.codex", crate::sys::home()));
+    let h = crate::sys::uservar("CODEX_HOME")
+        .unwrap_or_else(|| format!("{}/.codex", crate::sys::home()));
     std::fs::read_to_string(format!("{h}/config.toml"))
         // lint-allow(swallowed-error): no readable config file means the engine's own default model
         .ok()

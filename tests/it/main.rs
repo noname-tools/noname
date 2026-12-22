@@ -15,6 +15,18 @@ fn mime_and_ext_agree_for_known_images() {
 }
 
 #[test]
+fn tests_stay_out_of_the_users_folders() {
+    let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    for d in [
+        noname::sys::home(),
+        noname::sys::cfgdir(),
+        noname::sys::panic_log().to_string_lossy().into_owned(),
+    ] {
+        assert!(d.starts_with(&tmp), "{d} is not a temporary folder");
+    }
+}
+
+#[test]
 fn base64_pads_like_the_standard() {
     assert_eq!(img::b64(b""), "");
     assert_eq!(img::b64(b"M"), "TQ==");
