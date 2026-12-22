@@ -11,7 +11,7 @@ thread_local! {
 
 pub(crate) fn hid(a: &App, i: usize, b: &B) -> bool {
     match b {
-        B::Th(s) => s.trim().is_empty() && a.streaming() != Some(i),
+        B::Th(s) | B::T(s) => s.trim().is_empty() && a.streaming() != Some(i),
         B::Ask(k) => matches!(k.ans, Some('y') | Some('a')),
         B::Tl(t) => t.nm == "askuserquestion",
         _ => false,

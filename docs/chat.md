@@ -19,6 +19,8 @@ Some terminals do not tell `shift+enter` apart from `enter`. If `shift+enter` se
 
 Type `/` at the start of the input and a menu of commands shows up. Move with `up` and `down`, press `enter` to run the highlighted command, or `tab` (or `right`) to put it in the input so you can add arguments. While you type a command, the rest of the best match shows as faint text. `tab` or `right` at the end of the line fills it in. See [commands.md](commands.md) for the list.
 
+If the connection breaks in the middle of an answer, Claude Code asks again, and noname replaces the half answer with the whole one. When nothing else comes, the half stays.
+
 When the input is empty, the engine may suggest a next prompt. It shows as faint text in the input box. Press `tab` or `right` to take it, then edit it or press `enter`. Just start typing to ignore it.
 
 ## Stopping and quitting

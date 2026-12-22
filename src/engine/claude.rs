@@ -31,6 +31,10 @@ pub(crate) struct Lv {
     /// The id of the last message whose text is in the chat from its stream, or in Code Mode from
     /// its transcript line. Any other answer has its only copy in the `assistant` event.
     streamed: String,
+    /// The blocks of the message that streams: index, chat key and whether it is a tool call.
+    blocks: Vec<(u64, String, bool)>,
+    /// Keys of reply and thinking blocks claude gave up, emptied once their replacement is here.
+    stale: Vec<String>,
     areq: Option<(String, Value, Value)>,
     pq: VecDeque<Value>,
     dead: bool,
@@ -2056,6 +2060,7 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 "message_start" => {
                     l.g += 1;
                     l.streamed = sv(&ev["message"], "id");
+                    l.blocks.clear();
                     vec![Ev::Stream { start: true }]
                 }
                 "content_block_start" => {
@@ -2075,9 +2080,18 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                         }),
                         _ => None,
                     };
-                    std::iter::once(Ev::Stream { start: false })
-                        .chain(open)
-                        .collect()
+                    let tool = cb["type"] == "tool_use";
+                    let mut v = vec![Ev::Stream { start: false }];
+                    match &open {
+                        Some(Ev::Open { key, .. }) => l.blocks.push((idx, key.clone(), tool)),
+                        Some(Ev::Put { key, .. }) => {
+                            l.blocks.push((idx, key.clone(), tool));
+                            v.extend(retract(l));
+                        }
+                        _ => {}
+                    }
+                    v.extend(open);
+                    v
                 }
                 "content_block_delta" => {
                     let d = &ev["delta"];
@@ -2087,6 +2101,9 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                         _ => String::new(),
                     };
                     let mut v = vec![Ev::Stream { start: false }];
+                    if d["type"] == "text_delta" && !text.is_empty() {
+                        v.extend(retract(l));
+                    }
                     if !text.is_empty() {
                         v.push(Ev::Append {
                             key: key(l.g),
@@ -2097,6 +2114,32 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 }
                 "content_block_stop" => {
                     vec![Ev::Stream { start: false }, Ev::Close { key: key(l.g) }]
+                }
+                // claude stopped reading this message: the blocks from this index on are not
+                // part of the conversation. A retry may follow, or nothing after esc
+                "message_stop" if e["abandoned_blocks"].is_object() => {
+                    let from = e["abandoned_blocks"]["from_block_index"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    let mut v = vec![Ev::Stream { start: false }];
+                    for (i, key, tool) in std::mem::take(&mut l.blocks) {
+                        if i < from {
+                            continue;
+                        }
+                        if tool {
+                            v.push(Ev::Fill {
+                                key,
+                                f: Box::new(|t, now| {
+                                    if t.st == St::Run {
+                                        (t.st, t.t1, t.sum) = (St::Err, now, "not run".into());
+                                    }
+                                }),
+                            });
+                        } else {
+                            l.stale.push(key);
+                        }
+                    }
+                    v
                 }
                 _ => vec![Ev::Stream { start: false }],
             });
@@ -2119,6 +2162,14 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 && m != "<synthetic>"
                 && !id.is_empty()
                 && id != l.streamed;
+            if unseen
+                && e["message"]["content"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|c| c["type"] == "tool_use" || !sv(c, "text").trim().is_empty())
+                })
+            {
+                v.extend(retract(l));
+            }
             for (i, c) in e["message"]["content"]
                 .as_array()
                 .into_iter()
@@ -2142,6 +2193,8 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
             return Ok(v);
         }
         ("result", _) => {
+            // nothing replaced them, so what was on screen stays
+            l.stale.clear();
             l.ctrl("get", json!({"subtype": "get_settings"}));
             let cut = l.int.take().is_some();
             let tot = e["total_cost_usd"].as_f64().unwrap_or(0.0);
@@ -2197,6 +2250,13 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
         _ => return Err(e),
     };
     Ok(vec![ev])
+}
+
+/// The event that empties the blocks claude gave up, now that what replaces them has arrived.
+fn retract(l: &mut Lv) -> Option<Ev> {
+    (!l.stale.is_empty()).then(|| Ev::Retract {
+        keys: std::mem::take(&mut l.stale),
+    })
 }
 
 fn mk(name: &str, i: &Value) -> Tool {
@@ -2754,6 +2814,8 @@ impl App {
             sm: HashMap::new(),
             g: 0,
             streamed: String::new(),
+            blocks: vec![],
+            stale: vec![],
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -3625,6 +3687,7 @@ impl App {
         l.ld = l.sid.clone();
         l.dead = false;
         l.areq = None;
+        l.stale.clear();
         l.pq.clear();
         l.pm.clear();
         l.rwp = None;
@@ -5041,6 +5104,8 @@ impl App {
             sm: HashMap::new(),
             g: 0,
             streamed: String::new(),
+            blocks: vec![],
+            stale: vec![],
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -5654,6 +5719,8 @@ mod queue_tests {
             sm: HashMap::new(),
             g: 0,
             streamed: String::new(),
+            blocks: vec![],
+            stale: vec![],
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -7239,6 +7306,87 @@ mod queue_tests {
         ));
         a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "THE ANSWER", "session_id": "s"}));
         assert_eq!(said(&a), ["hmm", "THE ANSWER"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_broken_stream_leaves_only_the_whole_answer() {
+        // the lines of Claude Code 2.1.355 with an API that closes the connection
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        for id in ["msg_1", "msg_2"] {
+            half(&mut a, id, 0);
+            a.ev(json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 573, "error": "unknown", "session_id": "s"}));
+            assert_eq!(said(&a), ["half of the"], "{:?}", a.bs);
+        }
+        a.ev(whole(
+            "msg_3",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        ));
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "THE ANSWER", "session_id": "s"}));
+        assert_eq!(said(&a), ["THE ANSWER"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_retry_that_streams_replaces_only_what_claude_gave_up() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}})));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "kept"}})));
+        a.ev(streamed(
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "half"}})));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "Bash"}})));
+        a.ev(abandon(1));
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Tl(t) if t.st == St::Err && t.sum == "not run")),
+            "{:?}",
+            a.bs
+        );
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_2"}}),
+        ));
+        a.ev(streamed(
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "all of it"}})));
+        assert_eq!(said(&a), ["kept", "all of it"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_broken_stream_that_nothing_replaces_stays() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        half(&mut a, "msg_1", 0);
+        a.ev(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "s"}));
+        // the next turn must not take it away either
+        half(&mut a, "msg_2", 1);
+        assert_eq!(said(&a), ["half of the", "half of the"], "{:?}", a.bs);
+    }
+
+    /// Message `id` streams half a reply, then claude gives up the blocks from index `from` on.
+    fn half(a: &mut App, id: &str, from: u64) {
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": id}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half of the"}})));
+        a.ev(streamed(json!({"type": "content_block_stop", "index": 0})));
+        a.ev(abandon(from));
+    }
+
+    /// The `message_stop` claude makes itself when it stops reading a message.
+    fn abandon(from: u64) -> Value {
+        let mut v = streamed(json!({"type": "message_stop"}));
+        v["abandoned_blocks"] = json!({"from_block_index": from});
+        v
     }
 
     #[cfg(unix)]

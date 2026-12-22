@@ -121,6 +121,9 @@ pub(crate) enum Ev {
     Append { key: String, text: String },
     /// The block under `key` is complete.
     Close { key: String },
+    /// Empties the reply and thinking blocks under `keys`: the engine gave them up and their
+    /// replacement is here.
+    Retract { keys: Vec<String> },
     /// A tool call under `key`; an update keeps the timing, and the result once it is in.
     Put { key: String, tool: Tool },
     /// Fills in the tool call under `key`, for example with its result, at the given tick.
@@ -990,6 +993,15 @@ impl App {
                 }
             }
             Ev::Title(t) => self.stitle = t,
+            Ev::Retract { keys } => {
+                for k in keys {
+                    if let Some(B::T(t) | B::Th(t)) =
+                        self.keys.get(&k).and_then(|&i| self.bs.get_mut(i))
+                    {
+                        t.clear();
+                    }
+                }
+            }
             Ev::Stream { start } => {
                 self.retry = None;
                 if start {
