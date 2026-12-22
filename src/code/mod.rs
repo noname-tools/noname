@@ -225,8 +225,9 @@ impl Code {
         }
     }
 
-    /// Opens the file at `p` in a tab, or switches to its tab when it is already open.
-    pub fn open(&mut self, p: &Path) {
+    /// Opens the file at `p` in a tab, or switches to its tab when it is already open. Returns
+    /// `false`, and says why, when the file cannot be opened.
+    pub fn open(&mut self, p: &Path) -> bool {
         self.confirm = None;
         let p = crate::sys::unverbatim(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         if let Some(i) = self.tabs.iter().position(|b| b.path == p) {
@@ -242,12 +243,13 @@ impl Code {
                 }
                 Err(e) => {
                     self.say(format!("cannot open {}: {e}", self.rel(&p)));
-                    return;
+                    return false;
                 }
             }
         }
         self.focus = Focus::Edit;
         self.tree.reveal(&p);
+        true
     }
 
     /// Whether the text cursor is drawn as a bar (typing) rather than a block (vim's normal and visual modes).
@@ -825,10 +827,11 @@ impl Code {
         if self.asked.take_if(|a| a == from).is_none() {
             return;
         }
-        if let Some(b) = self.tabs.get(self.act) {
-            self.jumps.push((b.path.clone(), b.cur));
+        let here = self.tabs.get(self.act).map(|b| (b.path.clone(), b.cur));
+        if !self.open(p) {
+            return;
         }
-        self.open(p);
+        self.jumps.extend(here);
         if let Some(b) = self.cur() {
             b.goto(at);
         }
@@ -837,7 +840,9 @@ impl Code {
 
     fn back(&mut self) {
         if let Some((p, at)) = self.jumps.pop() {
-            self.open(&p);
+            if !self.open(&p) {
+                return;
+            }
             if let Some(b) = self.cur() {
                 b.goto(at);
             }
@@ -1376,8 +1381,9 @@ impl Code {
                     Some(Prompt::Grep { q, hits, sel }) => {
                         if let Some(h) = hits.get(sel) {
                             let p = self.tree.root.join(&h.rel);
-                            self.open(&p);
-                            if let Some(b) = self.cur() {
+                            if self.open(&p)
+                                && let Some(b) = self.cur()
+                            {
                                 let x =
                                     b.l.get(h.line)
                                         .and_then(|l| buf::hits(l, &q).first().map(|h| h.0))
@@ -2542,6 +2548,18 @@ mod tests {
         c.asked = Some(from.clone());
         c.got_def(&other, (0, 0), &from);
         assert_eq!(c.tabs[c.act].path, other);
+    }
+
+    #[test]
+    fn a_jump_to_a_file_that_does_not_open_keeps_the_cursor() {
+        let (s, mut c) = view("one\ntwo\n");
+        c.jumps.push((s.join("gone.txt"), (1, 2)));
+        press(&mut c, K::Char('o'), M::CONTROL);
+        assert_eq!(c.tabs[0].cur, (0, 0));
+        let from = (c.tabs[0].path.clone(), (0, 0));
+        c.asked = Some(from.clone());
+        c.got_def(&s.join("gone.txt"), (1, 2), &from);
+        assert_eq!((c.tabs[0].cur, c.jumps.len()), ((0, 0), 0));
     }
 
     #[test]
