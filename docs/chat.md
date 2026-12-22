@@ -28,9 +28,11 @@ When the input is empty, the engine may suggest a next prompt. It shows as faint
 `esc` does the first thing that applies:
 
 1. closes the `/btw` side question, if one is open
-2. stops the agent if it is working
-3. clears the input if there is text in it (the text goes into your history, so `up` brings it back)
-4. on an empty input, a second `esc` right after the first opens [rewind](#rewind)
+2. gives up a pasted image that is still being read
+3. stops the agent if it is working
+4. leaves out the older messages of a resumed session, if they are still being read
+5. clears the input if there is text in it (the text goes into your history, so `up` brings it back)
+6. on an empty input, a second `esc` right after the first opens [rewind](#rewind)
 
 `ctrl+c` works like in Claude Code. The first press stops the agent or clears the input, and shows "press ctrl+c again to exit". A second press within about two seconds quits noname. When a menu or picker is open, the first press only shows the hint.
 
@@ -148,10 +150,11 @@ With Claude Code, `/permissions` shows the rules that decide without asking you.
 
 | Key | |
 |---|---|
-| `left` / `right` | go to another list |
-| `a` | add a rule, for example `Bash(npm run *)`, `Read(~/notes/**)` or `Edit` |
+| `left` / `right` (or `tab` / `shift+tab`) | go to another list |
+| `up` / `down` | move |
+| `a` or `+` | add a rule, for example `Bash(npm run *)`, `Read(~/notes/**)` or `Edit`. `enter` on the first row does the same. |
 | `tab` | while you type a rule: choose for whom it is |
-| `d` twice | delete the selected rule |
+| `d` twice | delete the selected rule (also `delete` or `backspace` twice) |
 | `esc` | close |
 
 A rule is for **this project, only you** unless you choose another place with `tab`: **all projects**, or **this project, shared**, which others get too when the project is in git. noname writes the rules into Claude Code's own settings files and leaves everything else in them as it is. A rule from your organization is shown but cannot be changed.

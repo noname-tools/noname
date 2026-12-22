@@ -17,7 +17,7 @@ Any terminal works. noname looks best with true colour, for example in kitty, We
 
 ### Where errors show up
 
-When something does not work, noname writes a red line starting with `!` into the chat: what did not work, why, and what you can do. It stays there, unlike the short notes at the bottom. The same line is not repeated until you send your next message. Short notes at the bottom are only for things that worked, such as "copied".
+When something does not work, noname writes a red line starting with `!` into the chat: what did not work, why, and what you can do. It stays there, unlike the short notes at the bottom. The same line is not repeated until you send your next message. Short notes at the bottom tell you small things, such as "copied" or "no tasks".
 
 | What you see | What to do |
 |---|---|

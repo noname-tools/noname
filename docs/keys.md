@@ -79,7 +79,7 @@ More in [chat.md](chat.md#permissions).
 
 | Key | What it does |
 |---|---|
-| `esc` | does the first that applies: close the `/btw` answer, stop the agent, leave out the older messages that still load, clear the input |
+| `esc` | does the first that applies: close the `/btw` answer, give up a pasted image that is still being read, stop the agent, leave out the older messages that still load, clear the input |
 | `esc` `esc` | on an empty input, two presses within about half a second: open [rewind](#rewind) |
 | `ctrl+c` | stop the agent or clear the input; a second press within about two seconds quits |
 | `ctrl+d` | quit, when the input is empty |
