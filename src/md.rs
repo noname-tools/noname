@@ -492,10 +492,11 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
             o.push(Line::default());
             continue;
         }
-        let (pre, body) = match raw.strip_prefix("- ") {
-            Some(r) => (m.bul.to_string(), r),
-            None => (String::new(), raw),
-        };
+        let (mut pre, mut body) = indent(raw, w);
+        if let Some(r) = body.strip_prefix("- ") {
+            pre.push_str(m.bul);
+            body = r;
+        }
         let pw = pre.width();
         let ind = " ".repeat(pw);
         for (i, l) in wsegs(&inl(body, m.t, m), w.saturating_sub(pw))
@@ -598,6 +599,30 @@ mod tests {
             .map(|l| l.iter().map(|x| x.content.as_ref()).collect())
             .collect();
         assert_eq!(t, ["aaaa bbbb", "cccc"]);
+    }
+
+    #[test]
+    fn nested_lists_keep_their_levels() {
+        let v: Vec<String> = md(
+            "- top\n  - child one two three\n    - grandchild\n  more\n1. one\n   - in it",
+            20,
+            &mdt(),
+        )
+        .iter()
+        .map(text)
+        .collect();
+        assert_eq!(
+            v,
+            [
+                "- top",
+                "  - child one two",
+                "    three",
+                "    - grandchild",
+                "  more",
+                "1. one",
+                "   - in it"
+            ]
+        );
     }
 
     #[test]
