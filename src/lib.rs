@@ -2823,14 +2823,19 @@ impl App {
         let bt = self.btx.borrow();
         let mut ls = vec![];
         let org = self.org.get();
-        for (i, t) in (org..).zip(bt.iter()) {
-            if i < p0.0 || i > p1.0 {
-                continue;
+        for (i, t) in (org..).zip(bt.iter()).skip(p0.0.saturating_sub(org)) {
+            if i > p1.0 {
+                break;
             }
             let (xa, xb) = (
                 if i == p0.0 { p0.1 } else { 0 },
                 if i == p1.0 { p1.1 } else { u16::MAX },
             );
+            // the lines between the ends come whole, however many they are
+            if (xa, xb) == (0, u16::MAX) {
+                ls.push(t.trim_end().to_string());
+                continue;
+            }
             let mut l = String::new();
             let mut x = 0u16;
             for c in t.chars() {
@@ -3770,21 +3775,24 @@ impl App {
             return vec![];
         }
         let raw: String = q.iter().collect();
-        let (raw, first) = (raw.as_bytes(), [q[0], q[0].to_ascii_uppercase()]);
+        let raw = raw.as_bytes();
         let ascii = raw.is_ascii();
-        // most lines have no match, which the bytes tell much faster; only two letters outside of ASCII
-        // have a small form in it
-        let none = |l: &str| {
-            let b = l.as_bytes();
-            let mut at = (0..(b.len() + 1).saturating_sub(raw.len()))
-                .filter(|&i| first.iter().any(|&c| c as u32 == u32::from(b[i])));
-            ascii
-                && !at.any(|i| b[i..i + raw.len()].eq_ignore_ascii_case(raw))
-                && (l.is_ascii() || !l.contains(['\u{130}', '\u{212a}']))
-        };
         let mut o = vec![];
         for (i, l) in (self.org.get()..).zip(self.btx.borrow().iter()) {
-            if none(l) {
+            // the bytes of an ASCII query match nothing but ASCII letters, so most lines need no copy;
+            // only two letters outside of ASCII have a small form in it
+            if ascii && (l.is_ascii() || !l.contains(['\u{130}', '\u{212a}'])) {
+                let (mut x, mut done) = (0, 0);
+                while let Some(a) = seek(l.as_bytes(), raw, done) {
+                    let (from, b) = (x + cells(&l[done..a]), a + raw.len());
+                    let w = cells(&l[a..b]);
+                    o.push((i, from, w));
+                    (x, done) = (from + w, b);
+                }
+                continue;
+            }
+            // nothing outside of ASCII is in an ASCII line
+            if !ascii && l.is_ascii() {
                 continue;
             }
             let cs: Vec<char> = l.chars().collect();
@@ -4382,6 +4390,30 @@ pub fn altgr(mut k: KeyEvent) -> KeyEvent {
         k.modifiers.remove(Km::CONTROL | Km::ALT);
     }
     k
+}
+
+/// Columns `s` takes.
+fn cells(s: &str) -> usize {
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Where `b` first reads the lower case ASCII text `q` in any case, from byte `from` on.
+fn seek(b: &[u8], q: &[u8], from: usize) -> Option<usize> {
+    let end = (b.len() + 1).saturating_sub(q.len());
+    let (lo, up) = (q[0], q[0].to_ascii_uppercase());
+    for (n, c) in b.get(from..end)?.chunks(32).enumerate() {
+        // without an early exit the compiler looks at many bytes at once
+        if !c.iter().fold(false, |f, &x| f | (x == lo) | (x == up)) {
+            continue;
+        }
+        let at = from + 32 * n;
+        let hit = (at..at + c.len())
+            .find(|&i| (b[i] == lo || b[i] == up) && b[i..i + q.len()].eq_ignore_ascii_case(q));
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
 }
 
 fn one_line(s: &str, n: usize) -> String {
@@ -7196,6 +7228,34 @@ mod fix_tests {
         *a.btx.borrow_mut() = ["\u{212a}elvin".into(), "· a K ·".into()].into();
         a.fs = Some(("K".into(), (0, 0)));
         assert_eq!(*a.fhits(), vec![(0, 0, 1), (1, 4, 1)]);
+    }
+
+    #[test]
+    fn find_seeks_across_its_chunks_and_counts_columns() {
+        let pad = "-".repeat(70);
+        assert_eq!(seek(b"abc", b"abcd", 0), None);
+        assert_eq!(seek(b"abc", b"c", 4), None);
+        for n in [0, 30, 31, 32, 33, 64] {
+            let s = format!("{}NeEdle{pad}needle", &pad[..n]);
+            assert_eq!(seek(s.as_bytes(), b"needle", 0), Some(n), "{n}");
+            assert_eq!(seek(s.as_bytes(), b"needle", n + 1), Some(n + 76), "{n}");
+        }
+        let mut a = App::new();
+        *a.btx.borrow_mut() = ["\u{25cf} 界 ab界AB".into()].into();
+        a.fs = Some(("ab".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(0, 5, 2), (0, 9, 2)]);
+    }
+
+    #[test]
+    fn copying_many_lines_cuts_only_the_first_and_the_last() {
+        let mut a = App::new();
+        *a.btx.borrow_mut() = ["one  ", "two  ", "three  ", "four"]
+            .map(String::from)
+            .into();
+        a.csel = Some(((1, 1), (2, 2)));
+        assert_eq!(a.ctext(), "wo\nthr");
+        a.csel = Some(((0, 1), (3, 1)));
+        assert_eq!(a.ctext(), "ne\ntwo\nthree\nfo");
     }
 
     #[test]

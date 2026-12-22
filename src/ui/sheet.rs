@@ -23,6 +23,8 @@ const BUDGET: Duration = Duration::from_millis(8);
 const ORIGIN: usize = 1 << 40;
 /// Parts that always keep their lines; with more, only those around the view do.
 const KEPT: usize = 16;
+/// Lines above those asked for from which on a part keeps only its text.
+const FAR: usize = 512;
 
 struct Part {
     /// The blocks in it.
@@ -199,14 +201,26 @@ fn text(l: &Line, t: &mut String) -> bool {
     new
 }
 
+/// The text of `l`, in no more memory than it needs: there is one for every line of the chat.
 fn plain(l: &Line) -> String {
-    l.spans.iter().map(|sp| sp.content.as_ref()).collect()
+    let mut s = String::with_capacity(l.spans.iter().map(|sp| sp.content.len()).sum());
+    l.spans.iter().for_each(|sp| s.push_str(&sp.content));
+    s
 }
 
 impl Sheet {
     /// Number of lines drawn so far.
     pub(crate) fn len(&self) -> usize {
         self.parts.iter().map(|p| p.n).sum::<usize>() + self.foot.len()
+    }
+
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.parts
+            .iter()
+            .filter_map(|p| p.lines.as_ref())
+            .map(Vec::len)
+            .sum()
     }
 
     /// Forgets everything that was drawn.
@@ -306,18 +320,25 @@ impl Sheet {
             self.parts.push_back(p);
         }
         // older ones, first what the view needs
-        let mut have = self.len();
+        let (mut have, mut grew) = (self.len(), false);
         loop {
             let to = self.parts.front().map_or(n, |p| p.r.start);
             let late = t0.elapsed() >= BUDGET;
-            if to == 0 || (late && !self.parts.is_empty() && have >= need.min(200)) {
+            // at least one a frame: checking a huge chat can use up the time by itself
+            if to == 0 || (late && grew && have >= need.min(200)) {
                 break;
             }
-            let p = Part::new(a, start(a, to)..to, fly, w);
+            grew = true;
+            let mut p = Part::new(a, start(a, to)..to, fly, w);
+            let far = self.parts.len() >= KEPT && have >= need.saturating_add(FAR);
             have += p.n;
             let mut bt = a.btx.borrow_mut();
             for l in p.lines.iter().flatten().rev() {
                 bt.push_front(plain(l));
+            }
+            // dropped at once: a whole frame of them would leave holes all over the memory
+            if far {
+                p.lines = None;
             }
             a.org.update(|o| o.saturating_sub(p.n));
             a.btv.update(|v| v + 1);
@@ -464,6 +485,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn older_parts_keep_their_text_only() {
+        let mut a = App::new();
+        a.t = 100_000;
+        a.bs = (0..2_000).map(|i| block(hsh(3, i))).collect();
+        // calls that still run are drawn anew on every frame
+        for b in &mut a.bs {
+            if let B::Tl(t) = b {
+                t.st = St::Ok;
+            }
+        }
+        let mut s = Sheet::default();
+        let t0 = Instant::now();
+        s.update(&a, 80, 50);
+        while a.prep.get() && t0.elapsed() < Duration::from_secs(60) {
+            s.update(&a, 80, 50);
+        }
+        assert!(!a.prep.get(), "not laid out in time");
+        assert!(s.kept() < s.len() / 3, "{} of {}", s.kept(), s.len());
+        assert!(a.btx.borrow().iter().all(|l| l.capacity() == l.len()));
+        let text: Vec<String> = body(&a, 80).iter().map(plain).collect();
+        assert!(a.btx.borrow().iter().eq(&text));
+        assert_eq!(s.lines(&a, 0..s.len()), body(&a, 80));
+    }
+
+    #[test]
+    fn laying_out_goes_on_when_the_parts_there_take_all_the_time() {
+        let mut a = App::new();
+        a.t = 100_000;
+        // a call that runs is drawn anew on every frame; words between them make them many parts
+        a.bs = (0..2_000)
+            .map(|i| match i % 2 {
+                0 => call(Tk::Bash, St::Run, 20),
+                _ => B::T("some words".into()),
+            })
+            .collect();
+        let mut s = Sheet::default();
+        let mut seen = 0;
+        s.update(&a, 80, 50);
+        while a.prep.get() {
+            assert!(s.len() > seen, "a frame added nothing to {seen} lines");
+            seen = s.len();
+            s.update(&a, 80, 50);
+        }
+        assert_eq!(s.parts.front().map(|p| p.r.start), Some(0));
     }
 
     #[test]
