@@ -175,9 +175,9 @@ fn save_cfg(name: &str, text: &str) -> std::io::Result<()> {
     sys::save(&f, text)
 }
 
-/// Best-effort removal of a leftover file or folder; the next update retries what is left.
+/// Best-effort removal of a leftover file, or of a folder in the cache folder; the next update retries what is left.
 fn rm(p: &Path) {
-    let _ = std::fs::remove_file(p).or_else(|_| std::fs::remove_dir_all(p));
+    sys::rm_in(p, &sys::cachedir());
 }
 
 fn now() -> u64 {
@@ -198,12 +198,7 @@ pub fn due() -> bool {
 }
 
 fn cache() -> PathBuf {
-    #[cfg(windows)]
-    if let Ok(a) = std::env::var("LOCALAPPDATA") {
-        return Path::new(&a).join("noname").join("src");
-    }
-    let b = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| format!("{}/.cache", sys::home()));
-    Path::new(&b).join("noname").join("src")
+    sys::cachedir().join("src")
 }
 
 fn quiet(c: &mut Command) -> &mut Command {

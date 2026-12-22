@@ -173,7 +173,7 @@ Then, if you want, remove what noname saved:
 | Data: native engine chats, voice models | `~/.local/share/noname` | `%LOCALAPPDATA%\noname` |
 | Cache: crash log, update downloads | `~/.cache/noname` | `%LOCALAPPDATA%\noname` |
 
-If you set `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `XDG_CACHE_HOME`, the folders are under those instead.
+If you set `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `XDG_CACHE_HOME` to a full path, the folders are under those instead.
 
 ```sh
 rm -rf ~/.config/noname ~/.local/share/noname ~/.cache/noname

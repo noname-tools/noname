@@ -104,14 +104,29 @@ pub fn home() -> String {
         .unwrap_or_default()
 }
 
+/// `v` when it is an absolute path. An empty or relative value counts as unset, as the XDG rules
+/// ask: it would put noname's folders into whatever folder it was started in.
+fn absdir(v: Option<String>) -> Option<String> {
+    v.filter(|p| std::path::Path::new(p).is_absolute())
+}
+
+/// The folder in the environment variable `k`, when that is an absolute path.
+pub(crate) fn envdir(k: &str) -> Option<String> {
+    absdir(std::env::var(k).ok())
+}
+
+/// The base folder in the XDG variable `k`, or `d` in the home folder when it names none.
+pub(crate) fn xdg(k: &str, d: &str) -> String {
+    envdir(k).unwrap_or_else(|| format!("{}/{d}", home()))
+}
+
 /// noname's config folder: `%APPDATA%\noname` on Windows, otherwise `noname` under `XDG_CONFIG_HOME` or `~/.config`.
 pub fn cfgdir() -> String {
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("APPDATA") {
+    if let Some(a) = envdir("APPDATA") {
         return format!("{a}\\noname");
     }
-    let b = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{}/.config", home()));
-    format!("{b}/noname")
+    format!("{}/noname", xdg("XDG_CONFIG_HOME", ".config"))
 }
 
 /// Path of the file `n` inside the config folder, written with the separator of this platform.
@@ -124,14 +139,40 @@ pub fn cfgfile(n: &str) -> String {
     }
 }
 
-/// Path of the panic log: `noname\\panic.log` under `LOCALAPPDATA` on Windows, otherwise `noname/panic.log` under `XDG_CACHE_HOME` or `~/.cache`.
-pub fn panic_log() -> PathBuf {
+/// noname's cache folder: `%LOCALAPPDATA%\noname` on Windows, otherwise `noname` under `XDG_CACHE_HOME` or `~/.cache`.
+pub(crate) fn cachedir() -> PathBuf {
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(a).join("noname").join("panic.log");
+    if let Some(a) = envdir("LOCALAPPDATA") {
+        return PathBuf::from(a).join("noname");
     }
-    let b = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| format!("{}/.cache", home()));
-    PathBuf::from(b).join("noname").join("panic.log")
+    PathBuf::from(xdg("XDG_CACHE_HOME", ".cache")).join("noname")
+}
+
+/// Path of the panic log: `panic.log` in the cache folder.
+pub fn panic_log() -> PathBuf {
+    cachedir().join("panic.log")
+}
+
+/// Whether `p` lies below the absolute path `own`.
+fn inside(p: &std::path::Path, own: &std::path::Path) -> bool {
+    use std::path::Component;
+    own.is_absolute()
+        && p.strip_prefix(own).is_ok_and(|r| {
+            r.components().next().is_some()
+                && r.components().all(|c| matches!(c, Component::Normal(_)))
+        })
+}
+
+/// Best-effort removal of the file or folder `p`. A folder is only removed below `own`, one of
+/// noname's own folders, so a wrong path never takes a folder of the user with it.
+pub(crate) fn rm_in(p: &std::path::Path, own: &std::path::Path) {
+    let _ = std::fs::remove_file(p).or_else(|e| {
+        if inside(p, own) {
+            std::fs::remove_dir_all(p)
+        } else {
+            Err(e)
+        }
+    });
 }
 
 /// Appends one panic report (Unix time, version, `what` and a backtrace) to the file `path`. Errors are ignored: the
@@ -1594,6 +1635,34 @@ mod tests {
         }
         std::fs::remove_dir(&a).unwrap();
         std::fs::remove_dir(&b).unwrap();
+    }
+
+    #[test]
+    fn folder_variables_need_an_absolute_path() {
+        let abs = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(absdir(Some(abs.clone())), Some(abs));
+        for v in ["", " ", "cache", "./cache", "../cache", "~/.cache"] {
+            assert_eq!(absdir(Some(v.into())), None, "{v:?}");
+        }
+        assert_eq!(absdir(None), None);
+    }
+
+    #[test]
+    fn folders_are_only_removed_below_our_own() {
+        let s = crate::scratch::Scratch::new("rm-in");
+        let own = s.join("noname");
+        for d in ["noname/src/a", "other/a"] {
+            std::fs::create_dir_all(s.join(d)).unwrap();
+        }
+        rm_in(&s.join("other"), &own);
+        rm_in(&own.join("../other"), &own);
+        rm_in(&own, &own);
+        assert!(s.join("other/a").is_dir() && own.join("src/a").is_dir());
+        rm_in(&own.join("src"), &own);
+        assert!(own.is_dir() && !own.join("src").exists());
+        // an empty variable once made both of these relative
+        let rel = std::path::Path::new("noname");
+        assert!(!inside(&rel.join("src"), rel));
     }
 
     #[test]

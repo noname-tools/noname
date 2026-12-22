@@ -223,8 +223,8 @@ pub(crate) fn save_session(sid: &str, p: &str) {
 }
 
 fn live_dir() -> String {
-    let b = std::env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let b = sys::envdir("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
     format!("{b}/noname-projects")
 }
 

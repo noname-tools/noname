@@ -94,21 +94,21 @@ pub(crate) fn choose(m: &Model) -> std::io::Result<()> {
     sys::save(sys::cfgfile("voice"), m.name)
 }
 
-/// Best-effort removal of a leftover file or folder; `sweep` retries what is left after a day.
+/// Best-effort removal of a leftover file or folder in the voice folder; `sweep` retries what is left after a day.
 fn rm(p: &Path) {
-    let _ = std::fs::remove_file(p).or_else(|_| std::fs::remove_dir_all(p));
+    sys::rm_in(p, &dir());
 }
 
 /// Folder for the engine, the models and the recording: `noname\voice` under `LOCALAPPDATA` on
 /// Windows, otherwise `noname/voice` under `XDG_DATA_HOME` or `~/.local/share`.
 fn dir() -> PathBuf {
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("LOCALAPPDATA") {
+    if let Some(a) = sys::envdir("LOCALAPPDATA") {
         return Path::new(&a).join("noname").join("voice");
     }
-    let b =
-        std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", sys::home()));
-    Path::new(&b).join("noname").join("voice")
+    Path::new(&sys::xdg("XDG_DATA_HOME", ".local/share"))
+        .join("noname")
+        .join("voice")
 }
 
 /// Path of the program `n` inside the unpacked engine (it sits one folder down).
