@@ -3,6 +3,11 @@
 use crate::*;
 use unicode_width::UnicodeWidthStr;
 
+thread_local! {
+    /// The body lines from..to that hold the command of the open permission question.
+    pub(crate) static ASKED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(crate) fn hid(a: &App, i: usize, b: &B) -> bool {
     match b {
         B::Th(s) => s.trim().is_empty() && a.streaming() != Some(i),
@@ -167,7 +172,12 @@ pub(crate) fn gline(a: &App, ix: &[usize], w: usize) -> Vec<Line<'static>> {
 
 pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
     LK.with(|l| l.borrow_mut().clear());
+    ASKED.set((0, 0));
     let m = mdt();
+    let live = Md {
+        live: true,
+        ..mdt()
+    };
     let mut v: Vec<Line<'static>> = vec![];
     let mut pk = 0u8;
     let mut tl0 = 0usize;
@@ -273,12 +283,17 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
             }
             B::T(s) => {
-                for l in md(s, w - 2, &m) {
+                let on = a.streaming() == Some(i);
+                let (ls, lk) = mdl(s, w - 2, if on { &live } else { &m });
+                for (j, xa, xb, u) in lk {
+                    link(v.len() + j, 2 + xa as usize, (xb - xa) as usize, &u);
+                }
+                for l in ls {
                     let mut sp = vec![pad(2)];
                     sp.extend(l.spans);
                     v.push(Line::from(sp));
                 }
-                if a.streaming() == Some(i) {
+                if on {
                     tail_nz(&mut v, a, i as u64);
                 }
             }
@@ -568,12 +583,12 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                         Line::from(x)
                     };
                     v.push(row(vec![]));
-                    let cs: Vec<char> = askline(&k.cmd).chars().collect();
-                    for ch in cs.chunks(iw.saturating_sub(4).max(8)).take(12) {
-                        v.push(row(vec![Span::styled(
-                            ch.iter().collect::<String>(),
-                            st(WH()).bold(),
-                        )]));
+                    let from = v.len();
+                    for l in chop(&askline(&k.cmd), iw.saturating_sub(4).max(8)) {
+                        v.push(row(vec![Span::styled(l, st(WH()).bold())]));
+                    }
+                    if a.ask == Some(i) {
+                        ASKED.set((from, v.len()));
                     }
                     v.push(row(vec![]));
                     v.push(row(vec![
@@ -608,12 +623,16 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
             },
             B::Qa(q, r) => {
-                v.push(Line::from(vec![
-                    pad(2),
-                    Span::styled("? ", st(CY()).bold()),
-                    Span::styled(q.clone(), st(MU())),
-                ]));
-                v.push(Line::from(vec![pad(4), Span::styled(r.clone(), st(WH()))]));
+                for (j, l) in wrap(q, w - 4).into_iter().enumerate() {
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled(if j == 0 { "? " } else { "  " }, st(CY()).bold()),
+                        Span::styled(l, st(MU())),
+                    ]));
+                }
+                for l in wrap(r, w - 4) {
+                    v.push(Line::from(vec![pad(4), Span::styled(l, st(WH()))]));
+                }
             }
             B::Rc(x, t0) => {
                 let el = a.t.saturating_sub(*t0) * 2;
@@ -621,11 +640,15 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 sp.extend(decode(x, el, a.t, i as u64 + 900, st(FA()), &gd()));
                 v.push(Line::from(sp));
             }
-            B::Sys(s) => v.push(Line::from(vec![
-                pad(2),
-                Span::styled("- ", st(FA())),
-                Span::styled(s.clone(), st(MU())),
-            ])),
+            B::Sys(s) => {
+                for (j, l) in wrap(s, w - 4).into_iter().enumerate() {
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled(if j == 0 { "- " } else { "  " }, st(FA())),
+                        Span::styled(l, st(MU())),
+                    ]));
+                }
+            }
         }
     }
     if a.busy
@@ -663,7 +686,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
 }
 
 /// Whether `l` reads `t` when its spans are joined.
-fn reads(l: &Line, t: &str) -> bool {
+pub(crate) fn reads(l: &Line, t: &str) -> bool {
     let mut rest = t;
     for sp in &l.spans {
         match rest.strip_prefix(sp.content.as_ref()) {
@@ -720,6 +743,21 @@ mod group_tests {
 
     fn count(v: &[String], s: &str) -> usize {
         v.iter().filter(|l| l.contains(s)).count()
+    }
+
+    #[test]
+    fn system_lines_questions_and_answers_wrap() {
+        let long = |s: &str| format!("{}{s}", "some words ".repeat(20));
+        let v = shown(
+            vec![B::Sys(long("END1")), B::Qa(long("END2"), long("END3"))],
+            false,
+        );
+        assert!(v.iter().all(|l| l.width() <= 80), "{v:?}");
+        for end in ["END1", "END2", "END3"] {
+            assert_eq!(count(&v, end), 1, "{v:?}");
+        }
+        assert_eq!(count(&v, "- "), 1, "{v:?}");
+        assert_eq!(count(&v, "? "), 1, "{v:?}");
     }
 
     #[test]

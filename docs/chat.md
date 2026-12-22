@@ -38,7 +38,7 @@ When you quit, noname prints a line with the command that resumes this chat. Mor
 
 ## Writing longer prompts
 
-**History.** `up` on the first line of the input goes back through the prompts you sent before, `down` goes forward again. What you were typing is kept and comes back when you go past the newest entry. In a prompt with several lines, `up` and `down` move between the lines first. The mouse wheel over a multi-line input moves the cursor too.
+**History.** `up` on the first line of the input goes back through the prompts you sent before, `down` goes forward again. What you were typing is kept and comes back when you go past the newest entry. For a command or an `@` path from the history, the menu only opens once you change it. In a prompt with several lines, `up` and `down` move between the lines first. The mouse wheel over a multi-line input moves the cursor too.
 
 **Undo.** `ctrl+z` undoes changes to the input, `ctrl+y` or `ctrl+shift+z` redoes them.
 
@@ -86,6 +86,8 @@ Before the agent does something that changes your machine, like editing a file o
 | `y` or `enter` | allow this once |
 | `n` | deny |
 | `a` | always allow: allow it and don't ask again for this kind of action |
+
+The box always holds the whole text. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
 
 These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
 
@@ -153,6 +155,8 @@ Like permission boxes, the panel ignores keys for a short moment after it appear
 | `ctrl+o` | show or hide the full details of tool calls |
 | `ctrl+t` | show or hide the todo list |
 | `ctrl+f` | search the chat |
+
+While you are scrolled up, new text does not move the lines you read. A `↓ 42` in the corner says how many lines are below them.
 
 Long tool output is cut short, with a hint like `+40 lines · ctrl+o`. Press `ctrl+o` to see all of it. (When the cursor is on a `[pasted #N]` token, `ctrl+o` unfolds the paste instead.)
 

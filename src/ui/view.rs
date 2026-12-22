@@ -342,7 +342,11 @@ fn beside(a: &App, w: usize) -> Vec<Line<'static>> {
             Span::styled("btw  ", st(L2()).bold()),
             Span::styled(b.q.clone(), st(MU())),
         ]));
-        for l in md(&b.a, w - 9, &mdt()) {
+        let m = Md {
+            live: !b.done(),
+            ..mdt()
+        };
+        for l in md(&b.a, w - 9, &m) {
             let mut sp = vec![pad(7)];
             sp.extend(l.spans);
             v.push(Line::from(sp));
@@ -369,6 +373,42 @@ fn cut(v: &mut Vec<Line<'static>>, h: usize) {
             pad(2),
             Span::styled(format!("↓ {more} more"), st(FA())),
         ]));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn press(a: &mut App, c: K) -> String {
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        };
+        let k = Ke::new(c, M::NONE);
+        if !v.key(&k, a) {
+            a.key(k);
+        }
+        a.inp.clone()
+    }
+
+    #[test]
+    fn the_arrows_walk_past_commands_and_files_in_the_history() {
+        let mut a = App::new();
+        a.hist = vec!["first".into(), "/co".into(), "see @sr".into()];
+        a.fsug = vec!["src/".into(), "src/ui/".into()];
+        assert_eq!(press(&mut a, K::Up), "see @sr");
+        assert_eq!(press(&mut a, K::Up), "/co");
+        assert_eq!(press(&mut a, K::Up), "first");
+        assert_eq!(press(&mut a, K::Down), "/co");
+        // changing it opens the menu again
+        assert!(menu(&a).is_empty());
+        assert_eq!(press(&mut a, K::Char('n')), "/con");
+        assert!(!menu(&a).is_empty());
+        press(&mut a, K::Down);
+        assert_eq!((a.inp.as_str(), a.ms), ("/con", 1));
     }
 }
 

@@ -212,7 +212,9 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             vec![]
         };
         extra.push(lr(hd, rt, w));
-        extra.push(Line::from(Span::styled(c.q.clone(), st(WH()).bold())));
+        for l in wrap(&c.q, w) {
+            extra.push(Line::from(Span::styled(l, st(WH()).bold())));
+        }
         extra.push(Line::default());
         let lw = c
             .opts
@@ -820,6 +822,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_long_question_wraps() {
+        let mut a = App::new();
+        a.qa = Some(noname::Qa {
+            id: "q".into(),
+            inp: serde_json::Value::Null,
+            qs: vec![noname::Qq {
+                q: format!("{}END?", "some words ".repeat(10)),
+                h: String::new(),
+                opts: vec![("yes".into(), String::new())],
+                multi: false,
+            }],
+            i: 0,
+            sel: 0,
+            pick: vec![false],
+            ans: vec![],
+            plan: false,
+        });
+        let v = text(&panels(&a, 40, 24));
+        assert!(v.iter().any(|l| l.ends_with("END?")), "{v:?}");
+        assert!(v.iter().all(|l| l.chars().count() <= 40), "{v:?}");
     }
 
     #[test]

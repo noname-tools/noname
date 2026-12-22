@@ -660,8 +660,9 @@ pub struct App {
     pub inp: String,
     /// Cursor position in the input box, counted in characters.
     pub cur: usize,
-    /// Chat scroll offset in lines from the bottom (0 = showing the newest).
-    pub scr: usize,
+    /// Chat scroll offset in lines from the bottom (0 = showing the newest). The drawing code
+    /// moves it along when lines below the view come or go.
+    pub scr: Cell<usize>,
     /// Whether tool output is shown unfolded (Ctrl+O).
     pub open: bool,
     q: VecDeque<Sp>,
@@ -1085,7 +1086,7 @@ impl App {
             bs: hist0(),
             inp: String::new(),
             cur: 0,
-            scr: 0,
+            scr: Cell::new(0),
             open: false,
             q: VecDeque::new(),
             busy: false,
@@ -1597,7 +1598,7 @@ impl App {
         let s = self.inp.trim().to_string();
         self.inp.clear();
         self.cur = 0;
-        self.scr = 0;
+        self.scr.set(0);
         self.sug = None;
         self.ts = self.t.max(1);
         self.hist.push(s.clone());
@@ -3504,7 +3505,8 @@ impl App {
         } else {
             i.saturating_sub(bh / 2)
         };
-        self.scr = (nb - bh).saturating_sub(s0).min(self.smax.get());
+        self.scr
+            .set((nb - bh).saturating_sub(s0).min(self.smax.get()));
     }
 
     fn fgo(&mut self, d: i32) {
@@ -3551,7 +3553,7 @@ impl App {
         if nb <= bh {
             return;
         }
-        let s0 = (nb - bh).saturating_sub(self.scr.min(self.smax.get())) + 1;
+        let s0 = (nb - bh).saturating_sub(self.scr.get().min(self.smax.get())) + 1;
         let ps: Vec<usize> = self
             .btx
             .borrow()
@@ -3567,8 +3569,8 @@ impl App {
         };
         match t {
             Some(p) => self.showline(p, /* top = */ true),
-            None if up => self.scr = self.smax.get(),
-            None => self.scr = 0,
+            None if up => self.scr.set(self.smax.get()),
+            None => self.scr.set(0),
         }
     }
 
@@ -3616,7 +3618,10 @@ impl App {
                 self.drf.take().unwrap_or_default()
             }
         };
-        self.cur = self.nch()
+        self.cur = self.nch();
+        // the menus of a recalled `/` or `@` stay shut until it is changed: they take the arrows
+        self.mhide = Some(self.inp.clone());
+        self.fhide = self.attok().map(|x| x.1);
     }
 
     fn setinp(&mut self, t: String) {
@@ -4000,8 +4005,8 @@ impl App {
                     self.hgo((i + 1 < self.hist.len()).then_some(i + 1));
                 }
             }
-            KeyCode::PageUp => self.scr = (self.scr + 10).min(self.smax.get()),
-            KeyCode::PageDown => self.scr = self.scr.saturating_sub(10),
+            KeyCode::PageUp => self.scr.set((self.scr.get() + 10).min(self.smax.get())),
+            KeyCode::PageDown => self.scr.set(self.scr.get().saturating_sub(10)),
             _ => {}
         }
     }
@@ -4653,11 +4658,11 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                     }
                     MouseEventKind::ScrollUp => {
                         a.msel = None;
-                        a.scr = (a.scr + 3).min(a.smax.get())
+                        a.scr.set((a.scr.get() + 3).min(a.smax.get()))
                     }
                     MouseEventKind::ScrollDown => {
                         a.msel = None;
-                        a.scr = a.scr.saturating_sub(3)
+                        a.scr.set(a.scr.get().saturating_sub(3))
                     }
                     _ => {}
                 },
@@ -4671,10 +4676,10 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             let (yt, n, _, _) = a.cg.get();
             let y = a.my.1;
             let out = y < yt || (n > 0 && (y - yt) as usize >= n);
-            if y < yt && a.scr < a.smax.get() {
-                a.scr += 1;
-            } else if out && y >= yt && a.scr > 0 {
-                a.scr -= 1;
+            if y < yt && a.scr.get() < a.smax.get() {
+                a.scr.update(|n| n + 1);
+            } else if out && y >= yt && a.scr.get() > 0 {
+                a.scr.update(|n| n - 1);
             }
             if out {
                 let h = a.cclamp(a.my.0, a.my.1);

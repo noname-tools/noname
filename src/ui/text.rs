@@ -39,6 +39,7 @@ pub(crate) fn mdt() -> Md {
         bs: st(LI()),
         fpre: "  | ",
         fps: st(FA()),
+        live: false,
     }
 }
 

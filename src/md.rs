@@ -30,6 +30,8 @@ pub struct Md {
     pub fpre: &'static str,
     /// Style of the code block prefix and of table cells after the first column.
     pub fps: Style,
+    /// The text is still coming in, so a `**` on its last line that has no end yet is bold.
+    pub live: bool,
 }
 
 /// A markdown link `[label](target)` that starts at cs[i]: (label, target, index after it).
@@ -65,42 +67,46 @@ fn mdlink(cs: &[char], i: usize) -> Option<(String, String, usize)> {
     Some((lb.replace('`', ""), u, k + 1))
 }
 
-static LINKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn lkey(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn note_link(lb: &str, u: &str) {
-    MD_NOTED.with(|n| {
-        if let Some(v) = n.borrow_mut().as_mut() {
-            v.push((lb.to_string(), u.to_string()));
-        }
-    });
-    if let Ok(mut m) = LINKS.lock() {
-        if m.len() > 4096 {
-            m.clear();
-        }
-        m.insert(lkey(lb), u.to_string());
+/// Where the bold text that the `**` at cs[i] opens ends: the index of the closing `**`, or the
+/// end of the line when it is `live`. As in CommonMark the stars have to touch the text they
+/// enclose, so `**kwargs` keeps them. A power like `2**10` opens nothing either.
+fn bold_end(cs: &[char], i: usize, live: bool) -> Option<usize> {
+    let space = |c: Option<&char>| c.is_none_or(|c| c.is_whitespace());
+    let punct = |c: Option<&char>| c.is_some_and(char::is_ascii_punctuation);
+    let word = |c: Option<&char>| c.is_some_and(char::is_ascii_alphanumeric);
+    let touches = |inner: Option<&char>, outer: Option<&char>| {
+        !space(inner) && (!punct(inner) || space(outer) || punct(outer))
+    };
+    let (inner, outer) = (cs.get(i + 2), cs[..i].last());
+    if !touches(inner, outer) || (word(inner) && word(outer)) {
+        return None;
     }
+    let mut code = false;
+    for k in i + 3..cs.len() {
+        if cs[k - 1] == '`' {
+            code = !code;
+        }
+        if !code && cs[k..].starts_with(&['*', '*']) && touches(cs.get(k - 1), cs.get(k + 2)) {
+            return Some(k);
+        }
+    }
+    live.then_some(cs.len())
 }
 
-/// The target of a markdown link drawn as its label alone (underlined), found by the label text.
-pub fn link_target(label: &str) -> Option<String> {
-    LINKS.lock().ok()?.get(&lkey(label)).cloned()
-}
-
-fn inl(s: &str, base: Style, m: &Md) -> Vec<(String, Style)> {
+/// Splits `s` into styled parts. A link is its label alone, underlined, with its index in `us` as
+/// the underline colour: so it survives the wrapping, and `md_uncached` turns it into a link.
+fn inl(s: &str, base: Style, m: &Md, live: bool, us: &mut Vec<String>) -> Vec<(String, Style)> {
     let mut v = vec![];
     let mut cur = String::new();
-    let (mut code, mut bold) = (false, false);
+    let mut code = false;
+    // where the open bold text ends
+    let mut bold: Option<usize> = None;
     let cs: Vec<char> = s.chars().collect();
     let mut i = 0;
-    let sty = |c: bool, b: bool| {
+    let sty = |c: bool, b: Option<usize>| {
         if c {
             m.c
-        } else if b {
+        } else if b.is_some() {
             m.b
         } else {
             base
@@ -118,16 +124,24 @@ fn inl(s: &str, base: Style, m: &Md) -> Vec<(String, Style)> {
             && let Some((lb, u, e)) = mdlink(&cs, i)
         {
             v.push((std::mem::take(&mut cur), sty(code, bold)));
-            note_link(&lb, &u);
-            v.push((lb, sty(false, bold).add_modifier(Modifier::UNDERLINED)));
+            let id = Color::from_u32(us.len() as u32);
+            us.push(u);
+            v.push((lb, sty(false, bold).underlined().underline_color(id)));
             i = e;
             continue;
         }
-        if !code && cs[i] == '*' && i + 1 < cs.len() && cs[i + 1] == '*' {
-            v.push((std::mem::take(&mut cur), sty(code, bold)));
-            bold = !bold;
-            i += 2;
-            continue;
+        if !code && cs[i..].starts_with(&['*', '*']) {
+            let next = match bold {
+                Some(e) if i >= e => Some(None),
+                Some(_) => None,
+                None => bold_end(&cs, i, live).map(Some),
+            };
+            if let Some(b) = next {
+                v.push((std::mem::take(&mut cur), sty(code, bold)));
+                bold = b;
+                i += 2;
+                continue;
+            }
         }
         cur.push(cs[i]);
         i += 1;
@@ -247,7 +261,32 @@ fn tcols(nat: &[usize], av: usize) -> Vec<usize> {
     }
 }
 
-fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
+/// The cells of a table row: it splits at each `|` that is not escaped or in inline code.
+fn cells(r: &str) -> Vec<String> {
+    let r = r.trim();
+    let mut v = vec![];
+    let mut cur = String::new();
+    let mut code = false;
+    let mut it = r.strip_prefix('|').unwrap_or(r).chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' if it.next_if_eq(&'|').is_some() => cur.push('|'),
+            '|' if !code => v.push(std::mem::take(&mut cur).trim().to_string()),
+            '`' => {
+                // a backtick without a second one is no code
+                code = !code && it.clone().any(|c| c == '`');
+                cur.push(c);
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        v.push(cur.trim().to_string());
+    }
+    v
+}
+
+fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>, us: &mut Vec<String>) {
     let issep =
         |r: &str| r.trim().chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && r.contains('-');
     let al: Vec<bool> = rows
@@ -268,13 +307,7 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     let rows = &rows[..];
     let rs: Vec<Vec<Vec<(String, Style)>>> = rows
         .iter()
-        .map(|r| {
-            r.trim()
-                .trim_matches('|')
-                .split('|')
-                .map(|x| x.trim())
-                .collect::<Vec<_>>()
-        })
+        .map(|r| cells(r))
         .enumerate()
         .map(|(i, cs)| {
             cs.iter()
@@ -290,6 +323,8 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
                             m.fps
                         },
                         m,
+                        /* live = */ false,
+                        us,
                     )
                 })
                 .collect()
@@ -413,8 +448,9 @@ fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     }
 }
 
-/// Rendered markdown kept between frames: the lines and the links noted while rendering them.
-type MdOut = (Vec<Line<'static>>, Vec<(String, String)>);
+/// Rendered markdown: the lines, and the links drawn as their label alone as (line, start column,
+/// end column, target) pieces, one for each line a label runs over.
+pub type MdOut = (Vec<Line<'static>>, Vec<(usize, u16, u16, String)>);
 
 /// Entries in each generation of the markdown cache; the cache holds at most two.
 const MD_CAP: usize = 4096;
@@ -425,14 +461,16 @@ thread_local! {
     /// full it becomes the old one, so whatever the last frames drew stays cached.
     static MD_CACHE: std::cell::RefCell<[std::collections::HashMap<u64, MdOut>; 2]> =
         std::cell::RefCell::new(Default::default());
-    /// Links noted by `note_link` while `md` renders uncached text, so a later hit can note them again.
-    static MD_NOTED: std::cell::RefCell<Option<Vec<(String, String)>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
-/// Renders markdown text `s` into lines for width `w`. The chat redraws every message on each
-/// frame, so results are cached; a hit notes the message's links again for `link_target`.
+/// Renders markdown text `s` into lines for width `w`.
 pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
+    mdl(s, w, m).0
+}
+
+/// Like `md`, with the links in the lines. The chat redraws every message on each frame, so
+/// results are cached.
+pub fn mdl(s: &str, w: usize, m: &Md) -> MdOut {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (s, w, m).hash(&mut h);
@@ -446,45 +484,46 @@ pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
         c[0].insert(k, e.clone());
         Some(e)
     });
-    if let Some((ls, lk)) = hit {
-        if let Ok(mut map) = LINKS.lock() {
-            for (lb, u) in lk {
-                map.insert(lkey(&lb), u);
-            }
-        }
-        return ls;
+    if let Some(e) = hit {
+        return e;
     }
-    MD_NOTED.with(|n| *n.borrow_mut() = Some(vec![]));
-    let ls = md_uncached(s, w, m);
-    let lk = MD_NOTED.with(|n| n.borrow_mut().take()).unwrap_or_default();
+    let e = md_uncached(s, w, m);
     MD_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c[0].len() >= MD_CAP {
             c[1] = std::mem::take(&mut c[0]);
         }
-        c[0].insert(k, (ls.clone(), lk));
+        c[0].insert(k, e.clone());
     });
-    ls
+    e
 }
 
-fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
+fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
+    // a tab has no width of its own and would vanish from the screen
+    let s = &s.replace('\t', "    ");
     let mut o = vec![];
-    let mut inf = false;
+    let mut us = vec![];
+    // backticks of the fence that opened the code block, 0 outside of one
+    let mut inf = 0;
     let mut tb: Vec<&str> = vec![];
-    for raw in s.lines() {
-        if !inf && raw.trim_start().starts_with('|') {
+    let mut it = s.lines().peekable();
+    while let Some(raw) = it.next() {
+        let t = raw.trim_start();
+        if inf == 0 && t.starts_with('|') {
             tb.push(raw);
             continue;
         }
         if !tb.is_empty() {
-            tbl(&tb, w, m, &mut o);
+            tbl(&tb, w, m, &mut o, &mut us);
             tb.clear();
         }
-        if raw.trim_start().starts_with("```") {
-            inf = !inf;
+        let n = t.len() - t.trim_start_matches('`').len();
+        // a shorter fence is part of the code
+        if n >= 3 && n >= inf {
+            inf = if inf == 0 { n } else { 0 };
             continue;
         }
-        if inf {
+        if inf > 0 {
             code(raw, w, m, &mut o);
             continue;
         }
@@ -492,13 +531,15 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
             o.push(Line::default());
             continue;
         }
-        let (pre, body) = match raw.strip_prefix("- ") {
-            Some(r) => (m.bul.to_string(), r),
-            None => (String::new(), raw),
-        };
+        let (mut pre, mut body) = indent(raw, w);
+        if let Some(r) = body.strip_prefix("- ") {
+            pre.push_str(m.bul);
+            body = r;
+        }
         let pw = pre.width();
         let ind = " ".repeat(pw);
-        for (i, l) in wsegs(&inl(body, m.t, m), w.saturating_sub(pw))
+        let live = m.live && it.peek().is_none();
+        for (i, l) in wsegs(&inl(body, m.t, m, live, &mut us), w.saturating_sub(pw))
             .into_iter()
             .enumerate()
         {
@@ -511,7 +552,7 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
         }
     }
     if !tb.is_empty() {
-        tbl(&tb, w, m, &mut o);
+        tbl(&tb, w, m, &mut o, &mut us);
     }
     let mut r: Vec<Line<'static>> = vec![];
     for l in o {
@@ -530,7 +571,33 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
     {
         r.pop();
     }
-    r
+    let lk = take_links(&mut r, &us);
+    (r, lk)
+}
+
+/// Finds the parts `inl` marked as links in `ls`, takes the marks away and returns the pieces.
+fn take_links(ls: &mut [Line], us: &[String]) -> Vec<(usize, u16, u16, String)> {
+    let mut o: Vec<(usize, u16, u16, String)> = vec![];
+    for (i, l) in ls.iter_mut().enumerate() {
+        let mut x = 0;
+        // the link that ends at column x
+        let mut open = None;
+        for sp in &mut l.spans {
+            let e = x + sp.content.width() as u16;
+            let id = sp.style.underline_color.take();
+            if let Some(Color::Rgb(r, g, b)) = id
+                && let Some(u) = us.get(u32::from_be_bytes([0, r, g, b]) as usize)
+            {
+                match o.last_mut().filter(|_| open == id) {
+                    Some(p) => p.2 = e,
+                    None => o.push((i, x, e, u.clone())),
+                }
+            }
+            open = id;
+            x = e;
+        }
+    }
+    o
 }
 
 #[cfg(test)]
@@ -552,7 +619,29 @@ mod tests {
             bs: s,
             fpre: "  | ",
             fps: s,
+            live: false,
         }
+    }
+
+    /// The text of `s` with every bold part in `<>`.
+    fn bolds(s: &str, live: bool) -> String {
+        let m = Md {
+            b: Style::new().bold(),
+            live,
+            ..mdt()
+        };
+        md(s, 80, &m)
+            .iter()
+            .flat_map(|l| &l.spans)
+            .map(|x| {
+                if x.style == m.b {
+                    format!("<{}>", x.content)
+                } else {
+                    x.content.to_string()
+                }
+            })
+            .collect::<String>()
+            .replace("><", "")
     }
 
     fn text(l: &Line) -> String {
@@ -601,6 +690,87 @@ mod tests {
     }
 
     #[test]
+    fn only_stars_around_a_text_make_it_bold() {
+        for s in [
+            "2**10 is 1024, pass **kwargs on",
+            "x**2 + y**2",
+            "f(**a), g(**b)",
+            "a ** b ** c",
+            "**not closed",
+            "`**a**`",
+        ] {
+            assert_eq!(bolds(s, false), s.replace('`', ""));
+        }
+        for (s, want) in [
+            ("a **b c** d", "a <b c> d"),
+            ("**a**, (**b**)", "<a>, (<b>)"),
+            ("**Note:** x **\"q\"**", "<Note:> x <\"q\">"),
+            ("**PR**s", "<PR>s"),
+            (
+                "\u{91cd}**\u{70b9}\u{ff1a}**\u{5185}",
+                "\u{91cd}<\u{70b9}\u{ff1a}>\u{5185}",
+            ),
+            ("**a `**` b**", "<a >**< b>"),
+            ("- **a** b", "- <a> b"),
+        ] {
+            assert_eq!(bolds(s, false), want);
+        }
+    }
+
+    #[test]
+    fn bold_text_that_is_still_coming_in_shows_without_stars() {
+        assert_eq!(bolds("**a** and **b c", true), "<a> and <b c>");
+        assert_eq!(bolds("**a\n2**10", true), "**a2**10");
+    }
+
+    #[test]
+    fn a_pipe_in_code_or_after_a_backslash_stays_in_its_cell() {
+        assert_eq!(cells("| `a || b` | or |"), ["`a || b`", "or"]);
+        assert_eq!(cells(r"| a \| b | `c\|d` |"), ["a | b", "`c|d`"]);
+        assert_eq!(cells("| ` | b |"), ["`", "b"]);
+        assert_eq!(cells("| a | | c"), ["a", "", "c"]);
+        let ls = md("| op | meaning |\n|---|---|\n| `a || b` | or |", 60, &mdt());
+        assert_eq!(text(&ls[2]), "a || b │ or");
+    }
+
+    #[test]
+    fn a_longer_fence_holds_shorter_ones() {
+        let ls = md("````md\n```sh\nls\n```\n````\nafter", 60, &mdt());
+        let v: Vec<String> = ls.iter().map(text).collect();
+        assert_eq!(v, ["  | ```sh", "  | ls", "  | ```", "after"]);
+    }
+
+    #[test]
+    fn nested_lists_keep_their_levels() {
+        let v: Vec<String> = md(
+            "- top\n  - child one two three\n    - grandchild\n  more\n1. one\n   - in it",
+            20,
+            &mdt(),
+        )
+        .iter()
+        .map(text)
+        .collect();
+        assert_eq!(
+            v,
+            [
+                "- top",
+                "  - child one two",
+                "    three",
+                "    - grandchild",
+                "  more",
+                "1. one",
+                "   - in it"
+            ]
+        );
+    }
+
+    #[test]
+    fn tabs_in_code_become_spaces() {
+        let ls = md("```go\nif x {\n\treturn\t1\n}\n```", 60, &mdt());
+        assert_eq!(text(&ls[1]), "  |     return    1");
+    }
+
+    #[test]
     fn short_code_lines_stay_whole() {
         let ls = md("```\n  let x = 1;\n\n```", 80, &mdt());
         assert_eq!(text(&ls[0]), "  |   let x = 1;");
@@ -608,25 +778,39 @@ mod tests {
 
     #[test]
     fn cached_markdown_matches_a_fresh_render() {
-        let s = "a **b** `c`\n\n```rust\nfn x() {}\n```\n\n| k | v |\n|---|---|\n| 1 | 2 |";
+        let s = "a **b** `c` [d](https://e.example)\n\n```rust\nfn x() {}\n```\n\n| k | v |\n|---|---|\n| 1 | 2 |";
         let fresh = md_uncached(s, 30, &mdt());
-        assert_eq!(md(s, 30, &mdt()), fresh);
-        assert_eq!(md(s, 30, &mdt()), fresh);
-        assert_ne!(md(s, 12, &mdt()), fresh);
+        assert_eq!(mdl(s, 30, &mdt()), fresh);
+        assert_eq!(mdl(s, 30, &mdt()), fresh);
+        assert_ne!(mdl(s, 12, &mdt()), fresh);
     }
 
     #[test]
-    fn a_cache_hit_notes_the_links_again() {
-        let s = "see [the cache doc](https://example.com/md-cache-test)";
-        md(s, 60, &mdt());
-        LINKS
-            .lock()
-            .expect("the links map is not poisoned")
-            .remove(&lkey("the cache doc"));
-        md(s, 60, &mdt());
-        assert_eq!(
-            link_target("the cache doc").as_deref(),
-            Some("https://example.com/md-cache-test")
-        );
+    fn links_with_the_same_label_keep_their_own_targets() {
+        let s =
+            "[here](u1) and **[here](u2)**\n\n| a | b |\n|---|---|\n| [one two](u3) | [here](u4) |";
+        // the second time from the cache
+        for _ in 0..2 {
+            let (ls, lk) = mdl(s, 16, &mdt());
+            let v: Vec<(usize, String, &str)> = lk
+                .iter()
+                .map(|(i, a, b, u)| {
+                    let t = text(&ls[*i]).chars().take(*b as usize).collect::<String>();
+                    (*i, t.chars().skip(*a as usize).collect(), u.as_str())
+                })
+                .collect();
+            let want = [
+                (0, "here", "u1"),
+                (0, "here", "u2"),
+                (4, "one two", "u3"),
+                (4, "here", "u4"),
+            ];
+            assert_eq!(v, want.map(|(i, t, u)| (i, t.to_string(), u)));
+            let mark = |l: &Line| l.spans.iter().any(|x| x.style.underline_color.is_some());
+            assert!(!ls.iter().any(mark));
+        }
+        // a label that wraps opens whole on every line
+        let (_, lk) = mdl("[one two three](u)", 8, &mdt());
+        assert_eq!(lk, [(0, 0, 7, "u".into()), (1, 0, 5, "u".into())]);
     }
 }

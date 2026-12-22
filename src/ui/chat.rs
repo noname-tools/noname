@@ -31,6 +31,7 @@ impl V1 {
         let bh = g.bh as usize;
         let bl = body(a, g.w);
         let nb = bl.len();
+        self.hold(a, &bl, nb.saturating_sub(bh));
         let mut scr = self.scroll(a, nb.saturating_sub(bh));
         // links of the visible lines, found with a margin so a wrapped link that
         // starts above or ends below the screen still opens whole
@@ -68,21 +69,62 @@ impl V1 {
                 g.col(g.top + g.bh - 1, 1),
             );
         }
+        draw_unseen(f, g, &seen);
         if g.mid {
             draw_logo_behind(f, g);
         }
     }
 
+    /// Keeps a view that is scrolled up on its lines when the text below them grows or shrinks:
+    /// the scroll position counts from the bottom, so it takes on the difference. When the lines
+    /// themselves moved (a new width, details shown or hidden) it stays as it is.
+    fn hold(&mut self, a: &App, bl: &[Line], mx: usize) {
+        let up = a.scr.get();
+        let (_, n, s0, _) = a.cg.get();
+        let bt = a.btx.borrow();
+        let same = (s0..s0 + n)
+            .filter(|&i| matches!((bl.get(i), bt.get(i)), (Some(l), Some(t)) if reads(l, t)))
+            .count();
+        // a tool that runs in view changes its line on every frame, so most lines have to do
+        if up == 0 || same * 2 <= n {
+            return;
+        }
+        let to = (up + bl.len()).saturating_sub(bt.len()).max(1).min(mx);
+        self.sf += to as f32 - up as f32;
+        a.scr.set(to);
+    }
+
     /// Moves the scroll position a step towards where the user scrolled, at most `mx` lines up, and returns it.
     fn scroll(&mut self, a: &App, mx: usize) -> usize {
         a.smax.set(mx);
-        let tg = a.scr.min(mx) as f32;
+        let tg = a.scr.get().min(mx) as f32;
         let n = a.t.saturating_sub(self.lt).min(60) as i32;
         self.sf += (tg - self.sf) * (1.0 - 0.55f32.powi(n));
         if (tg - self.sf).abs() < 0.4 {
             self.sf = tg;
         }
         self.sf.round() as usize
+    }
+}
+
+/// Says on the free rows around the conversation how much of an open permission question is
+/// scrolled out of view, because its keys work all the same.
+fn draw_unseen(f: &mut Frame, g: &Geo, seen: &Seen) {
+    let (from, to) = ASKED.get();
+    let above = seen.s0.clamp(from, to) - from;
+    let below = to - (seen.s0 + seen.n).clamp(from, to);
+    for (n, y, arrow, key) in [
+        (above, g.top - 1, "↑", "page up"),
+        (below, g.top + g.bh, "↓", "page down"),
+    ] {
+        if n > 0 {
+            let s = if n == 1 { "" } else { "s" };
+            let t = format!("{arrow} {n} more line{s} of this request  ·  {key}");
+            f.render_widget(
+                Paragraph::new(Line::from(vec![pad(2), Span::styled(t, st(PK()).bold())])),
+                g.col(y, 1),
+            );
+        }
     }
 }
 
@@ -139,5 +181,145 @@ fn mark_hits(buf: &mut Buffer, a: &App, g: &Geo, seen: &Seen) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn view() -> V1 {
+        V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        }
+    }
+
+    /// Draws `a` once every animation has ended and returns the rows of the screen.
+    fn screen(v: &mut V1, a: &mut App, w: u16, h: u16) -> Vec<String> {
+        a.t += 1000;
+        let mut t = Terminal::new(TestBackend::new(w, h)).expect("the test backend cannot fail");
+        t.draw(|f| v.draw(f, a))
+            .expect("the test backend cannot fail");
+        let b = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| b[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn asking(cmd: &str) -> App {
+        let mut a = App::new();
+        a.bs = vec![B::Ask(noname::Ask {
+            cmd: cmd.into(),
+            ans: None,
+        })];
+        a.ask = Some(0);
+        a
+    }
+
+    #[test]
+    fn a_long_request_says_what_is_out_of_view_and_scrolls_to_all_of_it() {
+        let words: Vec<String> = (100..500).map(|i| format!("word{i}")).collect();
+        let mut a = asking(&words.join("_"));
+        let mut v = view();
+        let s = screen(&mut v, &mut a, 80, 24).concat();
+        assert!(s.contains("word499") && s.contains("[y] allow"), "{s}");
+        assert!(!s.contains("word100"), "{s}");
+        assert!(s.contains("more lines of this request  ·  page up"), "{s}");
+        assert!(!s.contains("page down"), "{s}");
+        a.scr.set(a.smax.get());
+        let s = screen(&mut v, &mut a, 80, 24).concat();
+        assert!(s.contains("| word100"), "{s}");
+        assert!(
+            s.contains("more lines of this request  ·  page down"),
+            "{s}"
+        );
+        assert!(!s.contains("page up"), "{s}");
+        a.scr.set(0);
+        let s = screen(&mut v, &mut a, 80, 80).concat();
+        assert!(s.contains("word100") && s.contains("word499"), "{s}");
+        assert!(!s.contains("of this request"), "{s}");
+    }
+
+    #[test]
+    fn the_request_box_holds_the_whole_text() {
+        let cmd = format!("echo {}; END", "a ".repeat(2000));
+        let text: String = body(&asking(&cmd), 80)
+            .iter()
+            .filter_map(|l| Some(l.spans.get(2)?.content.to_string()))
+            .collect();
+        assert!(text.contains(&cmd), "{text}");
+    }
+
+    #[test]
+    fn wide_characters_stay_inside_the_request_box() {
+        for w in [24, 40, 64, 120] {
+            let mut a = asking(&format!("echo {} ; END", "界".repeat(60)));
+            let s = screen(&mut view(), &mut a, w, 50).concat();
+            let s = s.replace([' ', '|'], "");
+            assert_eq!(s.matches('界').count(), 60, "{w}: {s}");
+            assert!(s.contains(";END"), "{w}: {s}");
+        }
+    }
+
+    #[test]
+    fn the_same_label_opens_the_link_of_its_own_message() {
+        let mut a = App::new();
+        a.bs = vec![
+            B::T("first [here](https://one.example/a)".into()),
+            B::T("second [here](https://two.example/b)".into()),
+        ];
+        let s = screen(&mut view(), &mut a, 80, 30);
+        let lk = a.links.borrow();
+        for (word, u) in [("first", "one.example/a"), ("second", "two.example/b")] {
+            let y = s.iter().position(|l| l.contains(word)).unwrap_or(0) as u16;
+            let at: Vec<&str> = lk.iter().filter(|x| x.0 == y).map(|x| &*x.3).collect();
+            assert_eq!(at, [format!("https://{u}")], "{s:?}");
+        }
+    }
+
+    fn lines(n: usize) -> Vec<B> {
+        (0..n).map(|i| B::Sys(format!("line {i}"))).collect()
+    }
+
+    #[test]
+    fn a_scrolled_up_view_stays_on_its_lines_while_text_comes_in_below() {
+        let mut a = App::new();
+        a.bs = lines(60);
+        let mut v = view();
+        screen(&mut v, &mut a, 80, 30);
+        a.scr.set(20);
+        let at = |s: &[String]| s.iter().position(|l| l.contains("- line 30 "));
+        let before = at(&screen(&mut v, &mut a, 80, 30));
+        assert!(before.is_some());
+        for n in [61, 70, 69, 90] {
+            a.bs = lines(n);
+            let s = screen(&mut v, &mut a, 80, 30);
+            assert_eq!(at(&s), before, "{n}: {s:?}");
+            assert!(s.concat().contains(&format!("↓ {}", n - 40)), "{n}: {s:?}");
+        }
+        // at the bottom the view follows the text
+        a.scr.set(0);
+        screen(&mut v, &mut a, 80, 30);
+        a.bs = lines(120);
+        let s = screen(&mut v, &mut a, 80, 30);
+        assert!(s.concat().contains("- line 119 "), "{s:?}");
+    }
+
+    #[test]
+    fn a_new_width_keeps_the_distance_to_the_bottom() {
+        let mut a = App::new();
+        a.bs = (0..60)
+            .map(|i| B::U(format!("{i} {}", "word ".repeat(20)), String::new()))
+            .collect();
+        let mut v = view();
+        screen(&mut v, &mut a, 130, 30);
+        a.scr.set(20);
+        screen(&mut v, &mut a, 130, 30);
+        screen(&mut v, &mut a, 60, 30);
+        assert_eq!(a.scr.get(), 20);
     }
 }
