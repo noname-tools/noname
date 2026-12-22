@@ -279,6 +279,7 @@ impl Code {
             self.gt = Some(Instant::now());
             let (tx, rx) = channel();
             let root = self.tree.root.clone();
+            let trust = self.trust;
             let open: Vec<PathBuf> = self.tabs.iter().map(|b| b.path.clone()).collect();
             std::thread::spawn(move || {
                 let heads = open
@@ -286,7 +287,7 @@ impl Code {
                     .filter_map(|p| tree::head(&p).map(|h| (p, h)))
                     .collect();
                 let snap = Snap {
-                    st: tree::status(&root),
+                    st: tree::status(&root, trust),
                     branch: tree::branch(&root),
                     heads,
                 };

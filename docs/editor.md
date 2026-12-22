@@ -103,6 +103,8 @@ In the gutter, each line is compared with the last committed version of the file
 
 The branch shows on the right of the status line.
 
+A repository can set up its own filter programs, as git-crypt and nbstripout do. noname lets git run them only in a folder you trust, see [Trusting a folder](#trusting-a-folder). Without trust, a file whose filter would hide the difference shows as changed, and changes inside submodules do not show.
+
 ## Searching
 
 | Key | What it does |
@@ -142,6 +144,8 @@ Most language servers run code from the project. rust-analyzer runs build script
 `ctrl+k` trusts the folder, and `ctrl+k` again stops trusting it and stops the servers. Trusted folders are listed one per line in the `trusted` file in the config folder.
 
 `clangd` only reads files, so it starts without trust.
+
+Trust also covers the filter programs of a git repository, see [Git marks](#git-marks).
 
 ### What you get
 
