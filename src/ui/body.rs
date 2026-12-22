@@ -21,6 +21,22 @@ pub(crate) fn gok(b: &B) -> bool {
     matches!(b, B::Tl(t) if matches!(t.k, Tk::Read | Tk::Grep | Tk::Web | Tk::Oth) && t.st != St::Err && t.nm != "askuserquestion")
 }
 
+/// `s` in at most `w` columns, with a `~` where the rest is missing.
+fn fit(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    let mut o = String::new();
+    for c in s.chars() {
+        o.push(c);
+        if o.width() >= w {
+            o.pop();
+            break;
+        }
+    }
+    o + "~"
+}
+
 /// Commands in a row from which on they show as one line.
 const BASHRUN: usize = 3;
 
@@ -323,23 +339,19 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 l.push(pad(1));
                 l.push(Span::styled(format!("{:<6} ", t.nm), st(MU())));
                 let times = format!("  x{rep}");
-                let mut arg = t.a.clone();
-                if rep > 1 {
-                    let mx = w.saturating_sub(sw(&l) + t.sum.width() + times.width() + 1);
-                    if arg.width() > mx {
-                        while !arg.is_empty() && arg.width() >= mx {
-                            arg.pop();
-                        }
-                        arg.push('~');
-                    }
-                }
-                l.extend(decode(&arg, ea, a.t, sd, st(FG()), &gd()));
                 let r = if t.st == St::Run {
                     let mut r = noise(6, a.t, sd + 1, &gd());
                     r.push(Span::styled(format!("  {:.1}s", a.secs(t)), st(FA())));
                     r
                 } else if t.st == St::Err {
-                    let mut r = vec![Span::styled(t.sum.clone(), st(RD()))];
+                    // the output below says it too, so the command goes first when both do not fit
+                    let fits = sw(&l) + t.a.width() + 1 + t.sum.width() <= w;
+                    let sum = if fits || t.body.is_empty() {
+                        t.sum.as_str()
+                    } else {
+                        ""
+                    };
+                    let mut r = vec![Span::styled(sum.to_string(), st(RD()))];
                     if rep > 1 {
                         r.push(Span::styled(times, st(RD()).bold()));
                     }
@@ -370,9 +382,22 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 } else {
                     decode(&t.sum, ef, a.t, sd, st(FA()), &gd())
                 };
+                let x0 = sw(&l);
+                let arg = fit(&t.a, w.saturating_sub(x0 + sw(&r) + 1).max(w / 3));
+                l.extend(decode(&arg, ea, a.t, sd, st(FG()), &gd()));
                 let line = lr(l, r, w);
                 if matches!(t.k, Tk::Read | Tk::Edit) && !t.a.is_empty() {
                     link(v.len(), 11, arg.width().min(w.saturating_sub(12)), &t.a);
+                } else if arg.len() < t.a.len() {
+                    // a link that the edge cuts still opens whole
+                    let to = arg.width();
+                    let all = [Line::from(t.a.replace('\n', " "))];
+                    for (_, xa, xb, u) in plain(&all, 0, 1, usize::MAX) {
+                        let (xa, xb) = (usize::from(xa), usize::from(xb));
+                        if xa + 1 < to && xb >= to {
+                            link(v.len(), x0 + xa, to - xa, &u);
+                        }
+                    }
                 }
                 if t.st == St::Err {
                     let el = a.t.saturating_sub(t.t1);
@@ -584,13 +609,29 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                     };
                     v.push(row(vec![]));
                     let from = v.len();
-                    for l in chop(&askline(&k.cmd), iw.saturating_sub(4).max(8)) {
-                        v.push(row(vec![Span::styled(l, st(WH()).bold())]));
+                    // a question of Code Mode has its answers below the chat
+                    let code = a.qa.as_ref().is_some_and(|q| q.code);
+                    let ls: Vec<&str> = if code {
+                        k.cmd.lines().collect()
+                    } else {
+                        vec![&k.cmd]
+                    };
+                    for l in ls {
+                        for l in chop(&askline(l), iw.saturating_sub(4).max(8)) {
+                            v.push(row(vec![Span::styled(l, st(WH()).bold())]));
+                        }
                     }
-                    if a.ask == Some(i) {
+                    if code || a.ask == Some(i) {
                         ASKED.set((from, v.len()));
                     }
                     v.push(row(vec![]));
+                    if code {
+                        v.push(Line::from(vec![
+                            pad(2),
+                            Span::styled(format!("+{}+", "-".repeat(iw)), st(pc)),
+                        ]));
+                        continue;
+                    }
                     v.push(row(vec![
                         Span::styled("[y]", st(GR()).bold()),
                         Span::styled(" allow   ", st(FG())),
@@ -615,12 +656,13 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                     } else {
                         ("allowed", GR())
                     };
+                    let cmd = fit(&askline(&k.cmd), w.saturating_sub(11 + t.len()));
                     v.push(lr(
                         vec![
                             pad(2),
                             Span::styled("! ", st(PK()).bold()),
                             Span::styled(format!("{:<6}", "ask"), st(MU())),
-                            Span::styled(askline(&k.cmd), st(FG())),
+                            Span::styled(cmd, st(FG())),
                         ],
                         vec![Span::styled(t, st(col))],
                         w,
@@ -748,6 +790,27 @@ mod group_tests {
 
     fn count(v: &[String], s: &str) -> usize {
         v.iter().filter(|l| l.contains(s)).count()
+    }
+
+    #[test]
+    fn a_long_command_keeps_its_result_in_view() {
+        let long = format!("curl {}", "https://example.com/a-long-path/".repeat(9));
+        let v = shown(vec![call(Tk::Bash, &long, St::Ok, &["x"; 83])], false);
+        assert!(v[0].ends_with("~ 83 lines") && v[0].width() == 80, "{v:?}");
+        // the link that the edge cuts opens whole
+        let url = long.strip_prefix("curl ").expect("starts with it");
+        LK.with(|l| {
+            let l = l.borrow();
+            assert!(l.iter().any(|x| x.3 == url && x.2 <= 80), "{l:?}");
+        });
+        let v = shown(vec![call(Tk::Bash, "ls", St::Ok, &["x"; 83])], false);
+        assert!(!v[0].contains('~'), "{v:?}");
+        // an error is in the output already, so it does not take room from the command
+        let v = shown(
+            vec![call(Tk::Bash, &long, St::Err, &["it went wrong"])],
+            false,
+        );
+        assert!(v[0].ends_with("~ ") && v[0].width() == 80, "{v:?}");
     }
 
     #[test]

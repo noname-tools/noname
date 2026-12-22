@@ -164,6 +164,8 @@ Turn it on in one of these ways:
 
 A permission mode or model you switch to during a turn counts from the next turn on. Messages you send in the meantime wait for it.
 
+When Claude asks for permission or has a question, a [question panel](chat.md#questions-from-the-agent) with its answers opens above the input. The whole command is in a box in the chat. Pick an answer with the arrow keys or its number and press `enter`. `esc` says no and ends the turn.
+
 While it is on, the footer shows `code mode` next to the model. When you turn it off in a session that already used it, noname resumes the same session in the normal way.
 
 Before the first use, Claude Code needs your confirmation once. Run this in a terminal and choose "Yes, turn on Code Mode":

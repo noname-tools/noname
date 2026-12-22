@@ -60,6 +60,15 @@ pub(crate) enum ClaudeEv {
     Code(crate::cm::Se),
 }
 
+/// The permission question in block `b`, when it waits for an answer.
+#[cfg(unix)]
+fn waits(b: &mut B) -> Option<&mut Ask> {
+    match b {
+        B::Ask(a) if a.ans.is_none() => Some(a),
+        _ => None,
+    }
+}
+
 /// The Claude state in engine slot `en`, when Claude is the engine.
 pub(crate) fn cl(en: &mut Option<Box<dyn Engine>>) -> Option<&mut Lv> {
     en.as_mut().and_then(|e| e.claude())
@@ -3448,10 +3457,13 @@ impl App {
             crate::cm::Se::Out(t) => self
                 .bs
                 .push(B::T(format!("```\n{}\n```", t.replace("```", "'''")))),
-            crate::cm::Se::Ask(t) => self.bs.push(B::Sys(format!(
+            crate::cm::Se::Ask(m) => self.cask(m),
+            crate::cm::Se::Raw(t) => self.bs.push(B::Sys(format!(
                 "code mode is asking for permission, answer with the option number or n:\n{t}"
             ))),
+            crate::cm::Se::Gone => self.cgone(),
             crate::cm::Se::Fail(m) => {
+                self.cgone();
                 if let Some(l) = cl(&mut self.en) {
                     l.cs = None;
                 }
@@ -3460,6 +3472,98 @@ impl App {
                 self.bs.push(B::Sys(m));
             }
         }
+    }
+
+    /// Opens the question `m` of the Code Mode session. A command it asks permission for goes into the chat.
+    #[cfg(unix)]
+    fn cask(&mut self, m: crate::cm::Menu) {
+        if !m.what.is_empty() {
+            self.bs.push(B::Ask(Ask {
+                cmd: m.what,
+                ans: None,
+                grant: vec![],
+            }));
+        }
+        let n = m.opts.len();
+        self.qa = Some(Qa {
+            id: format!("code{}", self.t),
+            inp: Value::Null,
+            qs: vec![Qq {
+                q: m.q,
+                h: m.head,
+                opts: m.opts,
+                multi: m.ticks.is_some(),
+            }],
+            i: 0,
+            sel: 0,
+            pick: m.ticks.unwrap_or_else(|| vec![false; n]),
+            ans: vec![],
+            plan: false,
+            code: true,
+            other: m.text,
+        });
+    }
+
+    /// Closes the open question `q` of the Code Mode session and answers it there.
+    #[cfg(unix)]
+    pub(crate) fn cdone(&mut self, q: Qa, ok: bool) {
+        let c = &q.qs[0];
+        let said = q.ans.first().map_or("", |a| a.1.as_str());
+        let mut picks = vec![q.sel];
+        let mut text = String::new();
+        if c.multi || q.sel == c.opts.len() {
+            picks = (0..c.opts.len()).filter(|&i| q.pick[i]).collect();
+            let all: Vec<&str> = picks.iter().map(|&i| c.opts[i].0.as_str()).collect();
+            if q.sel == c.opts.len() {
+                let t = said.strip_prefix(&all.join(", ")).unwrap_or(said);
+                text = self.expand(t.trim_start_matches(", "));
+            } else if picks.is_empty() {
+                picks = vec![q.sel];
+            }
+        }
+        if let Some(s) = cl(&mut self.en).and_then(|l| l.cs.as_mut())
+            && s.ask
+        {
+            if ok {
+                s.answer(&picks, &text);
+            } else {
+                s.key("n");
+            }
+        }
+        let no = !ok || said.starts_with("No");
+        if let Some(a) = self.bs.iter_mut().rev().find_map(waits) {
+            a.ans = Some(if no { 'n' } else { 'y' });
+        } else if ok {
+            self.bs.push(B::Qa(c.q.clone(), said.to_string()));
+        } else {
+            self.bs.push(B::Sys("question dismissed".into()));
+        }
+        let to = said.split_once("switch to ").map_or("", |s| s.1);
+        let modes = [
+            ("default", 0),
+            ("accept edits", 1),
+            ("plan", 2),
+            ("auto", 3),
+        ];
+        if let Some(&(_, m)) = modes.iter().find(|m| ok && to.starts_with(m.0)) {
+            self.mode = m;
+            self.tm = self.t.max(1);
+            if let Some(l) = cl(&mut self.en) {
+                l.args = with_mode(&l.args, PM[m]);
+            }
+        }
+    }
+
+    /// Closes the open question of the Code Mode session, which no longer waits for an answer.
+    #[cfg(unix)]
+    fn cgone(&mut self) {
+        if self.qa.take_if(|q| q.code).is_none() {
+            return;
+        }
+        if let Some(a) = self.bs.iter_mut().rev().find_map(waits) {
+            a.ans = Some('n');
+        }
+        self.bs.push(B::Sys("question withdrawn".into()));
     }
 
     #[cfg(unix)]
@@ -3476,6 +3580,7 @@ impl App {
         }
         setcodemode(on);
         if !on {
+            self.cgone();
             let c = cl(&mut self.en).and_then(|l| l.cs.take());
             if let Some(c) = c {
                 let id = c.id.clone();
@@ -3537,6 +3642,8 @@ impl App {
                     pick: vec![false; n],
                     ans: vec![],
                     plan: false,
+                    code: false,
+                    other: true,
                 });
             }
         } else if sv(r, "tool_name") == "ExitPlanMode" {
@@ -3578,6 +3685,8 @@ impl App {
                 pick: vec![false; 5],
                 ans: vec![],
                 plan: true,
+                code: false,
+                other: true,
             });
         } else {
             let name = sv(r, "tool_name");
@@ -6036,6 +6145,56 @@ mod queue_tests {
         a.busy = true;
         a.stop();
         assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("goes along")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_code_mode_question_is_a_menu_like_the_others() {
+        let menu = |what: &str, opts: &[&str], ticks: Option<Vec<bool>>, text| crate::cm::Menu {
+            head: "permission".into(),
+            what: what.into(),
+            q: "Do you want to proceed?".into(),
+            opts: opts
+                .iter()
+                .map(|o| (o.to_string(), String::new()))
+                .collect(),
+            ticks,
+            text,
+        };
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "");
+        cl(&mut a.en).expect("claude runs").cs = Some(s);
+        let press = |a: &mut App, codes: &[KeyCode]| {
+            a.step();
+            a.t += 60;
+            for c in codes {
+                a.key(KeyEvent::new(*c, Km::NONE));
+            }
+        };
+        let yes = ["Yes", "Yes, and switch to auto mode · it asks less", "No"];
+        a.csev(crate::cm::Se::Ask(menu("rm x", &yes, None, false)));
+        press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(a.qa.is_none() && a.mode == 3);
+        assert!(matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('y') && k.cmd == "rm x"));
+        a.csev(crate::cm::Se::Ask(menu("rm y", &yes, None, false)));
+        press(
+            &mut a,
+            &[KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Down],
+        );
+        assert_eq!(a.qa.as_ref().map(|q| q.sel), Some(2));
+        press(&mut a, &[KeyCode::Esc]);
+        assert!(a.qa.is_none());
+        assert!(matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('n')));
+        // answered on the other side, or the turn is over
+        a.csev(crate::cm::Se::Ask(menu(
+            "",
+            &["a", "b"],
+            Some(vec![false; 2]),
+            true,
+        )));
+        a.csev(crate::cm::Se::Gone);
+        assert!(a.qa.is_none());
+        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t == "question withdrawn"));
     }
 
     #[test]

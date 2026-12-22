@@ -226,6 +226,25 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             + 3;
         for (j, (l, d)) in c.opts.iter().enumerate() {
             let on = j == q.sel;
+            // what an answer allows has to be readable to its end
+            if q.code && d.is_empty() && !c.multi {
+                for (k, l) in chop(&askline(l), w.saturating_sub(5).max(8))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (mark, no) = match (k, on) {
+                        (0, true) => ("› ", format!("{}  ", j + 1)),
+                        (0, false) => ("  ", format!("{}  ", j + 1)),
+                        _ => ("  ", "   ".to_string()),
+                    };
+                    extra.push(Line::from(vec![
+                        Span::styled(mark, st(LI()).bold()),
+                        Span::styled(no, st(FA())),
+                        Span::styled(l, if on { st(WH()).bold() } else { st(FG()) }),
+                    ]));
+                }
+                continue;
+            }
             let mut sp = vec![Span::styled(if on { "› " } else { "  " }, st(LI()).bold())];
             if c.multi {
                 sp.push(Span::styled(
@@ -249,12 +268,14 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             sp.push(Span::styled(d, st(if on { MU() } else { FA() })));
             extra.push(Line::from(sp));
         }
-        let on = q.sel == c.opts.len();
-        extra.push(Line::from(vec![
-            Span::styled(if on { "› " } else { "  " }, st(LI()).bold()),
-            Span::styled(if c.multi { "    " } else { "   " }, st(FA())),
-            Span::styled("other", if on { st(WH()).bold() } else { st(MU()) }),
-        ]));
+        if q.other {
+            let on = q.sel == c.opts.len();
+            extra.push(Line::from(vec![
+                Span::styled(if on { "› " } else { "  " }, st(LI()).bold()),
+                Span::styled(if c.multi { "    " } else { "   " }, st(FA())),
+                Span::styled("other", if on { st(WH()).bold() } else { st(MU()) }),
+            ]));
+        }
         extra.push(Line::default());
     }
     if let Some(sel) = a.ns {
@@ -841,6 +862,8 @@ mod tests {
             pick: vec![false],
             ans: vec![],
             plan: false,
+            code: false,
+            other: true,
         });
         let v = text(&panels(&a, 40, 24));
         assert!(v.iter().any(|l| l.ends_with("END?")), "{v:?}");

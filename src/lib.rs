@@ -604,6 +604,10 @@ pub struct Qa {
     pub ans: Vec<(String, String)>,
     /// Whether this is a plan approval dialog instead of a question set.
     pub plan: bool,
+    /// Whether the question is on the screen of a Code Mode session and gets its answer there.
+    pub code: bool,
+    /// Whether a typed answer is possible besides the options.
+    pub other: bool,
 }
 
 /// One block of the chat.
@@ -1720,6 +1724,7 @@ impl App {
         let cur = &q.qs[q.i];
         let n = cur.opts.len();
         let other = q.sel == n;
+        let last = if q.other { n } else { n - 1 };
         match k.code {
             KeyCode::Esc if !armed => {
                 if !idle {
@@ -1735,7 +1740,7 @@ impl App {
                 q.sel = if k.code == KeyCode::Up {
                     q.sel.saturating_sub(1)
                 } else {
-                    (q.sel + 1).min(n)
+                    (q.sel + 1).min(last)
                 };
                 if let Some(d) = &mut self.dlg {
                     d.2 = true;
@@ -1826,6 +1831,11 @@ impl App {
 
     fn qdone(&mut self, ok: bool) {
         let Some(q) = self.qa.take() else { return };
+        #[cfg(unix)]
+        if q.code {
+            self.cdone(q, ok);
+            return;
+        }
         if ok {
             for (a, b) in &q.ans {
                 self.bs.push(B::Qa(a.clone(), b.clone()));
@@ -6925,6 +6935,8 @@ mod fix_tests {
             pick: vec![false; 4],
             ans: vec![],
             plan: true,
+            code: false,
+            other: true,
         }
     }
 
