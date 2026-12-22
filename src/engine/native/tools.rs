@@ -246,7 +246,7 @@ fn load(p: &str) -> Result<String, Out> {
 }
 
 fn read(a: &Value) -> Out {
-    let p = sv(a, "path");
+    let p = crate::sys::untilde(&sv(a, "path"));
     let t = match load(&p) {
         Ok(t) => t,
         Err(o) => return o,
@@ -270,7 +270,7 @@ fn read(a: &Value) -> Out {
 }
 
 fn write(a: &Value) -> Out {
-    let p = sv(a, "path");
+    let p = crate::sys::untilde(&sv(a, "path"));
     let c = match text(a, "content") {
         Ok(c) => c,
         Err(o) => return o,
@@ -294,7 +294,7 @@ fn write(a: &Value) -> Out {
 }
 
 fn edit(a: &Value) -> Out {
-    let p = sv(a, "path");
+    let p = crate::sys::untilde(&sv(a, "path"));
     let (mut old, mut new) = match (text(a, "old"), text(a, "new")) {
         (Ok(o), Ok(n)) => (o, n),
         (Err(o), _) | (_, Err(o)) => return o,
@@ -419,7 +419,7 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
         }
         out.push_str(&er);
     }
-    let out = crate::engine::claude::strip_pub(&out);
+    let out = middle(crate::engine::claude::strip_pub(&out));
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     let (ok, sum, note) = match st.and_then(|s| s.code()) {
         Some(0) => (
@@ -441,7 +441,7 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     };
     Out {
         body: tail(&ls),
-        text: cap(format!("{out}{note}")),
+        text: format!("{out}{note}"),
         ok,
         sum,
     }
@@ -450,10 +450,12 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
 /// How long `bash` waits for the last output once the shell has ended.
 const GRACE: Duration = Duration::from_secs(1);
 
-/// The output of a command as far as it was read.
+/// The output of a command as far as it was read: its start and its end, where the errors of a
+/// build usually are.
 #[derive(Default)]
 struct Kept {
     bytes: Vec<u8>,
+    end: std::collections::VecDeque<u8>,
     cut: bool,
     err: Option<std::io::Error>,
 }
@@ -461,10 +463,12 @@ struct Kept {
 impl Kept {
     /// The output as text. Bytes that are not UTF-8 are replaced, the rest stays.
     fn text(&self) -> String {
-        let mut s = String::from_utf8_lossy(&self.bytes).into_owned();
+        let mut all = self.bytes.clone();
         if self.cut {
-            s.push_str("\n[output cut]");
+            all.extend_from_slice(b"\n[output cut]\n");
         }
+        all.extend(&self.end);
+        let mut s = String::from_utf8_lossy(&all).into_owned();
         if let Some(e) = &self.err {
             s.push_str(&format!("\n[output unreadable: {e}]"));
         }
@@ -472,8 +476,23 @@ impl Kept {
     }
 }
 
-/// Reads `r` to its end but keeps at most `max` bytes in `to`, so a command that prints
-/// without end cannot fill the memory.
+/// `s` as it is, or only its start and end when it is too long for the model.
+fn middle(s: String) -> String {
+    if s.len() <= MAX {
+        return s;
+    }
+    let (mut a, mut b) = (MAX / 2, s.len() - MAX / 2);
+    while !s.is_char_boundary(a) {
+        a -= 1;
+    }
+    while !s.is_char_boundary(b) {
+        b += 1;
+    }
+    format!("{}\n[output cut]\n{}", &s[..a], &s[b..])
+}
+
+/// Reads `r` to its end but keeps only the first and last `max / 2` bytes in `to`, so a command
+/// that prints without end cannot fill the memory.
 fn drain(mut r: impl Read, max: usize, to: &Mutex<Kept>) {
     let mut buf = [0u8; 8192];
     loop {
@@ -482,9 +501,12 @@ fn drain(mut r: impl Read, max: usize, to: &Mutex<Kept>) {
         match n {
             Ok(0) => break,
             Ok(n) => {
-                let room = max.saturating_sub(k.bytes.len());
-                k.bytes.extend_from_slice(&buf[..n.min(room)]);
-                k.cut |= n > room;
+                let head = (max / 2).saturating_sub(k.bytes.len()).min(n);
+                k.bytes.extend_from_slice(&buf[..head]);
+                k.end.extend(&buf[head..n]);
+                let over = k.end.len().saturating_sub(max - max / 2);
+                k.end.drain(..over);
+                k.cut |= over > 0;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
@@ -612,7 +634,11 @@ fn grep(a: &Value) -> Out {
     let pat = sv(a, "pattern");
     let path = {
         let p = sv(a, "path");
-        if p.is_empty() { ".".to_string() } else { p }
+        if p.is_empty() {
+            ".".to_string()
+        } else {
+            crate::sys::untilde(&p)
+        }
     };
     let g = sv(a, "glob");
     let text = if let Some(rg) = crate::sys::which("rg") {
@@ -842,7 +868,8 @@ mod tests {
             k.into_inner().unwrap().text()
         };
         assert_eq!(kept(b"ok \xff done", MAX), "ok \u{fffd} done");
-        assert_eq!(kept(&[b'x'; 100_000], 10), "xxxxxxxxxx\n[output cut]");
+        assert_eq!(kept(&[b'x'; 100_000], 10), "xxxxx\n[output cut]\nxxxxx");
+        assert_eq!(kept(b"0123456789", 10), "0123456789");
     }
 
     #[cfg(unix)]
@@ -869,6 +896,34 @@ mod tests {
     fn a_path_that_looks_like_an_option_stays_a_path() {
         let o = grep(&json!({"pattern": "x", "path": "--version"}));
         assert!(!o.text.contains("ripgrep"), "{}", o.text);
+    }
+
+    #[test]
+    fn a_tilde_path_is_in_the_home_folder() {
+        let name = "~/tilde.txt";
+        let at = PathBuf::from(crate::sys::home()).join("tilde.txt");
+        let o = write(&json!({"path": name, "content": "one\n"}));
+        assert!(o.ok, "{}", o.text);
+        assert!(edit(&json!({"path": name, "old": "one", "new": "two"})).ok);
+        assert!(read(&json!({"path": name})).text.contains("two"));
+        let o = grep(&json!({"pattern": "two", "path": name}));
+        assert!(o.text.contains("two"), "{}", o.text);
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "two\n");
+        assert!(!Path::new(name).exists());
+        std::fs::remove_file(at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_output_of_a_command_keeps_its_end() {
+        let o = bash(
+            &json!({"command": "seq 1 20000; echo THE_END >&2; exit 1"}),
+            &AtomicBool::new(false),
+        );
+        assert!(o.text.starts_with("1\n2\n"));
+        assert!(o.text.contains("[output cut]"));
+        assert!(o.text.contains("THE_END"));
+        assert!(o.text.len() < MAX + 100, "{}", o.text.len());
     }
 
     #[test]

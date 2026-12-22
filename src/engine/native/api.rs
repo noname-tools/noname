@@ -152,6 +152,11 @@ fn part(p: &Value) -> Value {
     }
 }
 
+/// Whether `text` is text of only spaces and line breaks, which Anthropic refuses as a block.
+fn blank(text: &Value) -> bool {
+    text.as_str().is_some_and(|t| t.trim().is_empty())
+}
+
 /// The OpenAI history as Anthropic messages: tool calls become `tool_use` blocks and tool
 /// results go into the next user message.
 fn anthropic(msgs: &[Value]) -> Vec<Value> {
@@ -161,13 +166,14 @@ fn anthropic(msgs: &[Value]) -> Vec<Value> {
             "user" => (
                 "user",
                 match &m["content"] {
-                    Value::Array(a) => a.iter().map(part).collect(),
+                    // an image sent without words has a blank text part
+                    Value::Array(a) => a.iter().filter(|p| !blank(&p["text"])).map(part).collect(),
                     c => vec![json!({"type": "text", "text": c.as_str().unwrap_or("")})],
                 },
             ),
             "assistant" => {
                 let mut b = vec![];
-                if let Some(t) = m["content"].as_str().filter(|t| !t.is_empty()) {
+                if let Some(t) = m["content"].as_str().filter(|t| !t.trim().is_empty()) {
                     b.push(json!({"type": "text", "text": t}));
                 }
                 for c in m["tool_calls"].as_array().into_iter().flatten() {
@@ -573,5 +579,22 @@ mod tests {
         assert_eq!(m[2]["content"][0]["type"], "tool_result");
         assert_eq!(m[2]["content"][2]["source"]["data"], "QUJD");
         assert_eq!(b["tools"][0]["name"], "read");
+    }
+
+    #[test]
+    fn anthropic_gets_no_blank_text_block() {
+        let msgs = [
+            json!({"role": "user", "content": [{"type": "text", "text": ""},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}),
+            json!({"role": "assistant", "content": "\n\n",
+                "tool_calls": [{"id": "t1", "function": {"name": "glob", "arguments": "{}"}}]}),
+        ];
+        let out = anthropic(&msgs);
+        let types: Vec<&str> = out
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap())
+            .map(|c| c["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["image", "tool_use"]);
     }
 }

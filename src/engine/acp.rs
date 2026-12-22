@@ -68,6 +68,8 @@ pub(crate) struct Acp {
     primed: bool,
     /// The chat a new session hears with its first message, kept until one gets it.
     carry: Option<String>,
+    /// Events for the chat that came up while a message was sent.
+    notes: Vec<Ev>,
 }
 
 impl Acp {
@@ -108,6 +110,7 @@ impl Acp {
             env: vec![],
             primed: false,
             carry: None,
+            notes: vec![],
         }
     }
 
@@ -253,7 +256,11 @@ impl Acp {
         let Some(mut blocks) = self.queued.take() else {
             return;
         };
-        if !self.can_img {
+        if !self.can_img && blocks.iter().any(|b| b["type"] == "image") {
+            self.notes.push(Ev::Sys(format!(
+                "{} takes no images, the message went without them",
+                self.name
+            )));
             blocks.retain(|b| b["type"] != "image");
         }
         if let Some(b) = blocks.last_mut() {
@@ -821,11 +828,12 @@ impl Engine for Acp {
     fn poll(&mut self) -> Vec<Ev> {
         let raw: Vec<Value> = match &self.rx {
             Some(r) => r.try_iter().collect(),
-            None => return vec![],
+            None => return std::mem::take(&mut self.notes),
         };
-        let mut v = vec![];
+        let mut v = std::mem::take(&mut self.notes);
         for e in raw {
             v.extend(self.ingest(e));
+            v.append(&mut self.notes);
         }
         v
     }
@@ -1576,5 +1584,31 @@ mod tests {
         );
         let e = Acp::new(r#""my agent" --stdio"#, vec![]);
         assert_eq!(e.cmd, ["my agent", "--stdio"]);
+    }
+
+    #[test]
+    fn an_agent_without_images_says_that_one_was_left_out() {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        e.ingest(json!({"id": 1, "result": {"agentCapabilities": {}}}));
+        e.ingest(json!({"id": 2, "result": {"sessionId": "s"}}));
+        let imgs = [("image/png", vec![1u8, 2, 3])];
+        let p = Prompt {
+            text: "look",
+            imgs: &imgs,
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        e.send(&p).unwrap();
+        let said = e.poll();
+        let prompt = s.sent().pop().unwrap();
+        assert_eq!(prompt["params"]["prompt"].as_array().unwrap().len(), 1);
+        assert!(
+            said.iter()
+                .any(|v| matches!(v, Ev::Sys(t) if t.contains("no images"))),
+        );
     }
 }
