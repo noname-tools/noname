@@ -266,6 +266,17 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_request_is_not_called_denied() {
+        let mut a = asking("ls");
+        if let Some(B::Ask(k)) = a.bs.first_mut() {
+            k.ans = Some('w');
+        }
+        a.ask = None;
+        let s = screen(&mut view(), &mut a, 80, 24).concat();
+        assert!(s.contains("withdrawn") && !s.contains("denied"), "{s}");
+    }
+
+    #[test]
     fn a_long_request_says_what_is_out_of_view_and_scrolls_to_all_of_it() {
         let words: Vec<String> = (100..500).map(|i| format!("word{i}")).collect();
         let mut a = asking(&words.join("_"));

@@ -19,6 +19,8 @@ Some terminals do not tell `shift+enter` apart from `enter`. If `shift+enter` se
 
 Type `/` at the start of the input and a menu of commands shows up. Move with `up` and `down`, press `enter` to run the highlighted command, or `tab` (or `right`) to put it in the input so you can add arguments. While you type a command, the rest of the best match shows as faint text. `tab` or `right` at the end of the line fills it in. See [commands.md](commands.md) for the list.
 
+If the connection breaks in the middle of an answer, Claude Code asks again, and noname replaces the half answer with the whole one. When nothing else comes, the half stays.
+
 When the input is empty, the engine may suggest a next prompt. It shows as faint text in the input box. Press `tab` or `right` to take it, then edit it or press `enter`. Just start typing to ignore it.
 
 ## Stopping and quitting
@@ -91,6 +93,8 @@ On Claude Code the lines under the keys say what `a` allows from then on, and fo
 
 In [Code Mode](extras.md#code-mode) the box has no keys of its own. A [question panel](#questions-from-the-agent) above the input lists the answers instead.
 
+A box says `withdrawn` instead of `allowed` or `denied` when the question was taken back before you answered, for example because it was answered on claude.ai with remote control, or because the agent stopped running.
+
 These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
 
 ### Permission modes
@@ -104,6 +108,8 @@ The permission mode decides how often you are asked. `shift+tab` switches to the
 | plan | The agent only reads and plans. It changes nothing until you approve its plan. Good for thinking a task through first. |
 | auto | Claude Code decides for itself which actions are safe and asks you much less. |
 | bypass | Nothing is asked. The agent can do anything your user account can do. Use it only in a place where mistakes don't matter, like a throwaway container. |
+
+When Claude Code switches the mode itself, for example to plan before a bigger task, noname shows that mode too.
 
 `shift+tab` goes default, accept edits, plan, auto, and back to default. Bypass only joins the cycle when the session started in it, for example with Claude Code's `--dangerously-skip-permissions` flag, or when bypass is your default permission.
 

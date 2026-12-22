@@ -11,7 +11,7 @@ thread_local! {
 
 pub(crate) fn hid(a: &App, i: usize, b: &B) -> bool {
     match b {
-        B::Th(s) => s.trim().is_empty() && a.streaming() != Some(i),
+        B::Th(s) | B::T(s) => s.trim().is_empty() && a.streaming() != Some(i),
         B::Ask(k) => matches!(k.ans, Some('y') | Some('a')),
         B::Tl(t) => t.nm == "askuserquestion",
         _ => false,
@@ -709,10 +709,11 @@ pub(crate) fn part(
                     ]));
                 }
                 Some(c) => {
-                    let (t, col) = if c == 'n' {
-                        ("denied", RD())
-                    } else {
-                        ("allowed", GR())
+                    let (t, col) = match c {
+                        'n' => ("denied", RD()),
+                        // taken back by the engine, or nobody is left to answer
+                        'w' => ("withdrawn", MU()),
+                        _ => ("allowed", GR()),
                     };
                     let cmd = fit(&askline(&k.cmd), w.saturating_sub(11 + t.len()));
                     v.push(lr(

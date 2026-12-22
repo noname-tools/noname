@@ -3681,28 +3681,14 @@ impl App {
             .rposition(|b| matches!(b, B::U(..)))
             .map(|i| i + 1)
             .unwrap_or(0);
-        let t: Vec<&str> = self.bs[lu..]
-            .iter()
-            .filter_map(|b| {
-                if let B::T(x) = b {
-                    Some(x.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let t: Vec<&str> = self.bs[lu..].iter().filter_map(said).collect();
         let t = if t.is_empty() {
             self.bs
                 .iter()
                 .rev()
-                .find_map(|b| {
-                    if let B::T(x) = b {
-                        Some(x.clone())
-                    } else {
-                        None
-                    }
-                })
+                .find_map(said)
                 .unwrap_or_default()
+                .to_string()
         } else {
             t.join("\n\n")
         };
@@ -5977,6 +5963,14 @@ impl App {
     }
 }
 
+/// The text of a reply. A reply the engine gave up is empty and does not count.
+fn said(b: &B) -> Option<&str> {
+    match b {
+        B::T(x) if !x.trim().is_empty() => Some(x),
+        _ => None,
+    }
+}
+
 /// The user messages and replies in `bs` as a plain transcript, at most the last 40,000
 /// characters, for an engine that starts a new session after a rewind.
 fn kept_text(bs: &[B]) -> String {
@@ -5984,7 +5978,7 @@ fn kept_text(bs: &[B]) -> String {
     for b in bs {
         match b {
             B::U(x, _) => t.push_str(&format!("User: {x}\n\n")),
-            B::T(x) => t.push_str(&format!("Assistant: {x}\n\n")),
+            B::T(x) if !x.trim().is_empty() => t.push_str(&format!("Assistant: {x}\n\n")),
             _ => {}
         }
     }

@@ -40,7 +40,7 @@
         Ask {
             cmd: "bash  rm x",
             ans: Some(
-                'n',
+                'w',
             ),
             grant: [
                 "only this one, Claude has no rule for it",

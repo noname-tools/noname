@@ -28,6 +28,13 @@ pub(crate) struct Lv {
     sm: HashMap<String, String>,
     /// Counts assistant messages, so stream block keys of one message never meet another's.
     g: u64,
+    /// The id of the last message whose text is in the chat from its stream, or in Code Mode from
+    /// its transcript line. Any other answer has its only copy in the `assistant` event.
+    streamed: String,
+    /// The blocks of the message that streams: index, chat key and whether it is a tool call.
+    blocks: Vec<(u64, String, bool)>,
+    /// Keys of reply and thinking blocks claude gave up, emptied once their replacement is here.
+    stale: Vec<String>,
     areq: Option<(String, Value, Value)>,
     pq: VecDeque<Value>,
     dead: bool,
@@ -2052,6 +2059,8 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
             return Ok(match ev["type"].as_str().unwrap_or("") {
                 "message_start" => {
                     l.g += 1;
+                    l.streamed = sv(&ev["message"], "id");
+                    l.blocks.clear();
                     vec![Ev::Stream { start: true }]
                 }
                 "content_block_start" => {
@@ -2071,9 +2080,18 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                         }),
                         _ => None,
                     };
-                    std::iter::once(Ev::Stream { start: false })
-                        .chain(open)
-                        .collect()
+                    let tool = cb["type"] == "tool_use";
+                    let mut v = vec![Ev::Stream { start: false }];
+                    match &open {
+                        Some(Ev::Open { key, .. }) => l.blocks.push((idx, key.clone(), tool)),
+                        Some(Ev::Put { key, .. }) => {
+                            l.blocks.push((idx, key.clone(), tool));
+                            v.extend(retract(l));
+                        }
+                        _ => {}
+                    }
+                    v.extend(open);
+                    v
                 }
                 "content_block_delta" => {
                     let d = &ev["delta"];
@@ -2083,6 +2101,9 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                         _ => String::new(),
                     };
                     let mut v = vec![Ev::Stream { start: false }];
+                    if d["type"] == "text_delta" && !text.is_empty() {
+                        v.extend(retract(l));
+                    }
                     if !text.is_empty() {
                         v.push(Ev::Append {
                             key: key(l.g),
@@ -2093,6 +2114,34 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 }
                 "content_block_stop" => {
                     vec![Ev::Stream { start: false }, Ev::Close { key: key(l.g) }]
+                }
+                // claude stopped reading this message: the blocks from this index on are not
+                // part of the conversation. A retry may follow, or nothing after esc
+                "message_stop" if e["abandoned_blocks"].is_object() => {
+                    let from = e["abandoned_blocks"]["from_block_index"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    let mut v = vec![Ev::Stream { start: false }];
+                    for (i, key, tool) in std::mem::take(&mut l.blocks) {
+                        if i < from {
+                            continue;
+                        }
+                        if tool {
+                            v.push(Ev::Fill {
+                                key,
+                                f: Box::new(|t, now| {
+                                    if t.st == St::Run {
+                                        (t.st, t.t1, t.sum) = (St::Err, now, "not run".into());
+                                    }
+                                }),
+                            });
+                        } else {
+                            // it may break off before its own end
+                            v.push(Ev::Close { key: key.clone() });
+                            l.stale.push(key);
+                        }
+                    }
+                    v
                 }
                 _ => vec![Ev::Stream { start: false }],
             });
@@ -2107,14 +2156,47 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 }
                 v.push(Ev::Model(mnm(&m)));
             }
-            for c in e["message"]["content"].as_array().into_iter().flatten() {
+            // claude asks again without streaming when a stream fails, under a new id. Transcript
+            // lines have a session_id too, `csev` names those it has put on screen itself
+            let id = sv(&e["message"], "id");
+            let unseen = e.get("session_id").is_some()
+                && !m.is_empty()
+                && m != "<synthetic>"
+                && !id.is_empty()
+                && id != l.streamed;
+            if unseen
+                && e["message"]["content"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|c| c["type"] == "tool_use" || !sv(c, "text").trim().is_empty())
+                })
+            {
+                v.extend(retract(l));
+            }
+            for (i, c) in e["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 if c["type"] == "tool_use" {
                     v.extend(tool_use(c));
+                } else if unseen && c["type"] == "text" && !sv(c, "text").trim().is_empty() {
+                    v.push(Ev::Reply(sv(c, "text").trim_start().to_string()));
+                } else if unseen && c["type"] == "thinking" && !sv(c, "thinking").trim().is_empty()
+                {
+                    l.g += 1;
+                    v.push(Ev::Msg {
+                        key: format!("m{}b{i}", l.g),
+                        think: true,
+                        text: sv(c, "thinking").trim().to_string(),
+                    });
                 }
             }
             return Ok(v);
         }
         ("result", _) => {
+            // nothing replaced them, so what was on screen stays
+            l.stale.clear();
             l.ctrl("get", json!({"subtype": "get_settings"}));
             let cut = l.int.take().is_some();
             let tot = e["total_cost_usd"].as_f64().unwrap_or(0.0);
@@ -2170,6 +2252,13 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
         _ => return Err(e),
     };
     Ok(vec![ev])
+}
+
+/// The event that empties the blocks claude gave up, now that what replaces them has arrived.
+fn retract(l: &mut Lv) -> Option<Ev> {
+    (!l.stale.is_empty()).then(|| Ev::Retract {
+        keys: std::mem::take(&mut l.stale),
+    })
 }
 
 fn mk(name: &str, i: &Value) -> Tool {
@@ -2726,6 +2815,9 @@ impl App {
             rid: 0,
             sm: HashMap::new(),
             g: 0,
+            streamed: String::new(),
+            blocks: vec![],
+            stale: vec![],
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -3597,11 +3689,14 @@ impl App {
         l.ld = l.sid.clone();
         l.dead = false;
         l.areq = None;
+        l.stale.clear();
         l.pq.clear();
         l.pm.clear();
         l.rwp = None;
         self.lgone("stopped: claude was restarted");
-        self.ask = None;
+        if let Some(B::Ask(a)) = self.ask.take().and_then(|i| self.bs.get_mut(i)) {
+            a.ans = Some('w');
+        }
         self.qa = None;
         self.sb = None;
         self.cinfo = Value::Null;
@@ -3759,6 +3854,10 @@ impl App {
                         }
                     }
                 }
+                // the text is on screen now, `translate` must not add it again
+                if let Some(l) = cl(&mut self.en) {
+                    l.streamed = sv(&v["message"], "id");
+                }
                 self.ev(v);
             }
             crate::cm::Se::Said(u, t) => {
@@ -3894,7 +3993,7 @@ impl App {
             return;
         }
         if let Some(a) = self.bs.iter_mut().rev().find_map(waits) {
-            a.ans = Some('n');
+            a.ans = Some('w');
         }
         self.bs.push(B::Sys("question withdrawn".into()));
     }
@@ -4071,7 +4170,7 @@ impl App {
             if let Some(i) = self.ask.take()
                 && let Some(B::Ask(a)) = self.bs.get_mut(i)
             {
-                a.ans = Some('n');
+                a.ans = Some('w');
             }
         }
         if self.qa.as_ref().is_some_and(|q| q.id == id) {
@@ -4320,6 +4419,24 @@ impl App {
                 let pm = sv(&e, "permissionMode");
                 if let Some(i) = PM.iter().position(|x| *x == pm) {
                     self.mode = i;
+                }
+            }
+            // claude switches the mode itself, to plan for one. While a switch of ours has no
+            // answer yet, the line may still name the mode before it
+            "system" if e["subtype"] == "status" => {
+                let pm = sv(&e, "permissionMode");
+                let byp = self.bypok();
+                if let Some(i) = PM.iter().position(|x| *x == pm)
+                    && i != self.mode
+                    && let Some(l) = cl(&mut self.en)
+                    && l.pm.is_empty()
+                {
+                    if byp {
+                        BYP.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    l.args = with_mode(&l.args, PM[i]);
+                    self.mode = i;
+                    self.tm = self.t.max(1);
                 }
             }
             "assistant" if e["local_command_outcome"]["kind"] == "unavailable_headless" => {
@@ -4727,7 +4844,7 @@ impl App {
                 if let Some(i) = self.ask.take()
                     && let Some(B::Ask(a)) = self.bs.get_mut(i)
                 {
-                    a.ans = Some('n');
+                    a.ans = Some('w');
                 }
                 self.qa = None;
                 self.sb = None;
@@ -5008,6 +5125,9 @@ impl App {
             rid: 0,
             sm: HashMap::new(),
             g: 0,
+            streamed: String::new(),
+            blocks: vec![],
+            stale: vec![],
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -5620,6 +5740,9 @@ mod queue_tests {
             rid: 0,
             sm: HashMap::new(),
             g: 0,
+            streamed: String::new(),
+            blocks: vec![],
+            stale: vec![],
             areq: None,
             pq: VecDeque::new(),
             dead: false,
@@ -6963,6 +7086,13 @@ mod queue_tests {
         a.csev(crate::cm::Se::Gone);
         assert!(a.qa.is_none());
         assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t == "question withdrawn"));
+        // the box of a command that was still open is not marked as refused
+        a.csev(crate::cm::Se::Ask(menu("rm z", &yes, None, false)));
+        a.csev(crate::cm::Se::Gone);
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Ask(k) if k.ans == Some('w') && k.cmd == "rm z"))
+        );
     }
 
     #[test]
@@ -7177,6 +7307,195 @@ mod queue_tests {
         assert_eq!(
             resp(&v),
             vec![("d".into(), "deny".into()), ("b".into(), "deny".into())]
+        );
+    }
+
+    #[test]
+    fn an_answer_that_was_not_streamed_is_shown_once() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "Bash"}})));
+        a.ev(whole(
+            "msg_1",
+            json!({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}),
+        ));
+        a.ev(json!({"type": "user", "session_id": "s", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a"}]}}));
+        // the stream of the next call failed, claude asks again without streaming
+        a.ev(whole(
+            "msg_2",
+            json!({"type": "thinking", "thinking": "hmm"}),
+        ));
+        a.ev(whole(
+            "msg_2",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        ));
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "THE ANSWER", "session_id": "s"}));
+        assert_eq!(said(&a), ["hmm", "THE ANSWER"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_broken_stream_leaves_only_the_whole_answer() {
+        // the lines of Claude Code 2.1.355 with an API that closes the connection
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        for id in ["msg_1", "msg_2"] {
+            half(&mut a, id, 0);
+            a.ev(json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 573, "error": "unknown", "session_id": "s"}));
+            assert_eq!(said(&a), ["half of the"], "{:?}", a.bs);
+        }
+        a.ev(whole(
+            "msg_3",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        ));
+        a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": "THE ANSWER", "session_id": "s"}));
+        assert_eq!(said(&a), ["THE ANSWER"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_retry_that_streams_replaces_only_what_claude_gave_up() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}})));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "kept"}})));
+        a.ev(streamed(
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "half"}})));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "Bash"}})));
+        a.ev(abandon(1));
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Tl(t) if t.st == St::Err && t.sum == "not run")),
+            "{:?}",
+            a.bs
+        );
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_2"}}),
+        ));
+        a.ev(streamed(
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "all of it"}})));
+        assert_eq!(said(&a), ["kept", "all of it"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_block_that_breaks_off_without_an_end_is_not_open_anymore() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half"}})));
+        assert!(a.streaming().is_some());
+        a.ev(abandon(0));
+        assert!(a.streaming().is_none());
+        a.ev(whole(
+            "msg_2",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        ));
+        assert_eq!(said(&a), ["THE ANSWER"], "{:?}", a.bs);
+        // what was given up is not in the text for a new session either
+        assert_eq!(crate::kept_text(&a.bs), "Assistant: THE ANSWER");
+    }
+
+    #[test]
+    fn a_broken_stream_that_nothing_replaces_stays() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        half(&mut a, "msg_1", 0);
+        a.ev(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "s"}));
+        // the next turn must not take it away either
+        half(&mut a, "msg_2", 1);
+        assert_eq!(said(&a), ["half of the", "half of the"], "{:?}", a.bs);
+    }
+
+    /// Message `id` streams half a reply, then claude gives up the blocks from index `from` on.
+    fn half(a: &mut App, id: &str, from: u64) {
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": id}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half of the"}})));
+        a.ev(streamed(json!({"type": "content_block_stop", "index": 0})));
+        a.ev(abandon(from));
+    }
+
+    /// The `message_stop` claude makes itself when it stops reading a message.
+    fn abandon(from: u64) -> Value {
+        let mut v = streamed(json!({"type": "message_stop"}));
+        v["abandoned_blocks"] = json!({"from_block_index": from});
+        v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_code_mode_answer_is_shown_once() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.csev(crate::cm::Se::Ev(whole(
+            "msg_1",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        )));
+        assert_eq!(said(&a), ["THE ANSWER"], "{:?}", a.bs);
+    }
+
+    /// A `stream_event` line as claude writes it.
+    fn streamed(v: Value) -> Value {
+        json!({"type": "stream_event", "event": v, "session_id": "s"})
+    }
+
+    /// An `assistant` line of message `id` with one block.
+    fn whole(id: &str, block: Value) -> Value {
+        json!({"type": "assistant", "session_id": "s", "message": {"id": id, "model": "claude-opus-5-6", "content": [block]}})
+    }
+
+    /// The replies and thoughts in the chat.
+    fn said(a: &App) -> Vec<&str> {
+        a.bs.iter()
+            .filter_map(|b| match b {
+                B::T(t) | B::Th(t) if !t.is_empty() => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_withdrawn_permission_question_is_not_called_denied() {
+        let (mut a, _c) = fake();
+        a.ev(perm("a"));
+        // answered elsewhere, so claude takes the question back
+        a.ev(json!({"type": "control_cancel_request", "request_id": "a"}));
+        assert!(a.ask.is_none());
+        assert!(
+            matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('w')),
+            "{:?}",
+            a.bs
+        );
+    }
+
+    #[test]
+    fn a_mode_claude_changes_itself_is_shown_and_kept() {
+        let (mut a, _c) = fake();
+        a.mode = 4;
+        a.ev(json!({"type": "system", "subtype": "status", "status": null, "permissionMode": "plan", "session_id": "s"}));
+        assert_eq!(a.mode, 2);
+        let args = cl(&mut a.en).map(|l| l.args.clone()).unwrap_or_default();
+        assert!(
+            args.windows(2).any(|w| w == ["--permission-mode", "plan"]),
+            "{args:?}"
         );
     }
 
