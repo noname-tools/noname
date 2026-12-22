@@ -153,7 +153,7 @@ mod tests {
             let s = format!(
                 "| Modell | Preis |\n|---|---|\n| [Rails (UNIRAILS1UB)]({u}) | 30 |\n| {v} | x |"
             );
-            let bl = noname::md(&s, w, &mdt());
+            let (bl, lk) = noname::mdl(&s, w, &mdt());
             let txt: String = bl
                 .iter()
                 .flat_map(|l| l.spans.iter().map(|x| x.content.to_string()))
@@ -162,19 +162,18 @@ mod tests {
                 !txt.contains("digitec") && !txt.contains("]("),
                 "w={w} {txt}"
             );
+            assert!(lk.iter().any(|x| x.3 == u), "w={w} {lk:?}");
             let l = links(&bl, 0, bl.len(), w);
-            assert!(l.iter().any(|x| x.3 == u), "w={w} {l:?}");
             let n = l.iter().filter(|x| x.3 == v).count();
             assert!(n >= if w < 80 { 2 } else { 1 }, "w={w} {l:?}");
-            assert!(l.iter().all(|x| x.3 == u || x.3 == v), "w={w} {l:?}");
-            assert!(l.iter().any(|x| x.3 == v), "w={w} {l:?}");
+            assert!(l.iter().all(|x| x.3 == v), "w={w} {l:?}");
         }
     }
 
     #[test]
     fn markdown_link_shows_label_only() {
         let u = "https://www.digitec.ch/de/s1/product/startech-2he-16688428";
-        let bl = noname::md(
+        let (bl, l) = noname::mdl(
             &format!(
                 "see [StarTech 2HE Rack-Schienen fuer den Serverschrank im Keller]({u}) and `[x](y)` here"
             ),
@@ -187,7 +186,6 @@ mod tests {
             .collect();
         assert!(txt.iter().all(|t| !t.contains("digitec")), "{txt:?}");
         assert!(txt.iter().any(|t| t.contains("[x](y)")), "{txt:?}");
-        let l = links(&bl, 0, bl.len(), 30);
         let p: Vec<_> = l.iter().filter(|x| x.3 == u).collect();
         assert!(p.len() >= 2, "{l:?} {txt:?}");
         let mut rows: Vec<usize> = p.iter().map(|x| x.0).collect();

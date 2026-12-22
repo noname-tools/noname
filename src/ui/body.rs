@@ -284,7 +284,11 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
             }
             B::T(s) => {
                 let on = a.streaming() == Some(i);
-                for l in md(s, w - 2, if on { &live } else { &m }) {
+                let (ls, lk) = mdl(s, w - 2, if on { &live } else { &m });
+                for (j, xa, xb, u) in lk {
+                    link(v.len() + j, 2 + xa as usize, (xb - xa) as usize, &u);
+                }
+                for l in ls {
                     let mut sp = vec![pad(2)];
                     sp.extend(l.spans);
                     v.push(Line::from(sp));

@@ -1,4 +1,4 @@
-//! Clickable web links, markdown link labels and file paths in the rendered chat lines.
+//! Clickable web links and file paths in the rendered chat lines.
 
 use crate::*;
 
@@ -100,73 +100,6 @@ pub(crate) fn cut(l: &Line, x0: usize, x1: Option<usize>) -> Line<'static> {
     Line::from(v)
 }
 
-/// Markdown link labels in lines a..b (drawn underlined, see `link_target`), as
-/// (line, start column, end column, target) pieces; a label wrapped over lines is joined.
-pub(crate) fn labels(bl: &[Line], a: usize, b: usize) -> Vec<(usize, u16, u16, String)> {
-    // runs of underlined text per line: (line, start, end, text, last content of the line)
-    let mut rs: Vec<(usize, usize, usize, String, bool)> = vec![];
-    for (k, l) in bl.iter().enumerate().take(b).skip(a) {
-        let mut x = 0;
-        let mut cur: Option<(usize, usize, String)> = None;
-        let mut end = 0;
-        for sp in &l.spans {
-            let ul = sp.style.add_modifier.contains(Modifier::UNDERLINED);
-            for c in sp.content.chars() {
-                let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                if ul {
-                    let r = cur.get_or_insert((x, x, String::new()));
-                    r.1 = x + cw;
-                    r.2.push(c);
-                } else if let Some((s, e, t)) = cur.take() {
-                    rs.push((k, s, e, t, false));
-                }
-                if !c.is_whitespace() {
-                    end = x + cw;
-                }
-                x += cw;
-            }
-        }
-        if let Some((s, e, t)) = cur.take() {
-            rs.push((k, s, e, t, false));
-        }
-        if let Some(r) = rs.last_mut().filter(|r| r.0 == k && r.2 >= end) {
-            r.4 = true;
-        }
-    }
-    let mut o = vec![];
-    let mut i = 0;
-    while i < rs.len() {
-        let mut j = i + 1;
-        while j < rs.len()
-            && rs[j - 1].4
-            && rs[j].0 == rs[j - 1].0 + 1
-            && cols(&bl[rs[j].0])
-                .iter()
-                .find(|c| !c.1.is_whitespace())
-                .is_some_and(|c| c.0 == rs[j].1)
-        {
-            j += 1;
-        }
-        let all: String = rs[i..j]
-            .iter()
-            .map(|r| r.3.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if let Some(u) = noname::link_target(&all) {
-            for r in &rs[i..j] {
-                o.push((r.0, r.1 as u16, r.2 as u16, u.clone()));
-            }
-            i = j;
-        } else {
-            if let Some(u) = noname::link_target(&rs[i].3) {
-                o.push((rs[i].0, rs[i].1 as u16, rs[i].2 as u16, u));
-            }
-            i += 1;
-        }
-    }
-    o
-}
-
 /// Columns of the ` │ ` cell separators in a table line (none for other lines).
 pub(crate) fn seps(l: &Line) -> Vec<usize> {
     let c = cols(l);
@@ -178,12 +111,6 @@ pub(crate) fn seps(l: &Line) -> Vec<usize> {
 
 /// Web links and paths in lines a..b that are not table rows.
 pub(crate) fn plain(bl: &[Line], a: usize, b: usize, w: usize) -> Vec<(usize, u16, u16, String)> {
-    let mut o = labels(bl, a, b);
-    o.extend(plain2(bl, a, b, w));
-    o
-}
-
-pub(crate) fn plain2(bl: &[Line], a: usize, b: usize, w: usize) -> Vec<(usize, u16, u16, String)> {
     // (line, column, char, width); a '\n' with line usize::MAX separates lines that are not joined
     let mut cs: Vec<(usize, usize, char, usize)> = vec![];
     let mut from = 0;

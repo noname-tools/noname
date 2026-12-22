@@ -67,32 +67,6 @@ fn mdlink(cs: &[char], i: usize) -> Option<(String, String, usize)> {
     Some((lb.replace('`', ""), u, k + 1))
 }
 
-static LINKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn lkey(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn note_link(lb: &str, u: &str) {
-    MD_NOTED.with(|n| {
-        if let Some(v) = n.borrow_mut().as_mut() {
-            v.push((lb.to_string(), u.to_string()));
-        }
-    });
-    if let Ok(mut m) = LINKS.lock() {
-        if m.len() > 4096 {
-            m.clear();
-        }
-        m.insert(lkey(lb), u.to_string());
-    }
-}
-
-/// The target of a markdown link drawn as its label alone (underlined), found by the label text.
-pub fn link_target(label: &str) -> Option<String> {
-    LINKS.lock().ok()?.get(&lkey(label)).cloned()
-}
-
 /// Where the bold text that the `**` at cs[i] opens ends: the index of the closing `**`, or the
 /// end of the line when it is `live`. As in CommonMark the stars have to touch the text they
 /// enclose, so `**kwargs` keeps them. A power like `2**10` opens nothing either.
@@ -119,7 +93,9 @@ fn bold_end(cs: &[char], i: usize, live: bool) -> Option<usize> {
     live.then_some(cs.len())
 }
 
-fn inl(s: &str, base: Style, m: &Md, live: bool) -> Vec<(String, Style)> {
+/// Splits `s` into styled parts. A link is its label alone, underlined, with its index in `us` as
+/// the underline colour: so it survives the wrapping, and `md_uncached` turns it into a link.
+fn inl(s: &str, base: Style, m: &Md, live: bool, us: &mut Vec<String>) -> Vec<(String, Style)> {
     let mut v = vec![];
     let mut cur = String::new();
     let mut code = false;
@@ -148,8 +124,9 @@ fn inl(s: &str, base: Style, m: &Md, live: bool) -> Vec<(String, Style)> {
             && let Some((lb, u, e)) = mdlink(&cs, i)
         {
             v.push((std::mem::take(&mut cur), sty(code, bold)));
-            note_link(&lb, &u);
-            v.push((lb, sty(false, bold).add_modifier(Modifier::UNDERLINED)));
+            let id = Color::from_u32(us.len() as u32);
+            us.push(u);
+            v.push((lb, sty(false, bold).underlined().underline_color(id)));
             i = e;
             continue;
         }
@@ -309,7 +286,7 @@ fn cells(r: &str) -> Vec<String> {
     v
 }
 
-fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
+fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>, us: &mut Vec<String>) {
     let issep =
         |r: &str| r.trim().chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && r.contains('-');
     let al: Vec<bool> = rows
@@ -347,6 +324,7 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
                         },
                         m,
                         /* live = */ false,
+                        us,
                     )
                 })
                 .collect()
@@ -470,8 +448,9 @@ fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     }
 }
 
-/// Rendered markdown kept between frames: the lines and the links noted while rendering them.
-type MdOut = (Vec<Line<'static>>, Vec<(String, String)>);
+/// Rendered markdown: the lines, and the links drawn as their label alone as (line, start column,
+/// end column, target) pieces, one for each line a label runs over.
+pub type MdOut = (Vec<Line<'static>>, Vec<(usize, u16, u16, String)>);
 
 /// Entries in each generation of the markdown cache; the cache holds at most two.
 const MD_CAP: usize = 4096;
@@ -482,14 +461,16 @@ thread_local! {
     /// full it becomes the old one, so whatever the last frames drew stays cached.
     static MD_CACHE: std::cell::RefCell<[std::collections::HashMap<u64, MdOut>; 2]> =
         std::cell::RefCell::new(Default::default());
-    /// Links noted by `note_link` while `md` renders uncached text, so a later hit can note them again.
-    static MD_NOTED: std::cell::RefCell<Option<Vec<(String, String)>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
-/// Renders markdown text `s` into lines for width `w`. The chat redraws every message on each
-/// frame, so results are cached; a hit notes the message's links again for `link_target`.
+/// Renders markdown text `s` into lines for width `w`.
 pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
+    mdl(s, w, m).0
+}
+
+/// Like `md`, with the links in the lines. The chat redraws every message on each frame, so
+/// results are cached.
+pub fn mdl(s: &str, w: usize, m: &Md) -> MdOut {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (s, w, m).hash(&mut h);
@@ -503,31 +484,25 @@ pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
         c[0].insert(k, e.clone());
         Some(e)
     });
-    if let Some((ls, lk)) = hit {
-        if let Ok(mut map) = LINKS.lock() {
-            for (lb, u) in lk {
-                map.insert(lkey(&lb), u);
-            }
-        }
-        return ls;
+    if let Some(e) = hit {
+        return e;
     }
-    MD_NOTED.with(|n| *n.borrow_mut() = Some(vec![]));
-    let ls = md_uncached(s, w, m);
-    let lk = MD_NOTED.with(|n| n.borrow_mut().take()).unwrap_or_default();
+    let e = md_uncached(s, w, m);
     MD_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c[0].len() >= MD_CAP {
             c[1] = std::mem::take(&mut c[0]);
         }
-        c[0].insert(k, (ls.clone(), lk));
+        c[0].insert(k, e.clone());
     });
-    ls
+    e
 }
 
-fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
+fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
     // a tab has no width of its own and would vanish from the screen
     let s = &s.replace('\t', "    ");
     let mut o = vec![];
+    let mut us = vec![];
     // backticks of the fence that opened the code block, 0 outside of one
     let mut inf = 0;
     let mut tb: Vec<&str> = vec![];
@@ -539,7 +514,7 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
             continue;
         }
         if !tb.is_empty() {
-            tbl(&tb, w, m, &mut o);
+            tbl(&tb, w, m, &mut o, &mut us);
             tb.clear();
         }
         let n = t.len() - t.trim_start_matches('`').len();
@@ -564,7 +539,7 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
         let pw = pre.width();
         let ind = " ".repeat(pw);
         let live = m.live && it.peek().is_none();
-        for (i, l) in wsegs(&inl(body, m.t, m, live), w.saturating_sub(pw))
+        for (i, l) in wsegs(&inl(body, m.t, m, live, &mut us), w.saturating_sub(pw))
             .into_iter()
             .enumerate()
         {
@@ -577,7 +552,7 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
         }
     }
     if !tb.is_empty() {
-        tbl(&tb, w, m, &mut o);
+        tbl(&tb, w, m, &mut o, &mut us);
     }
     let mut r: Vec<Line<'static>> = vec![];
     for l in o {
@@ -596,7 +571,33 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
     {
         r.pop();
     }
-    r
+    let lk = take_links(&mut r, &us);
+    (r, lk)
+}
+
+/// Finds the parts `inl` marked as links in `ls`, takes the marks away and returns the pieces.
+fn take_links(ls: &mut [Line], us: &[String]) -> Vec<(usize, u16, u16, String)> {
+    let mut o: Vec<(usize, u16, u16, String)> = vec![];
+    for (i, l) in ls.iter_mut().enumerate() {
+        let mut x = 0;
+        // the link that ends at column x
+        let mut open = None;
+        for sp in &mut l.spans {
+            let e = x + sp.content.width() as u16;
+            let id = sp.style.underline_color.take();
+            if let Some(Color::Rgb(r, g, b)) = id
+                && let Some(u) = us.get(u32::from_be_bytes([0, r, g, b]) as usize)
+            {
+                match o.last_mut().filter(|_| open == id) {
+                    Some(p) => p.2 = e,
+                    None => o.push((i, x, e, u.clone())),
+                }
+            }
+            open = id;
+            x = e;
+        }
+    }
+    o
 }
 
 #[cfg(test)]
@@ -777,25 +778,39 @@ mod tests {
 
     #[test]
     fn cached_markdown_matches_a_fresh_render() {
-        let s = "a **b** `c`\n\n```rust\nfn x() {}\n```\n\n| k | v |\n|---|---|\n| 1 | 2 |";
+        let s = "a **b** `c` [d](https://e.example)\n\n```rust\nfn x() {}\n```\n\n| k | v |\n|---|---|\n| 1 | 2 |";
         let fresh = md_uncached(s, 30, &mdt());
-        assert_eq!(md(s, 30, &mdt()), fresh);
-        assert_eq!(md(s, 30, &mdt()), fresh);
-        assert_ne!(md(s, 12, &mdt()), fresh);
+        assert_eq!(mdl(s, 30, &mdt()), fresh);
+        assert_eq!(mdl(s, 30, &mdt()), fresh);
+        assert_ne!(mdl(s, 12, &mdt()), fresh);
     }
 
     #[test]
-    fn a_cache_hit_notes_the_links_again() {
-        let s = "see [the cache doc](https://example.com/md-cache-test)";
-        md(s, 60, &mdt());
-        LINKS
-            .lock()
-            .expect("the links map is not poisoned")
-            .remove(&lkey("the cache doc"));
-        md(s, 60, &mdt());
-        assert_eq!(
-            link_target("the cache doc").as_deref(),
-            Some("https://example.com/md-cache-test")
-        );
+    fn links_with_the_same_label_keep_their_own_targets() {
+        let s =
+            "[here](u1) and **[here](u2)**\n\n| a | b |\n|---|---|\n| [one two](u3) | [here](u4) |";
+        // the second time from the cache
+        for _ in 0..2 {
+            let (ls, lk) = mdl(s, 16, &mdt());
+            let v: Vec<(usize, String, &str)> = lk
+                .iter()
+                .map(|(i, a, b, u)| {
+                    let t = text(&ls[*i]).chars().take(*b as usize).collect::<String>();
+                    (*i, t.chars().skip(*a as usize).collect(), u.as_str())
+                })
+                .collect();
+            let want = [
+                (0, "here", "u1"),
+                (0, "here", "u2"),
+                (4, "one two", "u3"),
+                (4, "here", "u4"),
+            ];
+            assert_eq!(v, want.map(|(i, t, u)| (i, t.to_string(), u)));
+            let mark = |l: &Line| l.spans.iter().any(|x| x.style.underline_color.is_some());
+            assert!(!ls.iter().any(mark));
+        }
+        // a label that wraps opens whole on every line
+        let (_, lk) = mdl("[one two three](u)", 8, &mdt());
+        assert_eq!(lk, [(0, 0, 7, "u".into()), (1, 0, 5, "u".into())]);
     }
 }

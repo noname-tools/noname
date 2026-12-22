@@ -265,6 +265,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_same_label_opens_the_link_of_its_own_message() {
+        let mut a = App::new();
+        a.bs = vec![
+            B::T("first [here](https://one.example/a)".into()),
+            B::T("second [here](https://two.example/b)".into()),
+        ];
+        let s = screen(&mut view(), &mut a, 80, 30);
+        let lk = a.links.borrow();
+        for (word, u) in [("first", "one.example/a"), ("second", "two.example/b")] {
+            let y = s.iter().position(|l| l.contains(word)).unwrap_or(0) as u16;
+            let at: Vec<&str> = lk.iter().filter(|x| x.0 == y).map(|x| &*x.3).collect();
+            assert_eq!(at, [format!("https://{u}")], "{s:?}");
+        }
+    }
+
     fn lines(n: usize) -> Vec<B> {
         (0..n).map(|i| B::Sys(format!("line {i}"))).collect()
     }
