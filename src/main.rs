@@ -271,6 +271,8 @@ mod tests {
             pick: vec![false; 2],
             ans: vec![],
             plan: true,
+            code: false,
+            other: true,
         };
         for inp in ["/cl", "@sr"] {
             let mut a = App::new();

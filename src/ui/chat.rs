@@ -55,7 +55,7 @@ impl V1 {
         f.render_widget(Paragraph::new(ls), g.col(seen.y0, g.bh - pad_top));
         let buf = f.buffer_mut();
         for (y, xa, xb) in ul {
-            for x in xa..xb {
+            for x in xa..xb.min(g.x0 + g.w as u16) {
                 if let Some(c) = buf.cell_mut((x, y)) {
                     c.set_style(c.style().add_modifier(Modifier::UNDERLINED));
                 }
@@ -150,12 +150,19 @@ fn set_links(
         let Some(y) = seen.row(i) else {
             continue;
         };
-        if !lk
+        match lk
             .iter()
-            .any(|x| x.0 == y && x.1 < x0 + xb && x0 + xa < x.2)
+            .find(|x| x.0 == y && x.1 < x0 + xb && x0 + xa < x.2)
         {
-            lk.push((y, x0 + xa, x0 + xb, u));
-            ul.push((y, x0 + xa, x0 + xb));
+            // the visible start of a link that the edge cuts
+            Some(x) if u.strip_suffix('~').is_some_and(|u| x.3.starts_with(u)) => {
+                ul.push((y, x.1, x.2))
+            }
+            Some(_) => {}
+            None => {
+                lk.push((y, x0 + xa, x0 + xb, u));
+                ul.push((y, x0 + xa, x0 + xb));
+            }
         }
     }
     ul

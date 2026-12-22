@@ -89,6 +89,8 @@ Before the agent does something that changes your machine, like editing a file o
 
 On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
 
+In [Code Mode](extras.md#code-mode) the box has no keys of its own. A [question panel](#questions-from-the-agent) above the input lists the answers instead.
+
 These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
 
 ### Permission modes

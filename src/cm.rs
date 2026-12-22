@@ -223,6 +223,8 @@ pub(crate) struct Run {
 const LIM: Duration = Duration::from_secs(100 * 60);
 const IDLE: Duration = Duration::from_secs(10 * 60);
 const HOLD: Duration = Duration::from_secs(2);
+/// How long a question stands still before it counts as drawn.
+const DRAWN: Duration = Duration::from_millis(400);
 
 fn dialog(sc: &str) -> Option<u8> {
     let v: Vec<&str> = sc
@@ -232,13 +234,13 @@ fn dialog(sc: &str) -> Option<u8> {
         .collect();
     let b = &v[v.len().saturating_sub(16)..];
     let esc = b.iter().any(|l| l.to_lowercase().contains("esc to cancel"));
-    let menu = b.iter().any(|l| {
+    let list = b.iter().any(|l| {
         l.strip_prefix('❯').map(str::trim_start).is_some_and(|r| {
             (r.chars().next().is_some_and(|c| c.is_ascii_digit()) && r.contains(". "))
                 || (esc && !r.is_empty())
         })
     });
-    if !menu {
+    if !list {
         return None;
     }
     let has = |p: &str| b.iter().any(|l| l.contains(p));
@@ -252,8 +254,143 @@ fn dialog(sc: &str) -> Option<u8> {
     } else if has("Do you want to") {
         Some(2)
     } else {
-        None
+        // the hint under a menu is the last line, below it there is no prompt box
+        let last = b.last().is_some_and(|l| l.contains("esc to cancel"));
+        (last && menu(sc).is_some()).then_some(2)
     }
+}
+
+/// A question that Claude Code shows on its screen, with the answers to pick from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Menu {
+    /// What it is about, such as the kind of question.
+    pub(crate) head: String,
+    /// The command or change it asks permission for; empty for other questions.
+    pub(crate) what: String,
+    pub(crate) q: String,
+    /// The answers as (label, description).
+    pub(crate) opts: Vec<(String, String)>,
+    /// Which answers are ticked when it takes several.
+    pub(crate) ticks: Option<Vec<bool>>,
+    /// Whether a typed answer is possible too, as the last option.
+    pub(crate) text: bool,
+}
+
+impl Menu {
+    /// The keys that pick the options `picks` and type `text`, in the order Claude Code wants them.
+    fn keys(&self, picks: &[usize], text: &str) -> Vec<String> {
+        let digit = |i: usize| (i + 1).to_string();
+        let mut keys: Vec<String> = match &self.ticks {
+            Some(t) => (0..t.len())
+                .filter(|i| picks.contains(i) != t[*i])
+                .map(digit)
+                .collect(),
+            None => picks.iter().take(1).map(|&i| digit(i)).collect(),
+        };
+        let typed = self.text && !text.is_empty();
+        if typed {
+            keys.push(digit(self.opts.len()));
+            keys.push(format!("\x1b[200~{}\x1b[201~", clean(text)));
+        }
+        if self.ticks.is_some() {
+            keys.push("\t".into());
+        }
+        if typed {
+            keys.push("\r".into());
+        }
+        keys
+    }
+}
+
+/// Whether `l` is a line across the screen, like the one above a question.
+fn border(l: &str) -> bool {
+    let l = l.trim();
+    l.starts_with('╭') || (l.chars().count() > 20 && l.chars().all(|c| matches!(c, '─' | '▔')))
+}
+
+/// The question at the end of screen `sc`, `None` when it has another form.
+fn menu(sc: &str) -> Option<Menu> {
+    let v: Vec<&str> = sc
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let row = |l: &str| l.trim().trim_start_matches('❯').trim_start().to_string();
+    let first = v.iter().rposition(|l| row(l).starts_with("1. "))?;
+    let top = v[..first].iter().rposition(|l| border(l));
+    let mut body: Vec<String> = v[top.map_or(0, |t| t + 1)..first]
+        .iter()
+        .filter(|l| !l.trim().chars().all(|c| c == '╌'))
+        .map(|l| {
+            l.trim_start_matches(' ')
+                .trim_start_matches("\u{2502} ")
+                .to_string()
+        })
+        .collect();
+    if top.is_none() {
+        body.insert(0, "(the start does not fit the screen)".into());
+    }
+    let asks = body.first().and_then(|l| {
+        let h = l.strip_prefix("Ask")?;
+        h.strip_prefix(" · ")
+            .or_else(|| h.starts_with("  ").then_some(""))
+            .map(str::to_string)
+    });
+    let mut opts: Vec<(String, String)> = vec![];
+    for l in &v[first..] {
+        let l = row(l);
+        if l.contains("esc to cancel") {
+            break;
+        }
+        if let Some(o) = l.strip_prefix(&format!("{}. ", opts.len() + 1)) {
+            opts.push((o.trim().to_string(), String::new()));
+        } else if let Some(o) = opts.last_mut() {
+            let to = if asks.is_some() { &mut o.1 } else { &mut o.0 };
+            if !to.is_empty() {
+                to.push(' ');
+            }
+            to.push_str(&l);
+        }
+    }
+    if opts.len() < 2 {
+        return None;
+    }
+    let tick = |l: &str| {
+        let on = l.starts_with("[✔] ");
+        (on || l.starts_with("[ ] ")).then_some(on)
+    };
+    let mut ticks: Option<Vec<bool>> = opts.iter().map(|o| tick(&o.0)).collect();
+    if ticks.is_some() {
+        for o in &mut opts {
+            o.0 = o.0.chars().skip(4).collect();
+        }
+    }
+    let text = asks.is_some()
+        && opts
+            .last()
+            .is_some_and(|o| o.0.starts_with("Type something"));
+    if text {
+        opts.pop();
+        if let Some(t) = &mut ticks {
+            t.pop();
+        }
+    }
+    let (head, what, q) = if let Some(h) = asks {
+        let h = if h.is_empty() { "question".into() } else { h };
+        (h, String::new(), body[1..].join(" "))
+    } else {
+        let at = body.iter().rposition(|l| l.contains("Do you want to"));
+        let (w, q) = body.split_at(at.unwrap_or(0));
+        ("permission".into(), w.join("\n"), q.join(" "))
+    };
+    Some(Menu {
+        head,
+        what,
+        q,
+        opts,
+        ticks,
+        text,
+    })
 }
 
 /// The most bytes of an unfinished transcript line that are kept; a longer line is dropped.
@@ -517,7 +654,12 @@ pub(crate) enum Se {
     Said(String, String),
     Done(Value),
     Out(String),
-    Ask(String),
+    /// A question waits for an answer.
+    Ask(Menu),
+    /// A question waits that is only known as text.
+    Raw(String),
+    /// The question that waited is gone without an answer from here.
+    Gone,
     Fail(String),
 }
 
@@ -539,6 +681,9 @@ pub(crate) struct Sess {
     lp: Instant,
     sd: Option<Instant>,
     dlg: Option<(u8, Instant)>,
+    /// The question asked last, and when it was answered.
+    menu: Option<Menu>,
+    told: Option<Instant>,
     dead: bool,
     pend: Option<(Vec<PathBuf>, String)>,
     nimg: usize,
@@ -636,10 +781,7 @@ fn question(sc: &str) -> String {
         .iter()
         .rposition(|l| l.contains("Do you want to"))
         .unwrap_or(v.len());
-    let top = v[..q].iter().rposition(|l| {
-        let l = l.trim();
-        l.starts_with('╭') || (l.chars().count() > 20 && l.chars().all(|c| c == '─'))
-    });
+    let top = v[..q].iter().rposition(|l| border(l));
     match top {
         // the dashed lines around the command only cost room
         Some(i) => v[i + 1..]
@@ -752,6 +894,8 @@ impl Sess {
             lp: Instant::now(),
             sd: None,
             dlg: None,
+            menu: None,
+            told: None,
             dead: false,
             pend,
             nimg,
@@ -854,9 +998,33 @@ impl Sess {
             "y" | "yes" => "1".to_string(),
             _ => t.chars().take(1).collect(),
         };
+        self.told();
+        self.put(k.as_bytes());
+    }
+
+    /// Notes that the open question was answered. It stays on the screen for a moment after that.
+    fn told(&mut self) {
+        self.told = self.ask.then(Instant::now).or(self.told);
         self.ask = false;
         self.dlg = None;
-        self.put(k.as_bytes());
+    }
+
+    /// Answers the open question with the options `picks` and the typed answer `text`, if there is one.
+    pub(crate) fn answer(&mut self, picks: &[usize], text: &str) {
+        let Some(m) = self.menu.clone() else { return };
+        let keys = m.keys(picks, text);
+        self.told();
+        // lint-allow(swallowed-error): without a second handle to the terminal there is nothing to type into
+        let Ok(mut w) = self.w.try_clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for k in keys {
+                // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
+                let _ = feed(&mut w, k.as_bytes());
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
     }
 
     pub(crate) fn int(&mut self) {
@@ -865,7 +1033,7 @@ impl Sess {
         self.sl = None;
         self.bad = None;
         self.busy = false;
-        self.ask = false;
+        self.told();
         self.wait.clear();
         self.more = false;
         self.next = None;
@@ -885,7 +1053,9 @@ impl Sess {
         self.busy = self.next.is_some();
         self.act = false;
         self.wait.clear();
-        self.ask = false;
+        if std::mem::take(&mut self.ask) {
+            out.push(Se::Gone);
+        }
         self.turns += 1;
         let ms = self.t0.elapsed().as_millis() as u64;
         out.push(Se::Done(json!({"usage": sum(&self.us), "duration_ms": ms})));
@@ -900,9 +1070,31 @@ impl Sess {
             .retain(|w| !t.contains(&crate::engine::claude::bare(w)));
     }
 
-    /// The permission dialog on the screen, from its top border on, or the whole screen without one.
-    fn question(&self) -> String {
-        question(&self.screen())
+    /// Passes on the question on screen `sc`, unless it is the one that was asked or just answered.
+    fn asked(&mut self, sc: &str, out: &mut Vec<Se>) {
+        let m = menu(sc);
+        // ticks and typed text change while an answer goes in
+        let id = |m: &Option<Menu>| m.clone().map(|m| (m.head, m.what, m.q));
+        let same = id(&m) == id(&self.menu);
+        if same && (self.ask || over(self.told) == Some(false)) {
+            return;
+        }
+        // noname asks for every answer itself, so the overview of them needs no look
+        if m.as_ref().is_some_and(|m| m.opts[0].0 == "Submit answers") {
+            self.menu = m;
+            self.ask = true;
+            self.answer(&[0], "");
+            return;
+        }
+        if self.ask {
+            out.push(Se::Gone);
+        }
+        self.ask = true;
+        out.push(match &m {
+            Some(m) => Se::Ask(m.clone()),
+            None => Se::Raw(question(sc)),
+        });
+        self.menu = m;
     }
 
     fn tail(&self, n: usize) -> String {
@@ -1081,14 +1273,16 @@ impl Sess {
         }
         let d = dialog(&sc);
         let held = match (d, self.dlg) {
-            (Some(k), Some((j, t))) if k == j => t.elapsed() >= HOLD,
+            (Some(k), Some((j, t))) if k == j => t.elapsed() >= if k == 2 { DRAWN } else { HOLD },
             (Some(k), _) => {
                 self.dlg = Some((k, Instant::now()));
                 false
             }
             (None, _) => {
                 self.dlg = None;
-                self.ask = false;
+                if std::mem::take(&mut self.ask) {
+                    out.push(Se::Gone);
+                }
                 false
             }
         };
@@ -1099,9 +1293,8 @@ impl Sess {
             Some(1) if held => Some(
                 "This folder is not trusted for interactive Claude Code yet. Run `claude` here once and trust the folder.".to_string(),
             ),
-            Some(_) if held && !self.ask => {
-                self.ask = true;
-                out.push(Se::Ask(self.question()));
+            Some(_) if held => {
+                self.asked(&sc, &mut out);
                 None
             }
             _ if crate::engine::claude::exited(&mut self.ch) => {
@@ -1160,6 +1353,90 @@ pub(crate) mod tests {
         assert_eq!(dialog(c), Some(0));
         let old = format!("Do you want to proceed?\n{}❯ 1. Yes", "line\n".repeat(30));
         assert_eq!(dialog(&old), None);
+    }
+
+    fn opts(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|o| (o.0.into(), o.1.into())).collect()
+    }
+
+    #[test]
+    fn every_kind_of_question_is_read_from_the_screen() {
+        let line = "─".repeat(80);
+        let dash = "╌".repeat(80);
+        let sc = format!(
+            "● old\n{line}\n Bash command\n{dash}\n \u{2502} touch a\n \u{2502} && ls\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to\n      /tmp from this project\n   3. No\n\n tab to amend · esc to cancel"
+        );
+        let m = menu(&sc).expect("a question");
+        assert_eq!((dialog(&sc), m.head.as_str()), (Some(2), "permission"));
+        assert_eq!(m.what, "Bash command\ntouch a\n&& ls");
+        assert_eq!(m.q, "Do you want to proceed?");
+        assert_eq!(
+            m.opts[1].0,
+            "Yes, and always allow access to /tmp from this project"
+        );
+        assert_eq!((m.opts.len(), m.text, &m.ticks), (3, false, &None));
+        assert_eq!(m.keys(&[1], ""), ["2"]);
+
+        let bar = "▔".repeat(80);
+        let sc = format!(
+            "● My plan\n{bar}\n   Exit plan mode?\n\n   Claude wants to exit plan mode\n\n   ❯ 1. Yes, and switch to default (ask each time) for this session\n     2. No\n\n   enter to confirm · esc to cancel"
+        );
+        let m = menu(&sc).expect("a question");
+        assert_eq!(dialog(&sc), Some(2));
+        assert_eq!((m.what.as_str(), m.opts.len()), ("", 2));
+        assert_eq!(m.q, "Exit plan mode? Claude wants to exit plan mode");
+
+        let sc = format!(
+            "{line}\n  Ask · Colour\n\n  Which colour?\n\n  ❯ 1. Red\n       warm\n    2. Blue\n       cold\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel"
+        );
+        let m = menu(&sc).expect("a question");
+        assert_eq!(dialog(&sc), Some(2));
+        assert_eq!((m.head.as_str(), m.q.as_str()), ("Colour", "Which colour?"));
+        assert_eq!(m.opts, opts(&[("Red", "warm"), ("Blue", "cold")]));
+        assert!(m.text && m.ticks.is_none());
+        assert_eq!(m.keys(&[], "green"), ["3", "\x1b[200~green\x1b[201~", "\r"]);
+
+        let sc = format!(
+            "{line}\n  Ask  Colour ✔   Size   Submit\n  Which sizes?\n  ❯ 1. [✔] Small\n           S\n    2. [ ] Large\n           L\n    3. [ ] Type something else\n       Next\n  ↑/↓ to navigate · space to toggle · esc to cancel"
+        );
+        let m = menu(&sc).expect("a question");
+        assert_eq!(m.opts, opts(&[("Small", "S"), ("Large", "L")]));
+        assert_eq!(m.ticks, Some(vec![true, false]));
+        assert_eq!(m.keys(&[1], ""), ["1", "2", "\t"]);
+
+        // a list in an answer is no question
+        assert_eq!(
+            dialog("● Pick:\n ❯ 1. a\n   2. b\n esc to cancel\n❯ \n  shift+tab"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_is_asked_once() {
+        let line = "─".repeat(80);
+        let sc = |q: &str| {
+            format!(
+                "\x1b[2J\x1b[H{line}\r\n {q}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n esc to cancel"
+            )
+        };
+        let (mut s, _tty) = fake(None, &sc("one"));
+        let run = |s: &mut Sess, ms: u64| {
+            let (mut out, t) = (vec![], Instant::now());
+            while t.elapsed() < Duration::from_millis(ms) {
+                out.extend(s.poll());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            out
+        };
+        assert!(matches!(&run(&mut s, 1200)[..], [Se::Ask(m)] if m.what == "one"));
+        // the answered question is still on the screen for a moment
+        s.int();
+        assert!(run(&mut s, 1000).is_empty());
+        s.ps.lock().unwrap().process(sc("two").as_bytes());
+        assert!(matches!(&run(&mut s, 1200)[..], [Se::Ask(m)] if m.what == "two"));
+        s.ps.lock().unwrap().process(READY.as_bytes());
+        assert!(matches!(&run(&mut s, 400)[..], [Se::Gone]));
     }
 
     #[test]
@@ -1255,6 +1532,8 @@ pub(crate) mod tests {
             lp: Instant::now(),
             sd: None,
             dlg: None,
+            menu: None,
+            told: None,
             dead: false,
             pend,
             nimg: 0,
