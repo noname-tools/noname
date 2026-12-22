@@ -926,13 +926,20 @@ fn tokenv(c: &mut Command) {
     if let Some(n) = profile() {
         c.env("CLAUDE_CONFIG_DIR", profdir(&n));
     }
-    match TOK.lock().ok().and_then(|t| t.clone()) {
-        Some(t) => {
-            c.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-        }
-        None => {
-            c.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-        }
+    account(
+        c,
+        TOK.lock().ok().and_then(|t| t.clone()),
+        WORK.load(std::sync::atomic::Ordering::Relaxed),
+    );
+}
+
+/// Signs `c` in with `tok`. Without one a token from outside stays, except when `/switch` can go to a `work`
+/// account: then it may be the token of that one.
+fn account(c: &mut Command, tok: Option<String>, work: bool) {
+    if let Some(t) = tok {
+        c.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    } else if work {
+        c.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
     }
 }
 
@@ -5658,6 +5665,19 @@ mod arg_tests {
         let gone: Vec<_> = c.get_envs().filter(|e| e.1.is_none()).collect();
         assert_eq!(gone.len(), 2);
         assert!(c.get_envs().any(|e| e.0 == "KEEP" && e.1.is_some()));
+    }
+
+    #[test]
+    fn a_login_token_from_outside_stays_without_a_work_account() {
+        let to = |tok: Option<&str>, work| {
+            let mut c = Command::new("claude");
+            account(&mut c, tok.map(str::to_string), work);
+            let v: Vec<_> = c.get_envs().map(|e| e.1.map(|v| v.to_owned())).collect();
+            v
+        };
+        assert_eq!(to(None, false), []);
+        assert_eq!(to(None, true), [None]);
+        assert_eq!(to(Some("t"), true), [Some("t".into())]);
     }
 
     #[test]
