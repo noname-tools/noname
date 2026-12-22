@@ -1104,16 +1104,7 @@ impl Code {
             K::Char(',') if al => self.cycle(/* fwd = */ false),
             K::Char('.') if al => self.cycle(/* fwd = */ true),
             K::Char('s') if ct => self.save(),
-            K::Char('r') if ct => {
-                let h = self.view.0;
-                if let Some(b) = self.cur()
-                    && b.reload()
-                {
-                    b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
-                    b.clamp();
-                }
-                self.say("loaded from disk");
-            }
+            K::Char('r') if ct => self.reload(),
             K::Char('l') if ct && !self.solo => {
                 if let Some(t) = self.snippet() {
                     return Out::Send(t);
@@ -1193,15 +1184,25 @@ impl Code {
             }
             "qa" if self.dirty() => self.say("unsaved changes  ·  :qa! drops them"),
             "qa" | "qa!" => return if self.solo { Out::Quit } else { Out::Close },
-            "e!" => {
-                if let Some(b) = self.cur() {
-                    b.reload();
-                }
-            }
+            "e!" => self.reload(),
             "" => {}
             _ => self.say(format!("unknown command: {q}")),
         }
         Out::Stay
+    }
+
+    fn reload(&mut self) {
+        let h = self.view.0;
+        let Some(b) = self.cur() else {
+            return;
+        };
+        if !b.reload() {
+            self.say("not loaded: the file is gone or cannot be read  ·  your text stays");
+            return;
+        }
+        b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
+        b.clamp();
+        self.say("loaded from disk");
     }
 
     fn cycle(&mut self, fwd: bool) {
@@ -2560,6 +2561,26 @@ mod tests {
         c.asked = Some(from.clone());
         c.got_def(&s.join("gone.txt"), (1, 2), &from);
         assert_eq!((c.tabs[0].cur, c.jumps.len()), ((0, 0), 0));
+    }
+
+    #[test]
+    fn a_reload_that_fails_says_so_and_keeps_the_text() {
+        let (s, mut c) = view("keep\n");
+        std::fs::remove_file(s.join("a.txt")).unwrap();
+        for vim in [false, true] {
+            c.msg = None;
+            if vim {
+                c.ex("e!");
+            } else {
+                press(&mut c, K::Char('r'), M::CONTROL);
+            }
+            assert!(
+                c.msg
+                    .as_ref()
+                    .is_some_and(|m| m.0.starts_with("not loaded"))
+            );
+            assert_eq!(c.tabs[0].l, ["keep"]);
+        }
     }
 
     #[test]
