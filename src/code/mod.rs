@@ -2622,7 +2622,12 @@ mod tests {
             .split_whitespace()
             .find(|w| w.starts_with("some_"))
             .unwrap();
-        click(&mut c, c.hits.tabs.x + 1);
+        c.mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column: c.hits.tabs.x + 1,
+            row: 0,
+            modifiers: M::NONE,
+        });
         assert!(c.tabs[c.act].path.ends_with(first));
     }
 
