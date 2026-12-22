@@ -429,6 +429,17 @@ fn run(m: &Model, w: &Path) -> Result<String, String> {
         .stderr(Stdio::null())
         .output()
         .map_err(|e| format!("could not run {}: {}", m.cli, sys::why(&e)))?;
+    heard(m.cli, &o)
+}
+
+/// The text in what transcriber `cli` printed; one that failed did not just hear nothing.
+fn heard(cli: &str, o: &std::process::Output) -> Result<String, String> {
+    if !o.status.success() {
+        return Err(format!(
+            "{cli} failed ({})  ·  run it in a terminal to see why",
+            o.status
+        ));
+    }
     let t = clean(&String::from_utf8_lossy(&o.stdout));
     if t.is_empty() {
         Err("heard nothing".into())
@@ -577,6 +588,19 @@ impl crate::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashing_transcriber_is_not_silence() {
+        let sh = |s: &str| Command::new("sh").args(["-c", s]).output().unwrap();
+        let e = heard("whisper-cli", &sh("exit 127")).unwrap_err();
+        assert!(e.starts_with("whisper-cli failed"), "{e}");
+        assert_eq!(
+            heard("whisper-cli", &sh("true")),
+            Err("heard nothing".into())
+        );
+        assert_eq!(heard("whisper-cli", &sh("echo ' hi '")), Ok("hi".into()));
+    }
 
     #[cfg(unix)]
     #[test]
