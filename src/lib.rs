@@ -5202,9 +5202,35 @@ fn pkey(e: &Event) -> Option<Option<char>> {
 /// Session id for the exit message, also when noname is ended by a signal.
 static SID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Set while another program has the terminal: it may leave its own modes on.
+static HANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when a signal ends noname, so the main loop does not take the terminal back.
+static DYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns off what a program that ran in the terminal turned on, when noname ends before it could.
+fn take_back() {
+    if let Err(e) = disable_raw_mode() {
+        warn(format_args!("noname: could not leave raw mode: {e}"));
+    }
+    // focus reports and keyboard flags, as tty::relay turns them off after Claude Code
+    if let Err(e) = execute!(
+        io::stdout(),
+        ratatui::crossterm::style::Print("\x1b[?1004l\x1b[<u"),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        ratatui::crossterm::event::DisableBracketedPaste,
+        ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        ratatui::crossterm::cursor::Show
+    ) {
+        warn(format_args!("noname: could not reset the terminal: {e}"));
+    }
+}
+
 /// Signal handler (ctrl+c as a real SIGINT, SIGTERM, terminal closed): restore the
 /// terminal first, otherwise mouse tracking stays on and the shell fills with mouse codes.
 fn bye() {
+    DYING.store(true, std::sync::atomic::Ordering::SeqCst);
     // the children go first and on their own thread: giving back a terminal that was just closed
     // can block in the write, and the two second exit timer would end noname before they are killed
     let k = std::thread::spawn(claude::killall);
@@ -5212,6 +5238,9 @@ fn bye() {
     let o = io::stdout();
     let _g = o.lock();
     restore_logged();
+    if HANDED.load(std::sync::atomic::Ordering::SeqCst) {
+        take_back();
+    }
     sys::opacity_back();
     if let Ok(s) = SID.lock()
         && !s.is_empty()
@@ -5995,7 +6024,13 @@ fn edited(
 fn handoff<R>(f: impl FnOnce() -> R) -> R {
     sys::hold_int(/* on = */ true);
     restore_logged();
+    HANDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let r = f();
+    // the signal handler killed the program and gives the terminal back; it ends the process
+    while DYING.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::park();
+    }
+    HANDED.store(false, std::sync::atomic::Ordering::SeqCst);
     // a Ctrl+C pressed in the child belongs to the child, not to noname
     let _ = sys::ctrlc();
     let _ = enable_raw_mode();
