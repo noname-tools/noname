@@ -4583,7 +4583,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         }
         Ok(sid) => {
             if !sid.is_empty() {
-                println!("resume this session:  noname {sid}");
+                println!("{}", resume_line(&sid, engine::reg::default_pick()));
             }
             Ok(())
         }
@@ -5202,6 +5202,18 @@ fn pkey(e: &Event) -> Option<Option<char>> {
 /// Session id for the exit message, also when noname is ended by a signal.
 static SID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// The line that says how to resume with `args`, such as `-r ID`. A Claude session is named as one
+/// when another engine is the saved default `pick`, which would otherwise get its id.
+fn resume_line(args: &str, pick: Option<String>) -> String {
+    let other = pick.is_some_and(|k| !k.starts_with("claude\t"));
+    // another engine's id already carries its name
+    let args = match args.strip_prefix("-r ") {
+        Some(id) if other && !id.contains(':') => format!("-r claude:{id}"),
+        _ => args.to_string(),
+    };
+    format!("resume this session:  noname {args}")
+}
+
 /// Set while another program has the terminal: it may leave its own modes on.
 static HANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -5245,7 +5257,11 @@ fn bye() {
     if let Ok(s) = SID.lock()
         && !s.is_empty()
     {
-        let _ = writeln!(io::stdout(), "resume this session:  noname {s}");
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            resume_line(&s, engine::reg::default_pick())
+        );
     }
     if k.join().is_err() {
         warn(format_args!("noname: stopping the engines panicked"));
@@ -7090,6 +7106,24 @@ mod key_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn the_resume_line_names_claude_when_another_engine_is_the_default() {
+        let line = |args, pick: Option<&str>| {
+            let mut a: Vec<String> = resume_line(args, pick.map(String::from))
+                .split_whitespace()
+                .skip(4)
+                .map(String::from)
+                .collect();
+            let shown = a.join(" ");
+            (shown, engine_pick(&mut a).0)
+        };
+        let codex = Some("codex\t");
+        assert_eq!(line("-r abc", codex), ("-r claude:abc".into(), None));
+        assert_eq!(line("-r abc", None).0, "-r abc");
+        assert_eq!(line("-r abc", Some("claude\topus")).0, "-r abc");
+        assert_eq!(line("-r codex:abc", codex).0, "-r codex:abc");
+    }
 
     #[test]
     fn only_the_first_message_names_the_project_and_off_stays_off() {
