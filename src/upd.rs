@@ -201,24 +201,8 @@ fn cache() -> PathBuf {
     sys::cachedir().join("src")
 }
 
-fn quiet(c: &mut Command) -> &mut Command {
-    sys::guard(c)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-}
-
 fn ok(c: &mut Command) -> bool {
-    match quiet(c).spawn() {
-        Ok(mut ch) => {
-            crate::engine::claude::track_child(&ch);
-            let r = ch.wait().is_ok_and(|s| s.success());
-            crate::engine::claude::untrack_pid(ch.id() as i32);
-            r
-        }
-        Err(_) => false,
-    }
+    sys::ran(c.env("GIT_TERMINAL_PROMPT", "0"))
 }
 
 fn out(c: &mut Command) -> String {

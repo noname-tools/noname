@@ -318,6 +318,20 @@ pub fn guard(c: &mut Command) -> &mut Command {
     c.creation_flags(0x0800_0000 | 0x0000_0200)
 }
 
+/// Runs `c` to its end without input or output and returns whether it succeeded. It ends early when noname quits.
+pub(crate) fn ran(c: &mut Command) -> bool {
+    let null = std::process::Stdio::null;
+    match guard(c).stdin(null()).stdout(null()).stderr(null()).spawn() {
+        Ok(mut ch) => {
+            crate::engine::claude::track_child(&ch);
+            let r = ch.wait().is_ok_and(|s| s.success());
+            crate::engine::claude::untrack_pid(ch.id() as i32);
+            r
+        }
+        Err(_) => false,
+    }
+}
+
 /// Does nothing on Unix; `guard` already puts the child in its own process group.
 #[cfg(unix)]
 pub fn adopt(_: &Child) {}
@@ -1656,6 +1670,38 @@ mod tests {
         for id in [i32::MAX, 0, -1] {
             assert!(!alive(id), "{id}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_run_is_guarded_and_reports_how_it_ended() {
+        assert!(ran(Command::new("sh").args(["-c", "exit 0"])));
+        assert!(!ran(Command::new("sh").args(["-c", "exit 3"])));
+        assert!(!ran(&mut Command::new("/nonexistent/noname-test")));
+        let s = crate::scratch::Scratch::new("ran");
+        let f = s.join("pid");
+        let p = f.clone();
+        let t = std::thread::spawn(move || {
+            ran(Command::new("sh")
+                .args(["-c", "echo $$ > \"$0\"; exec sleep 30"])
+                .arg(p))
+        });
+        let mut pid = 0;
+        for _ in 0..500 {
+            if let Some(n) = std::fs::read_to_string(&f)
+                .ok()
+                .and_then(|x| x.trim().parse::<i32>().ok())
+            {
+                pid = n;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: getpgid(2) only reads the process group of a process id.
+        let own = pid > 1 && unsafe { libc::getpgid(pid) } == pid;
+        kill(pid);
+        assert!(!t.join().unwrap());
+        assert!(own, "{pid} shares the group of noname");
     }
 
     #[cfg(unix)]
