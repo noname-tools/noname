@@ -191,6 +191,53 @@ pub(crate) fn split(spec: &str) -> (Prov, String) {
     (prov, m)
 }
 
+/// What is known about a `cmd:` key: whether the command last gave one, when it ended, and
+/// whether it runs now.
+#[derive(Clone, Copy, Default)]
+struct Probe {
+    ok: Option<bool>,
+    at: Option<std::time::Instant>,
+    runs: bool,
+}
+
+static PROBES: std::sync::Mutex<BTreeMap<String, Probe>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// How long the answer of a key command counts before it is asked again.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `p` has its key, for the model picker. A key command may take long or ask for a
+/// password, so it runs in the background and `done` is called after it; until its first
+/// answer the result is `None`.
+pub(crate) fn ready(p: &Prov, done: impl FnOnce() + Send + 'static) -> Option<bool> {
+    if !p.key.trim().starts_with("cmd:") {
+        return Some(key(p).is_ok());
+    }
+    let mut m = PROBES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let x = m.entry(p.key.clone()).or_default();
+    if !x.runs && x.at.is_none_or(|t| t.elapsed() >= FRESH) {
+        x.runs = true;
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let ok = key(&p).is_ok();
+            PROBES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    p.key,
+                    Probe {
+                        ok: Some(ok),
+                        at: Some(std::time::Instant::now()),
+                        runs: false,
+                    },
+                );
+            done();
+        });
+    }
+    x.ok
+}
+
 /// The API key of `p`, read from where its `key` points.
 ///
 /// # Errors
@@ -232,6 +279,25 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_command_is_asked_in_the_background() {
+        let ask = |c: &str| {
+            let p = Prov {
+                name: "x".into(),
+                url: "http://localhost".into(),
+                key: format!("cmd:{c}"),
+                api: Api::Openai,
+                model: String::new(),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert_eq!(ready(&p, move || tx.send(()).unwrap()), None);
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            ready(&p, || {})
+        };
+        assert_eq!(ask("echo secret"), Some(true));
+        assert_eq!(ask("exit 3"), Some(false));
+    }
 
     #[test]
     fn a_note_after_a_value_is_ignored() {

@@ -3,6 +3,7 @@
 //! The binary in `main.rs` draws the interface; this library holds the application state ([`App`]),
 //! the engines that talk to the CLIs, and the platform helpers.
 
+mod at;
 pub mod bg;
 mod cm;
 pub mod code;
@@ -26,6 +27,17 @@ mod voice;
 
 /// One entry of the model list: value, display name, description and effort levels.
 pub type ModelEntry = (String, String, String, Vec<String>);
+/// A rewind running in the background: user message, option, session before it, and the id of the cut session.
+type Rwq = (
+    usize,
+    usize,
+    Option<String>,
+    std::sync::mpsc::Receiver<Result<Option<String>, String>>,
+);
+
+/// An image that fits and its media type, or the size of one that does not (0: not an image).
+type Shrunk = Result<(Vec<u8>, &'static str), usize>;
+
 /// One rewind choice as shown in the rewind picker.
 pub type RewindItem = (String, String, String);
 
@@ -673,16 +685,22 @@ pub struct App {
     pub bgw: Option<&'static str>,
     /// Whether the work account (token from the keyring) is in use.
     pub work: bool,
-    /// `Some` when a work token exists in the keyring, so the work account can be switched to.
-    pub wk: Option<()>,
+    /// `/switch` waiting for the work token from the keyring, and whether a turn ran when it was asked for.
+    wtq: Option<(bool, std::sync::mpsc::Receiver<Option<String>>)>,
     /// Rewind picker: selected user message and the chosen option (0 code and conversation, 1 conversation, 2 code), if open.
     pub rw: Option<(usize, Option<usize>)>,
+    /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
+    rwq: Option<Rwq>,
+    /// Pasted images being scaled down in the background.
+    imq: Vec<std::sync::mpsc::Receiver<Shrunk>>,
     /// Suggested next prompt, shown as ghost text in an empty input box.
     pub sug: Option<String>,
     /// Highlighted row of the `/` command menu or the `@` file menu.
     pub ms: usize,
     /// Resume picker: the session list and the selected row, if open.
     pub rs: Option<(Vec<RewindItem>, usize)>,
+    /// The session list the open resume picker waits for, read in the background.
+    pub rsq: Option<std::sync::mpsc::Receiver<Result<Vec<RewindItem>, String>>>,
     /// Filter text typed in the resume picker.
     pub rq: String,
     /// Background picker: selected row and the background to restore on Esc, if open.
@@ -761,6 +779,8 @@ pub struct App {
     /// The `@` query that `fsug` was built for.
     pub fq: Option<String>,
     fqt: u64,
+    /// The files `@` offers when the engine has no search of its own, and how many `fsug` was built from.
+    fidx: Option<(at::Index, usize)>,
     /// The `@` query whose menu was dismissed with Esc, so it stays hidden.
     pub fhide: Option<String>,
     /// Input text for which `esc` closed the slash-command menu; the menu stays hidden until the text changes.
@@ -1049,11 +1069,14 @@ impl App {
             keys: engine::Keys::new(),
             bgw: None,
             work: false,
-            wk: None,
+            wtq: None,
             rw: None,
             sug: None,
             ms: 0,
             rs: None,
+            rsq: None,
+            rwq: None,
+            imq: vec![],
             rq: String::new(),
             bp: None,
             tp: None,
@@ -1100,6 +1123,7 @@ impl App {
             fsug: vec![],
             fq: None,
             fqt: 0,
+            fidx: None,
             fhide: None,
             mhide: None,
             edit: false,
@@ -1230,6 +1254,10 @@ impl App {
         }
         self.frpoll();
         self.clpoll();
+        self.rspoll();
+        self.rwpoll();
+        self.impoll();
+        self.swpoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {
@@ -1457,6 +1485,14 @@ impl App {
     /// Sends the input box: a background name, a `/` command or a prompt for the current engine.
     pub fn submit(&mut self) {
         if self.inp.trim().is_empty() {
+            return;
+        }
+        if self.rwq.is_some() {
+            self.toast("still rewinding, one moment");
+            return;
+        }
+        if !self.imq.is_empty() {
+            self.toast("still shrinking the image, one moment");
             return;
         }
         let d = if self.hi.is_some() {
@@ -2396,15 +2432,36 @@ impl App {
             self.fhide = None;
             return;
         };
-        if self.fq.as_ref() == Some(&q) || self.t < self.fqt + 2 {
+        if self.t < self.fqt + 2 {
+            return;
+        }
+        if self.fq.as_ref() == Some(&q) {
+            // the walk goes on while the menu is open
+            if !self.claude()
+                && let Some((x, n)) = &mut self.fidx
+                && x.len() > *n
+            {
+                self.fqt = self.t;
+                *n = x.len();
+                self.fsug = x.find(&q);
+            }
             return;
         }
         self.fqt = self.t;
-        self.fq = Some(q.clone());
-        if !self.fsuggest(&q) {
-            self.fsug = localfiles(&q);
-            self.ms = 0;
+        let new = self.fq.replace(q.clone()).is_none();
+        if self.fsuggest(&q) {
+            return;
         }
+        // every new `@` looks again, but never with two walks at once
+        if self.fidx.as_ref().is_none_or(|(x, _)| new && x.done()) {
+            let root = std::env::current_dir().unwrap_or_default();
+            self.fidx = Some((at::Index::new(root), 0));
+        }
+        if let Some((x, n)) = &mut self.fidx {
+            *n = x.len();
+            self.fsug = x.find(&q);
+        }
+        self.ms = 0;
     }
 
     /// File suggestions for the `@` token at the cursor, or none when the menu is hidden.
@@ -2765,9 +2822,18 @@ impl App {
         });
     }
 
-    /// Attaches image bytes `b` and inserts an `[image #N]` token; returns `false` with a toast when they are not an image or are too large.
-    pub fn attach(&mut self, b: Vec<u8>) -> bool {
-        match img::shrink(b) {
+    /// Attaches image bytes `b` and inserts an `[image #N]` token, or shows why not. An image that is too large is scaled down in the background first.
+    pub fn attach(&mut self, b: Vec<u8>) {
+        if b.len() <= img::MAX {
+            self.attached(img::shrink(b));
+        } else {
+            self.imq.push(job(move || img::shrink(b)));
+            self.toast("shrinking the image...");
+        }
+    }
+
+    fn attached(&mut self, r: Shrunk) {
+        match r {
             Ok((b, m)) => {
                 self.imgs.push((m, b));
                 let pre = self
@@ -2781,16 +2847,24 @@ impl App {
                     self.imgs.len()
                 );
                 self.put(&t);
-                true
             }
-            Err(0) => {
-                self.toast("not an image");
+            Err(0) => self.toast("not an image"),
+            Err(n) => self.toast(format!("image too large  {:.1} MB", n as f32 / 1e6)),
+        }
+    }
+
+    /// Attaches the images that were scaled down in the background.
+    fn impoll(&mut self) {
+        let mut got = vec![];
+        self.imq.retain(|r| match r.try_recv() {
+            Ok(x) => {
+                got.push(x);
                 false
             }
-            Err(n) => {
-                self.toast(format!("image too large  {:.1} MB", n as f32 / 1e6));
-                false
-            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        for x in got {
+            self.attached(x);
         }
     }
 
@@ -2801,9 +2875,7 @@ impl App {
                 continue;
             }
             match std::fs::read(&p) {
-                Ok(b) => {
-                    self.attach(b);
-                }
+                Ok(b) => self.attach(b),
                 Err(_) => self.toast(format!("cannot read {}", p.display())),
             }
         }
@@ -2891,9 +2963,7 @@ impl App {
 
     fn clipped(&mut self, c: img::Clip) {
         match c {
-            img::Clip::Img(b) => {
-                self.attach(b);
-            }
+            img::Clip::Img(b) => self.attach(b),
             img::Clip::Files(v) => self.files(v),
             img::Clip::Text(t) => self.paste(t),
             img::Clip::Empty if !self.clip.is_empty() => self.paste(self.clip.clone()),
@@ -2983,6 +3053,41 @@ impl App {
         )
     }
 
+    /// Opens the resume picker at once and fills it when `list`, run in the background, is done.
+    pub(crate) fn rsopen(
+        &mut self,
+        list: impl FnOnce() -> Result<Vec<RewindItem>, String> + Send + 'static,
+    ) {
+        self.rs = Some((vec![], 0));
+        self.rsq = Some(job(list));
+    }
+
+    /// Puts the session list into the resume picker once it is in; closing the picker drops it.
+    fn rspoll(&mut self) {
+        let Some(r) = &self.rsq else { return };
+        if self.rs.is_none() {
+            self.rsq = None;
+            return;
+        }
+        let why = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(Ok(v)) if !v.is_empty() => {
+                self.rs = Some((v, 0));
+                self.rsq = None;
+                return;
+            }
+            Ok(Ok(_)) => "no sessions here".to_string(),
+            Ok(Err(m)) => m,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                "the sessions could not be listed".to_string()
+            }
+        };
+        self.rsq = None;
+        self.rs = None;
+        self.rq.clear();
+        self.toast(why);
+    }
+
     /// Resume picker rows that match the filter in `rq`.
     pub fn rhits(&self) -> Vec<(String, String, String)> {
         let Some((v, _)) = &self.rs else {
@@ -3044,17 +3149,52 @@ impl App {
             .filter(|b| matches!(b, B::U(..)))
             .count();
         let kept = kept_text(&self.bs[..i.min(self.bs.len())]);
-        let r = self.en.as_mut().map(|e| {
-            if mode == 2 {
-                Err(format!("{} cannot rewind files", e.name()))
-            } else {
-                e.rewind(back, &kept)
+        let was = self.en.as_ref().and_then(|e| e.session());
+        let r = match &mut self.en {
+            Some(e) if mode == 2 => Err(format!("{} cannot rewind files", e.name())),
+            Some(e) => e.rewind(back, &kept),
+            None => Ok(None),
+        };
+        match r {
+            Err(m) => self.toast(format!("rewind failed: {m}")),
+            Ok(None) => self.rwcut(i, mode),
+            Ok(Some(cut)) => {
+                // the engine stopped its turn, and nothing is sent until the session is cut
+                self.busy = false;
+                self.rwq = Some((i, mode, was, job(cut)));
+                self.toast("rewinding...");
             }
-        });
-        if let Some(Err(m)) = r {
-            self.toast(format!("rewind failed: {m}"));
-            return;
         }
+    }
+
+    /// Cuts the chat once the engine has cut its session in the background.
+    fn rwpoll(&mut self) {
+        let Some((i, mode, was, r)) = &self.rwq else {
+            return;
+        };
+        let got = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("it broke off".to_string()),
+            Ok(x) => x,
+        };
+        let (i, mode) = (*i, *mode);
+        // another session took over in the meantime, and it is not the one that was cut
+        let same = self.en.as_ref().and_then(|e| e.session()) == *was;
+        self.rwq = None;
+        match got {
+            _ if !same => {}
+            Ok(sid) => {
+                if let Some(e) = &mut self.en {
+                    e.rewound(sid);
+                }
+                self.rwcut(i, mode);
+            }
+            Err(m) => self.toast(format!("rewind failed: {m}")),
+        }
+    }
+
+    /// Drops the chat from user message `i` on and puts its text back into the input.
+    fn rwcut(&mut self, i: usize, mode: usize) {
         if mode != 2 {
             if let Some(B::U(t, _)) = self.bs.get(i) {
                 self.inp = t.clone();
@@ -3564,6 +3704,7 @@ impl App {
                     self.rq.push(c);
                     *sel = 0
                 }
+                KeyCode::Enter if self.rsq.is_some() => {}
                 KeyCode::Enter => {
                     let id = hits.get(*sel).map(|x| x.0.clone());
                     self.rs = None;
@@ -3798,71 +3939,15 @@ fn one_line(s: &str, n: usize) -> String {
     }
 }
 
-/// Up to 12 files and folders under the current directory that fuzzy-match `q`, best first; hidden entries and build folders are skipped.
-pub fn localfiles(q: &str) -> Vec<String> {
-    let root = std::env::current_dir().unwrap_or_default();
-    let mut all = vec![];
-    let mut st = vec![root.clone()];
-    while let Some(d) = st.pop() {
-        // lint-allow(swallowed-error): folders that cannot be read are skipped in the file picker
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with('.')
-                || matches!(
-                    n.as_str(),
-                    "target" | "node_modules" | "dist" | "build" | "__pycache__"
-                )
-            {
-                continue;
-            }
-            let rel = p
-                .strip_prefix(&root)
-                .map(|x| x.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                all.push(format!("{rel}/"));
-                if all.len() < 20000 {
-                    st.push(p);
-                }
-            } else {
-                all.push(rel);
-            }
-        }
-        if all.len() > 20000 {
-            break;
-        }
-    }
-    let ql = q.to_lowercase();
-    let mut hits: Vec<(i64, String)> = all
-        .into_iter()
-        .filter_map(|p| {
-            let pl = p.to_lowercase();
-            let mut it = pl.chars();
-            if !ql.chars().all(|c| it.any(|x| x == c)) {
-                return None;
-            }
-            let base = pl
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let sc = if base.starts_with(&ql) {
-                0
-            } else if pl.contains(&ql) {
-                1000
-            } else {
-                3000
-            } + p.len() as i64;
-            Some((sc, p))
-        })
-        .collect();
-    hits.sort();
-    hits.into_iter().take(12).map(|x| x.1).collect()
+/// Runs `f` on its own thread; the receiver gets its result, or disconnects when it panicked.
+pub(crate) fn job<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
 }
 
 /// Diff text of `path` from the workspace diff `d` as (marker character, text), hunk headers included.
@@ -6527,6 +6612,63 @@ mod fix_tests {
         std::fs::write(d.join("b.theme"), " ".repeat(70_000)).unwrap();
         assert!(pal::themefile(&d.join("a.theme")).is_some());
         assert!(pal::themefile(&d.join("b.theme")).is_none());
+    }
+
+    /// Ticks until `done`, for results that come from a background thread.
+    fn tick_until(a: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..500 {
+            a.step();
+            if done(a) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the background result did not arrive");
+    }
+
+    #[test]
+    fn an_at_word_lists_files_found_in_the_background() {
+        let mut a = App::new();
+        a.paste("@Cargo.to".into());
+        tick_until(&mut a, |a| a.atmenu().iter().any(|f| f == "Cargo.toml"));
+    }
+
+    #[test]
+    fn the_resume_picker_opens_before_its_list_is_in() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        a.rsopen(move || {
+            rx.recv().expect("the test lets the list go");
+            Ok(vec![("id".into(), "title".into(), String::new())])
+        });
+        a.step();
+        assert!(a.rs.is_some() && a.rhits().is_empty());
+        a.key(Ke::new(K::Enter, M::NONE));
+        assert!(a.rs.is_some(), "enter waits for the list");
+        tx.send(()).unwrap();
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert_eq!(a.rhits().len(), 1);
+        a.rsopen(|| Ok(vec![]));
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert!(a.rs.is_none(), "an empty list closes the picker");
+    }
+
+    #[test]
+    fn a_large_image_is_shrunk_before_the_message_goes_out() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.imq.push(rx);
+        a.inp = "look at".into();
+        a.cur = a.nch();
+        a.submit();
+        assert_eq!(a.inp, "look at");
+        tx.send(Ok((vec![1], "image/jpeg"))).unwrap();
+        a.step();
+        assert_eq!(a.inp, "look at [image #1] ");
+        assert!(a.imq.is_empty());
+        a.attach(vec![0; img::MAX + 1]);
+        tick_until(&mut a, |a| a.imq.is_empty());
+        assert_eq!(a.toast.as_ref().map(|t| t.0.as_str()), Some("not an image"));
     }
 
     #[test]

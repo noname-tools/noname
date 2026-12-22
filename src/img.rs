@@ -7,6 +7,9 @@ use std::process::{Command, Stdio};
 /// Largest image size in bytes that is attached as it is; bigger images go through `shrink`.
 pub const MAX: usize = 3_750_000;
 
+/// Longest `ffmpeg` may take to scale an image down once.
+const SHRINK: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// What was found on the clipboard.
 pub enum Clip {
     /// Image data (PNG, JPEG, GIF or WebP bytes).
@@ -573,8 +576,9 @@ pub fn shrink(b: Vec<u8>) -> Result<(Vec<u8>, &'static str), usize> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+            .spawn()
+            .map_or(Some(false), |mut c| ended(&mut c, SHRINK));
+        let Some(ok) = ok else { break };
         let r = if ok {
             match std::fs::read(&dst) {
                 Ok(r) => Some(r),
@@ -596,6 +600,24 @@ pub fn shrink(b: Vec<u8>) -> Result<(Vec<u8>, &'static str), usize> {
     }
     gone(&d, std::fs::remove_dir_all(&d));
     best
+}
+
+/// Whether `c` ended well within `wait`, or `None` when it hung and was killed.
+fn ended(c: &mut std::process::Child, wait: std::time::Duration) -> Option<bool> {
+    let end = std::time::Instant::now() + wait;
+    loop {
+        match c.try_wait() {
+            Ok(Some(s)) => return Some(s.success()),
+            Ok(None) if std::time::Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn pdir() -> Option<PathBuf> {
@@ -622,6 +644,18 @@ fn pdir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_tool_is_killed() {
+        let run = |c: &str, ms| {
+            let mut c = Command::new("sh").args(["-c", c]).spawn().unwrap();
+            ended(&mut c, std::time::Duration::from_millis(ms))
+        };
+        assert_eq!(run("exit 0", 5000), Some(true));
+        assert_eq!(run("exit 1", 5000), Some(false));
+        assert_eq!(run("exec sleep 30", 50), None);
+    }
 
     #[test]
     fn windows_paths_keep_backslashes() {

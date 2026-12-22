@@ -859,14 +859,14 @@ impl Engine for Acp {
         self.env = dirs;
     }
 
-    fn rewind(&mut self, back: usize, kept: &str) -> Result<(), String> {
+    fn rewind(&mut self, back: usize, kept: &str) -> Result<Option<super::Cut>, String> {
         if back == 0 {
-            return Ok(());
+            return Ok(None);
         }
         // ACP has no way to cut a session: a new one hears the kept chat first
         self.reset();
         self.carry = super::carry_text(kept);
-        Ok(())
+        Ok(None)
     }
 }
 

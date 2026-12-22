@@ -40,7 +40,7 @@ pub(crate) struct Req<'a> {
 }
 
 /// How one engine CLI is called and how its output reads.
-pub(crate) trait Proto {
+pub(crate) trait Proto: 'static {
     /// Short name of the engine.
     const NAME: &'static str;
     /// Model from the engine's own config, used when no `-m` is given.
@@ -78,7 +78,7 @@ pub(crate) trait Proto {
         false
     }
     /// The sessions of folder `cwd`, newest first, as (id, title, details).
-    fn sessions(&self, _cwd: &str) -> Result<Vec<super::Sess>, String> {
+    fn sessions(_cwd: &str) -> Result<Vec<super::Sess>, String> {
         Err(format!("{} cannot list its sessions", Self::NAME))
     }
     /// Whether the CLI cannot cut its sessions, so a rewind starts a new session that hears the
@@ -88,7 +88,7 @@ pub(crate) trait Proto {
     }
     /// Copies session `sid` without its last `back` turns and returns the copy's id, or `None`
     /// when nothing is left, so the next message starts a new session.
-    fn rewind(&mut self, _sid: &str, _back: usize) -> Result<Option<String>, String> {
+    fn rewind(_sid: &str, _back: usize) -> Result<Option<String>, String> {
         Err(format!("{} cannot rewind its session", Self::NAME))
     }
 }
@@ -453,37 +453,43 @@ impl<P: Proto> Engine for Cli<P> {
         self.p.lists()
     }
 
-    fn sessions(&mut self) -> Result<Vec<super::Sess>, String> {
+    fn sessions(&self) -> Result<super::List, String> {
         let cwd = match std::env::current_dir() {
             Ok(d) => d.to_string_lossy().to_string(),
             Err(e) => return Err(format!("no working folder: {e}")),
         };
-        let mut v = self.p.sessions(&cwd)?;
-        v.retain(|s| Some(&s.0) != self.tid.as_ref());
-        Ok(v)
+        let tid = self.tid.clone();
+        Ok(Box::new(move || {
+            let mut v = P::sessions(&cwd)?;
+            v.retain(|s| Some(&s.0) != tid.as_ref());
+            Ok(v)
+        }))
     }
 
-    fn rewind(&mut self, back: usize, kept: &str) -> Result<(), String> {
+    fn rewind(&mut self, back: usize, kept: &str) -> Result<Option<super::Cut>, String> {
         self.kill();
         if back == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if self.p.replays() {
             self.tid = None;
             self.last = false;
             self.primed = false;
             self.carry = super::carry_text(kept);
-            return Ok(());
+            return Ok(None);
         }
         let Some(sid) = self.tid.clone() else {
             return Err(format!("{} has not named its session yet", P::NAME));
         };
-        self.tid = self.p.rewind(&sid, back)?;
+        Ok(Some(Box::new(move || P::rewind(&sid, back))))
+    }
+
+    fn rewound(&mut self, sid: Option<String>) {
+        self.tid = sid;
         self.last = false;
         if self.tid.is_none() {
             self.primed = false;
         }
-        Ok(())
     }
 
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {
@@ -536,6 +542,99 @@ mod tests {
         fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
             vec![]
         }
+    }
+
+    /// Like [`Fake`], for a CLI that cuts and lists its sessions.
+    struct Cutter;
+
+    impl Proto for Cutter {
+        const NAME: &'static str = "cutter";
+
+        fn cfg_model(&self) -> String {
+            "cutter".into()
+        }
+
+        fn build(&self, _r: &Req) -> (Command, Option<String>) {
+            (Command::new("noname-test-no-such-program"), None)
+        }
+
+        fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
+            vec![]
+        }
+
+        fn lists(&self) -> bool {
+            true
+        }
+
+        fn sessions(_cwd: &str) -> Result<Vec<super::super::Sess>, String> {
+            let s = |id: &str| (id.to_string(), id.to_string(), String::new());
+            Ok(vec![s("old"), s("other")])
+        }
+
+        fn rewind(sid: &str, back: usize) -> Result<Option<String>, String> {
+            thread::sleep(std::time::Duration::from_millis(100));
+            match sid {
+                "bad" => Err("no".into()),
+                _ => Ok(Some(format!("{sid}-{back}"))),
+            }
+        }
+    }
+
+    fn cutter(sid: &str) -> crate::App {
+        let c = Cli::new(Cutter, vec!["-r".into(), sid.into()]);
+        let mut a = crate::App::with_engine(Box::new(c)).unwrap();
+        a.apply(Ev::User("one".into()));
+        a.apply(Ev::User("two".into()));
+        a
+    }
+
+    fn step_until(a: &mut crate::App, done: impl Fn(&crate::App) -> bool) {
+        for _ in 0..500 {
+            a.step();
+            if done(a) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the background result did not arrive");
+    }
+
+    #[test]
+    fn a_rewind_waits_for_the_cli_without_blocking() {
+        let mut a = cutter("old");
+        let i = a.users()[1];
+        a.rewind(i, 1);
+        assert_eq!(
+            a.users().len(),
+            2,
+            "the chat stays until the session is cut"
+        );
+        a.inp = "too early".into();
+        a.submit();
+        assert_eq!(a.inp, "too early");
+        step_until(&mut a, |a| a.users().len() == 1);
+        assert_eq!(a.inp, "two");
+        assert_eq!(a.en.as_ref().unwrap().session().as_deref(), Some("old-1"));
+    }
+
+    #[test]
+    fn a_failed_rewind_keeps_the_chat() {
+        let mut a = cutter("bad");
+        let i = a.users()[1];
+        a.rewind(i, 1);
+        step_until(&mut a, |a| {
+            a.toast.as_ref().is_some_and(|t| t.0 == "rewind failed: no")
+        });
+        assert_eq!(a.users().len(), 2);
+        assert_eq!(a.en.as_ref().unwrap().session().as_deref(), Some("bad"));
+    }
+
+    #[test]
+    fn the_session_list_leaves_out_the_current_one() {
+        let c = Cli::new(Cutter, vec!["-r".into(), "old".into()]);
+        let v = c.sessions().unwrap()().unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, "other");
     }
 
     const RUNS: [&str; 2] = ["--exact", "noname-no-such-test"];

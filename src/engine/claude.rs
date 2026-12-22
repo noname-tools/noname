@@ -665,7 +665,24 @@ impl StripEnv for Command {
     }
 }
 
-pub(crate) fn work_token() -> Option<String> {
+/// Whether the keyring has a work token, so the work account can be switched to.
+static WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks for the work token in the background: a locked keyring answers only once the user
+/// unlocks it. One look at a time.
+fn look_for_work() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Relaxed) {
+        return;
+    }
+    thread::spawn(|| {
+        WORK.store(work_token().is_some(), Relaxed);
+        ASKING.store(false, Relaxed);
+    });
+}
+
+fn work_token() -> Option<String> {
     let s = tsvc();
     #[cfg(windows)]
     let t = crate::sys::cred(&s);
@@ -1922,6 +1939,106 @@ fn b36(mut n: u64) -> String {
     String::from_utf8(o).unwrap_or_default()
 }
 
+/// Up to 50 older sessions in the project folder `dir`, newest first, as (id, title, details) where the details are age, message count and git branch. The current session `cur` is left out.
+/// Only as many files as the list needs are read: a folder can hold gigabytes of old sessions.
+fn past(dir: &std::path::Path, cur: &str) -> Vec<(String, String, String)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .map(|e| (e.path(), e))
+        .filter(|(p, _)| p.extension().is_some_and(|x| x == "jsonl"))
+        // unreadable mtimes cannot be ordered, so such a file is skipped
+        .filter_map(|(p, e)| Some((e.metadata().ok()?.modified().ok()?, p)))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let now = std::time::SystemTime::now();
+    files
+        .into_iter()
+        .filter_map(|(m, p)| {
+            let id = p.file_stem()?.to_string_lossy().to_string();
+            if id == cur {
+                return None;
+            }
+            // lint-allow(swallowed-error): an unreadable session file is left out of the list
+            let (title, n, br) = summary(&std::fs::read_to_string(&p).ok()?)?;
+            let age = super::age(now.duration_since(m).map_or(0, |d| d.as_secs()));
+            let mut meta = format!("{age}  ·  {n} messages");
+            if !br.is_empty() {
+                meta += &format!("  ·  {br}");
+            }
+            let title = match crate::proj::of_session(&id) {
+                Some(p) => format!("[{p}] {title}"),
+                None => title,
+            };
+            Some((id, one(&title, 120), meta))
+        })
+        .take(50)
+        .collect()
+}
+
+/// Title, message count and git branch of the session log `f`, or `None` when nothing in it makes a title.
+fn summary(f: &str) -> Option<(String, usize, String)> {
+    let (mut first, mut ct, mut at, mut sm, mut br) = (
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    );
+    let mut n = 0usize;
+    for l in f.lines() {
+        if !(l.contains("\"type\":\"user\"")
+            || l.contains("\"type\":\"assistant\"")
+            || l.contains("title\"")
+            || l.contains("\"summary\""))
+        {
+            continue;
+        }
+        // lint-allow(swallowed-error): a line that is not JSON is not an event, skip it
+        let Ok(o) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
+        match o["type"].as_str().unwrap_or("") {
+            "custom-title" => ct = sv(&o, "customTitle"),
+            "ai-title" => at = sv(&o, "aiTitle"),
+            "summary" => sm = sv(&o, "summary"),
+            "assistant" if o["isSidechain"] != true => n += 1,
+            "user" if o["isSidechain"] != true && o["isMeta"] != true => {
+                let c = &o["message"]["content"];
+                let t = match c {
+                    Value::String(t) => t.clone(),
+                    Value::Array(a) => a
+                        .iter()
+                        .filter(|x| x["type"] == "text")
+                        .filter_map(|x| x["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                };
+                if t.is_empty() || t.starts_with('<') || t.starts_with("[Request") {
+                    continue;
+                }
+                n += 1;
+                if first.is_empty() {
+                    first = t;
+                }
+                let b = sv(&o, "gitBranch");
+                if !b.is_empty() && b != "HEAD" {
+                    br = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    let title = [ct, at, sm, first]
+        .into_iter()
+        .find(|x| !x.trim().is_empty())
+        .unwrap_or_default();
+    (!title.is_empty()).then_some((title, n, br))
+}
+
 fn newest(cwd: &str) -> Option<String> {
     let mut v: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(pdir(cwd))
         // lint-allow(swallowed-error): a project folder that cannot be read has no sessions to resume
@@ -1996,7 +2113,7 @@ impl App {
         a.mname = "…".into();
         a.effs = String::new();
         a.cwd = rel(&std::env::current_dir()?.to_string_lossy());
-        a.wk = work_token().map(|_| ());
+        look_for_work();
         a.work = TOK.lock().ok().is_some_and(|t| t.is_some());
         a.bgw = std::fs::read_to_string(crate::bgfile())
             // lint-allow(swallowed-error): no background file simply means no background is set
@@ -2218,7 +2335,7 @@ impl App {
     }
 
     fn swok(&self) -> bool {
-        self.wk.is_some()
+        WORK.load(std::sync::atomic::Ordering::Relaxed)
             && swcmd()
                 .is_none_or(|p| clr(&self.en).is_some_and(|l| l.cmds.iter().any(|c| c.0 == p)))
     }
@@ -2390,12 +2507,11 @@ impl App {
             "switch" if self.swok() => self.lswitch(),
             x if self.swok() && swcmd().as_deref() == Some(x) => self.lswitch(),
             "resume" | "continue" if arg.is_empty() => {
-                let v = self.sessions();
-                if v.is_empty() {
-                    self.toast("no sessions here");
-                } else {
-                    self.rs = Some((v, 0));
-                }
+                let cwd = std::env::current_dir()
+                    .map(|d| d.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let (dir, cur) = (std::path::PathBuf::from(pdir(&cwd)), self.session_id());
+                self.rsopen(move || Ok(past(&dir, &cur)));
             }
             "resume" => self.lresume(arg.trim()),
             "help" if arg.is_empty() => self
@@ -2581,137 +2697,39 @@ impl App {
         });
     }
 
-    /// Up to 50 older sessions of the current folder, newest first, as (id, title, details) where the details are age, message count and git branch. The current session is left out.
-    pub fn sessions(&self) -> Vec<(String, String, String)> {
-        let cwd = std::env::current_dir()
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let cur = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
-        let Ok(rd) = std::fs::read_dir(pdir(&cwd)) else {
-            return vec![];
-        };
-        let now = std::time::SystemTime::now();
-        let mut v: Vec<(std::time::SystemTime, String, String, String)> = vec![];
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_none_or(|x| x != "jsonl") {
-                continue;
-            }
-            let id = p
-                .file_stem()
-                .map(|x| x.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if id == cur {
-                continue;
-            }
-            // lint-allow(swallowed-error): a session file without a readable mtime cannot be ordered, skip it
-            let Ok(m) = e.metadata().and_then(|m| m.modified()) else {
-                continue;
-            };
-            // lint-allow(swallowed-error): an unreadable session file is left out of the list
-            let Ok(f) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let (mut first, mut ct, mut at, mut sm, mut br) = (
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            );
-            let mut n = 0usize;
-            for l in f.lines() {
-                if !(l.contains("\"type\":\"user\"")
-                    || l.contains("\"type\":\"assistant\"")
-                    || l.contains("title\"")
-                    || l.contains("\"summary\""))
-                {
-                    continue;
-                }
-                // lint-allow(swallowed-error): a line that is not JSON is not an event, skip it
-                let Ok(o) = serde_json::from_str::<Value>(l) else {
-                    continue;
-                };
-                match o["type"].as_str().unwrap_or("") {
-                    "custom-title" => ct = sv(&o, "customTitle"),
-                    "ai-title" => at = sv(&o, "aiTitle"),
-                    "summary" => sm = sv(&o, "summary"),
-                    "assistant" if o["isSidechain"] != true => n += 1,
-                    "user" if o["isSidechain"] != true && o["isMeta"] != true => {
-                        let c = &o["message"]["content"];
-                        let t = match c {
-                            Value::String(t) => t.clone(),
-                            Value::Array(a) => a
-                                .iter()
-                                .filter(|x| x["type"] == "text")
-                                .filter_map(|x| x["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                            _ => String::new(),
-                        };
-                        if t.is_empty() || t.starts_with('<') || t.starts_with("[Request") {
-                            continue;
-                        }
-                        n += 1;
-                        if first.is_empty() {
-                            first = t;
-                        }
-                        let b = sv(&o, "gitBranch");
-                        if !b.is_empty() && b != "HEAD" {
-                            br = b;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let title = [ct, at, sm, first]
-                .into_iter()
-                .find(|x| !x.trim().is_empty())
-                .unwrap_or_default();
-            if title.is_empty() {
-                continue;
-            }
-            let s = now.duration_since(m).map(|d| d.as_secs()).unwrap_or(0);
-            let age = if s < 60 {
-                "just now".to_string()
-            } else if s < 3600 {
-                format!("{}m ago", s / 60)
-            } else if s < 86400 {
-                format!("{}h ago", s / 3600)
-            } else {
-                format!("{}d ago", s / 86400)
-            };
-            let mut meta = format!("{age}  ·  {n} messages");
-            if !br.is_empty() {
-                meta += &format!("  ·  {br}");
-            }
-            let title = match crate::proj::of_session(&id) {
-                Some(p) => format!("[{p}] {title}"),
-                None => title,
-            };
-            v.push((m, id, one(&title, 120), meta));
+    /// Switches between the personal and the work account, whose token the keyring gives in the background.
+    pub(crate) fn lswitch(&mut self) {
+        if self.work {
+            self.account(None);
+        } else if self.wtq.is_none() {
+            self.wtq = Some((self.busy, crate::job(work_token)));
+            self.toast("asking the keyring...");
         }
-        v.sort_by_key(|a| std::cmp::Reverse(a.0));
-        v.into_iter()
-            .take(50)
-            .map(|(_, id, t, m)| (id, t, m))
-            .collect()
     }
 
-    pub(crate) fn lswitch(&mut self) {
-        let to_work = !self.work;
-        let tok = if to_work {
-            match work_token() {
-                Some(t) => Some(t),
-                None => {
-                    self.bs
-                        .push(B::Sys(format!("no work token in the keyring ({})", tsvc())));
-                    return;
-                }
-            }
-        } else {
-            None
+    /// Finishes a switch to the work account once the keyring has answered.
+    pub(crate) fn swpoll(&mut self) {
+        let Some((was, r)) = &self.wtq else { return };
+        let got = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(t) => t,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
+        let started = self.busy && !*was;
+        self.wtq = None;
+        match got {
+            None => self
+                .bs
+                .push(B::Sys(format!("no work token in the keyring ({})", tsvc()))),
+            // a restart would cut off the message sent in the meantime
+            Some(_) if started => self.toast("a turn is running, /switch again when it is done"),
+            Some(t) => self.account(Some(t)),
+        }
+    }
+
+    /// Restarts Claude with the work account's token `tok`, or with the personal account.
+    fn account(&mut self, tok: Option<String>) {
+        let to_work = tok.is_some();
         if let Ok(mut t) = TOK.lock() {
             *t = tok;
         }
@@ -4454,6 +4472,50 @@ mod queue_tests {
             evs[1]["stderr"],
             "line 4\nline 5\nline 6\nline 7\nline 8\nline 9"
         );
+    }
+
+    #[test]
+    fn a_switch_waits_for_the_keyring_and_spares_a_new_turn() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.wtq = Some((false, rx));
+        a.swpoll();
+        assert!(a.wtq.is_some());
+        a.busy = true;
+        tx.send(Some("t".to_string())).unwrap();
+        a.swpoll();
+        assert!(a.wtq.is_none() && !a.work && a.busy);
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.wtq = Some((true, rx));
+        tx.send(None).unwrap();
+        a.swpoll();
+        assert!(matches!(a.bs.last(), Some(B::Sys(m)) if m.starts_with("no work token")));
+    }
+
+    #[test]
+    fn older_sessions_are_listed_newest_first_and_capped() {
+        let d = crate::scratch::Scratch::new("past");
+        let line = |t: &str| {
+            json!({"type": "user", "gitBranch": "dev", "message": {"content": t}}).to_string()
+        };
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for i in 0..60u64 {
+            let f = d.join(format!("s{i}.jsonl"));
+            std::fs::write(&f, line(&format!("prompt {i}"))).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(old + std::time::Duration::from_secs(i))
+                .unwrap();
+        }
+        std::fs::write(d.join("empty.jsonl"), "").unwrap();
+        std::fs::write(d.join("cur.jsonl"), line("current")).unwrap();
+        let v = past(d.path(), "cur");
+        assert_eq!(v.len(), 50);
+        assert_eq!((v[0].0.as_str(), v[0].1.as_str()), ("s59", "prompt 59"));
+        assert_eq!(v[0].2, "1h ago  ·  1 messages  ·  dev");
+        assert_eq!(v[49].0, "s10");
     }
 
     #[test]

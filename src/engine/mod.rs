@@ -148,6 +148,12 @@ pub(crate) enum Ev {
 /// A past session as (id, title, details) for the resume picker.
 pub(crate) type Sess = (String, String, String);
 
+/// Work that waits for the engine's CLI, so it runs on a thread: a session list.
+pub(crate) type List = Box<dyn FnOnce() -> Result<Vec<Sess>, String> + Send>;
+
+/// The same for a rewind: returns the id of the cut session, or `None` when nothing is left of it.
+pub(crate) type Cut = Box<dyn FnOnce() -> Result<Option<String>, String> + Send>;
+
 /// How long ago `secs` seconds are, such as `5m ago`.
 pub(crate) fn age(secs: u64) -> String {
     match secs {
@@ -223,8 +229,13 @@ pub(crate) trait Engine {
     fn lists_sessions(&self) -> bool {
         false
     }
-    /// Past sessions of the working folder, newest first, without the current one.
-    fn sessions(&mut self) -> Result<Vec<Sess>, String> {
+    /// The work that lists the past sessions of the working folder, newest first, without the
+    /// current one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when the engine cannot list its sessions.
+    fn sessions(&self) -> Result<List, String> {
         Err(format!("{} cannot list its sessions", self.name()))
     }
     /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always; returns events
@@ -263,9 +274,13 @@ pub(crate) trait Engine {
     /// # Errors
     ///
     /// Returns a message for the chat when the engine cannot rewind its session.
-    fn rewind(&mut self, _back: usize, _kept: &str) -> Result<(), String> {
+    ///
+    /// `None` when that is done, else the work left; its result goes to [`Engine::rewound`].
+    fn rewind(&mut self, _back: usize, _kept: &str) -> Result<Option<Cut>, String> {
         Err(format!("{} cannot rewind its session", self.name()))
     }
+    /// Continues with session `sid`, which the work of [`Engine::rewind`] cut.
+    fn rewound(&mut self, _sid: Option<String>) {}
 }
 
 /// The chat a rewind kept, as the start of a new session's first message, or `None` when
@@ -762,15 +777,14 @@ impl App {
 
     /// Opens the resume picker with the engine's past sessions.
     fn eresume(&mut self) {
-        let Some(e) = &mut self.en else { return };
+        let Some(e) = &self.en else { return };
         let got = if e.lists_sessions() {
             e.sessions()
         } else {
             Err(format!("/resume is not available with {}", e.name()))
         };
         match got {
-            Ok(v) if v.is_empty() => self.toast("no sessions here"),
-            Ok(v) => self.rs = Some((v, 0)),
+            Ok(list) => self.rsopen(list),
             Err(m) => self.toast(m),
         }
     }

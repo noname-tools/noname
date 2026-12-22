@@ -80,7 +80,7 @@ impl Proto for Codex {
         true
     }
 
-    fn sessions(&self, cwd: &str) -> Result<Vec<super::Sess>, String> {
+    fn sessions(cwd: &str) -> Result<Vec<super::Sess>, String> {
         let mut rpc = Rpc::start()?;
         rpc.call(
             "initialize",
@@ -100,7 +100,7 @@ impl Proto for Codex {
         Ok(threads(&r, super::now_secs()?))
     }
 
-    fn rewind(&mut self, sid: &str, back: usize) -> Result<Option<String>, String> {
+    fn rewind(sid: &str, back: usize) -> Result<Option<String>, String> {
         let mut rpc = Rpc::start()?;
         rpc.call(
             "initialize",
