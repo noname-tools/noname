@@ -45,7 +45,7 @@ pub(super) fn draw_rule(f: &mut Frame, a: &App, g: &Geo) {
 pub(super) fn draw_input(f: &mut Frame, a: &App, g: &Geo, (il, (cx, cy)): &Wrapped) {
     let sk = cy.saturating_sub(g.ih - 1);
     let ls = match &a.fs {
-        Some((q, ix)) => vec![find_bar(a, q, *ix, g.w)],
+        Some((q, _)) => vec![find_bar(a, q, g.w)],
         None => input_lines(a, g, il, sk),
     };
     f.render_widget(Paragraph::new(ls), g.col(g.iy, g.ih as u16));
@@ -158,9 +158,10 @@ fn hint(a: &App, j: usize, sk: usize, ih: usize, n: usize) -> Vec<Span<'static>>
     v
 }
 
-/// The bar that replaces the input during a search for `q` with hit `ix` selected.
-fn find_bar(a: &App, q: &str, ix: usize, w: usize) -> Line<'static> {
-    let n = a.fhits().len();
+/// The bar that replaces the input during a search for `q`.
+fn find_bar(a: &App, q: &str, w: usize) -> Line<'static> {
+    let hits = a.fhits();
+    let n = hits.len();
     let r = if q.is_empty() {
         "type to search  ·  esc close".to_string()
     } else if n == 0 {
@@ -168,7 +169,7 @@ fn find_bar(a: &App, q: &str, ix: usize, w: usize) -> Line<'static> {
     } else {
         format!(
             "{}/{n}  ·  enter older  ·  shift+enter newer  ·  esc close ",
-            ix + 1
+            a.fsel(&hits) + 1
         )
     };
     lr(

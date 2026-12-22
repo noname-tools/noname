@@ -836,8 +836,8 @@ pub struct App {
     pub imgs: Vec<(&'static str, Vec<u8>)>,
     /// Pasted blocks folded into `[pasted #N]` tokens in the input; entry N holds the full text.
     pub pst: Vec<String>,
-    /// Find bar (Ctrl+F): the search text and the index of the current match, if open.
-    pub fs: Option<(String, usize)>,
+    /// Find bar (Ctrl+F): the search text and where the current match starts (line, column), if open.
+    pub fs: Option<(String, (usize, usize))>,
     /// Chat size of the last frame as (total lines, visible lines).
     pub bv: Cell<(usize, usize)>,
     /// Whether the last turn has finished, shown as a check mark in the terminal title until the next key.
@@ -3590,15 +3590,21 @@ impl App {
             return vec![];
         }
         let raw: String = q.iter().collect();
+        let (raw, first) = (raw.as_bytes(), [q[0], q[0].to_ascii_uppercase()]);
+        let ascii = raw.is_ascii();
+        // most lines have no match, which the bytes tell much faster; only two letters outside of ASCII
+        // have a small form in it
+        let none = |l: &str| {
+            let b = l.as_bytes();
+            let mut at = (0..(b.len() + 1).saturating_sub(raw.len()))
+                .filter(|&i| first.iter().any(|&c| c as u32 == u32::from(b[i])));
+            ascii
+                && !at.any(|i| b[i..i + raw.len()].eq_ignore_ascii_case(raw))
+                && (l.is_ascii() || !l.contains(['\u{130}', '\u{212a}']))
+        };
         let mut o = vec![];
         for (i, l) in (self.org.get()..).zip(self.btx.borrow().iter()) {
-            // most lines are plain text without a match
-            if l.is_ascii()
-                && !l
-                    .as_bytes()
-                    .windows(raw.len())
-                    .any(|w| w.eq_ignore_ascii_case(raw.as_bytes()))
-            {
+            if none(l) {
                 continue;
             }
             let cs: Vec<char> = l.chars().collect();
@@ -3637,19 +3643,23 @@ impl App {
             .set((nb - bh).saturating_sub(s0).min(self.smax.get()));
     }
 
+    /// Which of the matches `hits` the find bar is on. More of them can come in above and below it.
+    pub fn fsel(&self, hits: &[(usize, usize, usize)]) -> usize {
+        let at = self.fs.as_ref().map_or((0, 0), |f| f.1);
+        hits.partition_point(|h| (h.0, h.1) <= at).saturating_sub(1)
+    }
+
     fn fgo(&mut self, d: i32) {
         let h = self.fhits();
-        let Some((_, ix)) = &mut self.fs else { return };
-        if h.is_empty() {
-            *ix = 0;
-            return;
-        }
-        let n = h.len() as i32;
-        *ix = match d {
-            0 => h.len() - 1,
-            _ => ((*ix as i32 + d).rem_euclid(n)) as usize,
+        let ix = match d {
+            0 => h.len().saturating_sub(1),
+            _ => (self.fsel(&h) as i32 + d).rem_euclid(h.len().max(1) as i32) as usize,
         };
-        let l = h[*ix].0;
+        let Some((_, at)) = &mut self.fs else { return };
+        let Some(&(l, x, _)) = h.get(ix) else {
+            return;
+        };
+        *at = (l, x);
         self.showline(l.saturating_sub(self.org.get()), /* top = */ false);
     }
 
@@ -3968,7 +3978,7 @@ impl App {
         match k.code {
             KeyCode::Up if k.modifiers.contains(Km::ALT) => self.jump(/* up = */ true),
             KeyCode::Down if k.modifiers.contains(Km::ALT) => self.jump(/* up = */ false),
-            KeyCode::Char('f') if ct => self.fs = Some((String::new(), 0)),
+            KeyCode::Char('f') if ct => self.fs = Some((String::new(), (0, 0))),
             KeyCode::Char('d') if ct && self.inp.is_empty() => self.leave(),
             KeyCode::Esc => {
                 let dbl = self.t.saturating_sub(self.le) < 18;
@@ -6167,7 +6177,7 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
         }
         "find" => {
             a.bs.push(B::T("docs are at https://docs.rs/ratatui/latest/ratatui/ and (see https://example.com/a?b=1).".into()));
-            a.fs = Some(("frame".into(), 1));
+            a.fs = Some(("frame".into(), (0, 0)));
         }
         "links" => {
             a.bs.push(B::T("Hier die Schienen, siehe [StarTech Rack-Schienen fuer 19 Zoll Serverschraenke](https://www.digitec.ch/de/s1/product/startech-2he-16688428):\n\n| Modell | Preis |\n|---|---|\n| [StarTech Server Rack Rails (UNIRAILS1UB)](https://www.digitec.ch/de/s1/product/startech-com-server-rack-rails-serverschrank-zubehoer-14569487) | 30 |\n| https://www.digitec.ch/de/s1/product/startech-com-2he-tiefenvestellbare-4830cm-19-server-rack-schienen | 40 |".into()));
@@ -6790,12 +6800,42 @@ mod fix_tests {
         let a = App::new();
         *a.btx.borrow_mut() = ["xİy İ".into(), "ABC abc".into()].into();
         let mut a = a;
-        a.fs = Some(("İ".into(), 0));
+        a.fs = Some(("İ".into(), (0, 0)));
         assert_eq!(*a.fhits(), vec![(0, 1, 1), (0, 4, 1)]);
-        a.fs = Some(("y".into(), 0));
+        a.fs = Some(("y".into(), (0, 0)));
         assert_eq!(*a.fhits(), vec![(0, 2, 1)]);
-        a.fs = Some(("bc".into(), 0));
+        a.fs = Some(("bc".into(), (0, 0)));
         assert_eq!(*a.fhits(), vec![(1, 1, 2), (1, 5, 2)]);
+        // the kelvin sign is a k too
+        *a.btx.borrow_mut() = ["\u{212a}elvin".into(), "· a K ·".into()].into();
+        a.fs = Some(("K".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(0, 0, 1), (1, 4, 1)]);
+    }
+
+    #[test]
+    fn the_match_stays_the_same_while_older_text_comes_in() {
+        let mut a = App::new();
+        let line = |i: usize| format!("needle {i}");
+        a.org.set(1000);
+        *a.btx.borrow_mut() = (10..20).map(line).collect();
+        a.bv.set((10, 4));
+        a.fs = Some(("needle".into(), (0, 0)));
+        a.fgo(0);
+        a.fgo(-1);
+        let on = |a: &App| {
+            let h = a.fhits();
+            a.btx.borrow()[h[a.fsel(&h)].0 - a.org.get()].clone()
+        };
+        assert_eq!(on(&a), "needle 18");
+        (0..10)
+            .rev()
+            .for_each(|i| a.btx.borrow_mut().push_front(line(i)));
+        a.org.set(990);
+        a.btv.update(|v| v + 1);
+        *a.fc.borrow_mut() = None;
+        assert_eq!(on(&a), "needle 18");
+        a.fgo(-1);
+        assert_eq!(on(&a), "needle 17");
     }
 
     #[test]

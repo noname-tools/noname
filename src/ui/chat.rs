@@ -205,18 +205,16 @@ fn set_links(
 
 /// Highlights the hits of an open search; the current one is reversed.
 fn mark_hits(buf: &mut Buffer, a: &App, g: &Geo, seen: &Seen) {
-    let Some((_, ix)) = &a.fs else {
-        return;
-    };
-    let x0 = g.x0;
+    let (x0, hits) = (g.x0, a.fhits());
+    let ix = a.fsel(&hits);
     let org = a.org.get();
-    for (j, &(i, x, hw)) in a.fhits().iter().enumerate() {
+    for (j, &(i, x, hw)) in hits.iter().enumerate() {
         let Some(y) = i.checked_sub(org).and_then(|i| seen.row(i)) else {
             continue;
         };
         for xx in x0 + x as u16..(x0 + (x + hw) as u16).min(x0 + g.w as u16) {
             if let Some(c) = buf.cell_mut((xx, y)) {
-                if j == *ix {
+                if j == ix {
                     c.modifier.insert(Modifier::REVERSED | Modifier::BOLD);
                 } else {
                     c.modifier.insert(Modifier::UNDERLINED);

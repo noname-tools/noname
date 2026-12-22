@@ -367,11 +367,10 @@ impl Lv {
         // a claude that dies may have written a prompt down without reporting it
         if let Ok(d) = std::env::current_dir()
             && crate::sweep::valid(&self.sid)
-            && let Ok(f) = std::fs::read_to_string(format!(
-                "{}/{}.jsonl",
-                pdir(&d.to_string_lossy()),
-                self.sid
-            ))
+            && let Ok(f) = tail(
+                &format!("{}/{}.jsonl", pdir(&d.to_string_lossy()), self.sid),
+                TAIL,
+            )
         {
             self.catchup(&f);
         }
@@ -2233,6 +2232,28 @@ pub(crate) fn pdir_pub(cwd: &str) -> String {
 
 fn pdir(cwd: &str) -> String {
     format!("{}/projects/{}", claude_dir(), esc(cwd))
+}
+
+/// How much of the end of a transcript is read for prompts a dead claude did not report.
+const TAIL: u64 = 16 << 20;
+
+/// The last `max` bytes of the file `p`, from the first whole line in them on.
+fn tail(p: &str, max: u64) -> io::Result<String> {
+    use std::io::{Read, Seek};
+    let mut f = std::fs::File::open(p)?;
+    // one byte earlier, to see whether the cut falls between two lines
+    let from = f.metadata()?.len().saturating_sub(max.saturating_add(1));
+    f.seek(io::SeekFrom::Start(from))?;
+    let mut b = Vec::new();
+    f.read_to_end(&mut b)?;
+    let at = if from == 0 {
+        0
+    } else {
+        b.iter()
+            .position(|&c| c == b'\n')
+            .map_or(b.len(), |i| i + 1)
+    };
+    Ok(String::from_utf8_lossy(&b[at..]).into_owned())
 }
 
 fn esc(cwd: &str) -> String {
@@ -5581,6 +5602,17 @@ mod queue_tests {
         assert_eq!((a.inp.as_str(), a.users().len()), ("next", 1));
         a.ev(json!({"type": "control_response", "response": {"subtype": "success", "request_id": "rwf-1", "response": {"canRewind": true}}}));
         assert!(clr(&a.en).is_some_and(|l| !l.rewinding()));
+    }
+
+    #[test]
+    fn the_end_of_a_transcript_starts_on_a_whole_line() {
+        let s = crate::scratch::Scratch::new("tail");
+        let f = s.join("t.jsonl");
+        std::fs::write(&f, "first\nsecond\nthird\n").unwrap();
+        let p = f.to_string_lossy();
+        assert_eq!(tail(&p, 8).unwrap(), "third\n");
+        assert_eq!(tail(&p, 13).unwrap(), "second\nthird\n");
+        assert_eq!(tail(&p, 100).unwrap(), "first\nsecond\nthird\n");
     }
 
     #[test]
