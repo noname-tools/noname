@@ -749,8 +749,8 @@ pub struct App {
     pub bgw: Option<&'static str>,
     /// Whether the work account (token from the keyring) is in use.
     pub work: bool,
-    /// `/switch` waiting for the work token from the keyring, and whether a turn ran when it was asked for.
-    wtq: Option<(bool, std::sync::mpsc::Receiver<Option<String>>)>,
+    /// `/switch` waiting for the work token from the keyring.
+    wtq: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// Rewind picker: selected user message and the chosen option (0 code and conversation, 1 conversation, 2 code), if open.
     pub rw: Option<(usize, Option<usize>)>,
     /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.

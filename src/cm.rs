@@ -30,7 +30,7 @@ pub(crate) fn tools() -> Value {
     }])
 }
 
-fn uuid() -> String {
+pub(crate) fn uuid() -> String {
     let mut b = [0u8; 16];
     let ok = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| io::Read::read_exact(&mut f, &mut b))
@@ -511,6 +511,8 @@ impl Run {
 
 pub(crate) enum Se {
     Ev(Value),
+    /// A prompt arrived in the transcript: its uuid and text.
+    Said(String, String),
     Done(Value),
     Out(String),
     Ask(String),
@@ -694,7 +696,12 @@ impl Sess {
         self.sl = slash(t);
         // lint-allow(result-to-default): when the images cannot be saved the text is still sent
         let fs = save(&self.dir, &mut self.nimg, imgs).unwrap_or_default();
-        if std::mem::take(&mut self.cold) {
+        if let Some((f, p)) = &mut self.pend {
+            // the first message still waits for Claude Code to start, so this one goes along with it
+            f.extend(fs);
+            p.push('\n');
+            p.push_str(t);
+        } else if std::mem::take(&mut self.cold) {
             self.pend = Some((fs, t.to_string()));
         } else {
             self.typein(&fs, t);
@@ -804,6 +811,9 @@ impl Sess {
             if v["isSidechain"] == true || v["isMeta"] == true {
                 continue;
             }
+            if let Some((u, t)) = crate::engine::claude::queued(&v) {
+                out.push(Se::Said(u, t));
+            }
             match v["type"].as_str().unwrap_or("") {
                 "assistant" => {
                     self.act = true;
@@ -848,6 +858,11 @@ impl Sess {
                             v["tool_use_result"] = r;
                         }
                         out.push(Se::Ev(v));
+                    } else if v["isCompactSummary"] != true
+                        && let Some(u) = v["uuid"].as_str()
+                    {
+                        let t = crate::engine::claude::rtext(&v["message"]);
+                        out.push(Se::Said(u.to_string(), t));
                     }
                 }
                 _ => {}
@@ -1113,6 +1128,31 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         s.poll();
         assert!(s.pend.is_none() && s.busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_sent_before_the_start_waits_with_the_first() {
+        let first = (vec![PathBuf::from("a.png")], "first".to_string());
+        let (mut s, _tty) = fake(Some(first), "starting");
+        s.send("second", &[("image/png", b"x")]);
+        let p = s.pend.as_ref().unwrap();
+        assert_eq!((p.0.len(), p.1.as_str()), (2, "first\nsecond"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompts_in_the_transcript_are_reported() {
+        let (mut s, _tty) = fake(None, READY);
+        let l = [
+            json!({"type": "user", "uuid": "u1", "message": {"content": "hello"}}),
+            json!({"type": "user", "uuid": "u2", "isMeta": true, "message": {"content": "meta"}}),
+            json!({"type": "user", "uuid": "u3", "isCompactSummary": true, "message": {"content": "sum"}}),
+        ];
+        std::fs::write(&s.tr, l.map(|x| format!("{x}\n")).concat()).unwrap();
+        let mut evs = vec![];
+        s.read(&mut evs);
+        assert!(matches!(&evs[..], [Se::Said(u, t)] if u == "u1" && t == "hello"));
     }
 
     #[cfg(unix)]
