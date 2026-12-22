@@ -272,8 +272,7 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
     } else if let Some(c) = k.strip_prefix("cmd:") {
         let o = super::tools::shell(c)
             .output()
-            // lint-allow(flattened-error): the message is shown in the chat, which takes text
-            .map_err(|e| format!("{}: key command failed: {e}", p.name))?;
+            .map_err(|e| format!("{}: key command failed: {}", p.name, crate::sys::why(&e)))?;
         if !o.status.success() {
             let er = String::from_utf8_lossy(&o.stderr);
             let why = er.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
@@ -286,8 +285,8 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
         }
         String::from_utf8_lossy(&o.stdout).into_owned()
     } else if let Some(f) = k.strip_prefix("file:") {
-        // lint-allow(flattened-error): the message is shown in the chat, which takes text
-        std::fs::read_to_string(f).map_err(|e| format!("{}: key file {f}: {e}", p.name))?
+        std::fs::read_to_string(f)
+            .map_err(|e| format!("{}: key file {f}: {}", p.name, crate::sys::why(&e)))?
     } else {
         k.to_string()
     };

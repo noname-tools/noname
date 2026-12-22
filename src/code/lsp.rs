@@ -486,7 +486,10 @@ impl Lsp {
         if self.inp.stuck() {
             // reaped at once, so that `dead` says so in the same tick
             if let Err(e) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
-                ev.push(Event::Note(format!("language server: {e}")));
+                ev.push(Event::Note(format!(
+                    "language server: {}",
+                    crate::sys::why(&e)
+                )));
             }
             ev.push(Event::Note(
                 "language server stopped: it does not read any more".into(),
@@ -515,7 +518,10 @@ impl Lsp {
             };
             let r = json!({"jsonrpc": "2.0", "id": id, "result": result});
             if let Err(e) = self.write(&r) {
-                return Some(Event::Note(format!("language server: {e}")));
+                return Some(Event::Note(format!(
+                    "language server: {}",
+                    crate::sys::why(&e)
+                )));
             }
             return None;
         }
@@ -563,7 +569,10 @@ impl Lsp {
                 q.insert(0, init);
                 for m in q {
                     if let Err(e) = self.write(&m) {
-                        return Some(Event::Note(format!("language server: {e}")));
+                        return Some(Event::Note(format!(
+                            "language server: {}",
+                            crate::sys::why(&e)
+                        )));
                     }
                 }
                 None

@@ -88,6 +88,8 @@ pub(crate) enum Ev {
     Reply(String),
     /// A system line.
     Sys(String),
+    /// What went wrong, why, and what to do: a line of its own in the chat.
+    Err(String),
     /// End of turn summary: tokens used and seconds taken (`None` counts from the prompt).
     Recap { tok: u64, secs: Option<f32> },
     /// The run failed: tool calls still running end as failed instead of done.
@@ -408,9 +410,12 @@ pub(crate) fn tail(ls: &[&str]) -> Vec<Ln> {
 /// Says why engine `nm` did not start.
 pub(crate) fn spawn_err(nm: &str, e: &io::Error) -> String {
     if e.kind() == io::ErrorKind::NotFound {
-        format!("{nm} not found")
+        format!("{nm} not found  ·  install it, or pick another model with /model")
     } else {
-        format!("{nm} failed to start: {e}")
+        format!(
+            "{nm} failed to start: {}  ·  check that `{nm}` runs in a terminal",
+            crate::sys::why(e)
+        )
     }
 }
 
@@ -579,7 +584,7 @@ impl App {
             // the chat that goes along was not delivered, so the next message takes it
             self.carry = carry;
             self.busy = was;
-            self.bs.push(B::Sys(m));
+            self.fail(format!("the message was not sent: {m}"));
         } else if let Some(l) = claude::cl(&mut self.en) {
             l.sent(at, &text);
         }
@@ -697,7 +702,10 @@ impl App {
                         "now on claude  ·  the chat so far goes along with the next message",
                     );
                 }
-                Err(e) => self.toast(format!("claude did not start: {e}")),
+                Err(e) => self.fail(format!(
+                    "claude did not start: {}  ·  check that `claude` runs in a terminal",
+                    crate::sys::why(&e)
+                )),
             }
             return;
         }
@@ -776,6 +784,10 @@ impl App {
         }
         if over {
             self.busy = false;
+        } else if self.busy
+            && let Some(l) = claude::cl(&mut self.en)
+        {
+            l.cutting();
         }
         self.sb = None;
         self.bs.push(B::Sys("interrupted".into()));
@@ -947,6 +959,7 @@ impl App {
             Ev::Todo(t) => self.todo = t,
             Ev::Reply(t) => self.bs.push(B::T(t)),
             Ev::Sys(t) => self.bs.push(B::Sys(t)),
+            Ev::Err(t) => self.fail(t),
             Ev::Recap { tok, secs } => {
                 let secs = secs.unwrap_or((self.t - self.t0) as f32 * 0.033);
                 self.bs
@@ -1062,7 +1075,7 @@ impl App {
                 } else if text.trim().is_empty()
                     && let Some(x) = why
                 {
-                    self.bs.push(B::Sys(x));
+                    self.fail(x);
                 }
             }
             Ev::Cost {
@@ -1136,7 +1149,7 @@ mod tests {
     #[test]
     fn spawn_errors_say_what_happened() {
         let e = io::Error::from(io::ErrorKind::NotFound);
-        assert_eq!(spawn_err("codex", &e), "codex not found");
+        assert!(spawn_err("codex", &e).starts_with("codex not found  ·  "));
         let e = io::Error::other("batch file arguments are invalid");
         assert!(spawn_err("codex", &e).contains("batch file arguments are invalid"));
     }
@@ -1329,7 +1342,7 @@ mod tests {
         a.submit();
         assert!(
             a.bs.iter()
-                .any(|b| matches!(b, B::Sys(m) if m.contains("not found")))
+                .any(|b| matches!(b, B::Err(m) if m.contains("not found")))
         );
         a.inp = "again".into();
         a.submit();

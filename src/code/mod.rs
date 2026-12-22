@@ -109,7 +109,9 @@ pub struct Code {
     branch: Option<String>,
     heads: HashMap<PathBuf, Vec<String>>,
     gm: std::cell::RefCell<HashMap<PathBuf, Marks>>,
-    srx: Option<Receiver<Vec<Hit>>>,
+    srx: Option<Receiver<Result<Vec<Hit>, String>>>,
+    /// Why the last project search could not run.
+    serr: String,
     ls: bool,
     servers: HashMap<&'static str, Lsp>,
     nols: HashSet<&'static str>,
@@ -191,6 +193,7 @@ impl Code {
             heads: HashMap::new(),
             gm: std::cell::RefCell::new(HashMap::new()),
             srx: None,
+            serr: String::new(),
             ls: true,
             servers: HashMap::new(),
             nols: HashSet::new(),
@@ -288,7 +291,10 @@ impl Code {
             && let Ok(v) = rx.try_recv()
         {
             if let Some(Prompt::Grep { hits, sel, .. }) = &mut self.prompt {
-                *hits = v;
+                (*hits, self.serr) = match v {
+                    Ok(v) => (v, String::new()),
+                    Err(e) => (vec![], e),
+                };
                 *sel = 0;
             }
             self.srx = None;
@@ -307,7 +313,7 @@ impl Code {
             self.tsel = None;
         }
         if let Ok(e) = self.errs.1.try_recv() {
-            self.say(format!("tabs not saved: {e}"));
+            self.say(format!("tabs not saved: {}", crate::sys::why(&e)));
         }
         if self.grx.is_none() && self.gt.is_none_or(|t| t.elapsed() >= GPOLL) {
             self.gt = Some(Instant::now());
@@ -513,7 +519,10 @@ impl Code {
             }
             if let Some(l) = self.servers.get_mut(lang) {
                 if let Err(e) = l.sync(&b.path, lang, &b.l) {
-                    self.msg = Some((format!("language server: {e}"), Instant::now()));
+                    self.msg = Some((
+                        format!("language server: {}", crate::sys::why(&e)),
+                        Instant::now(),
+                    ));
                 }
                 self.sent.insert(b.path.clone(), b.rev);
                 self.stime = Instant::now();
@@ -562,7 +571,10 @@ impl Code {
         let l = self.servers.get_mut(b.lang.name)?;
         if self.sent.get(&b.path) != Some(&b.rev) {
             if let Err(e) = l.sync(&b.path, b.lang.name, &b.l) {
-                self.msg = Some((format!("language server: {e}"), Instant::now()));
+                self.msg = Some((
+                    format!("language server: {}", crate::sys::why(&e)),
+                    Instant::now(),
+                ));
                 return None;
             }
             self.sent.insert(b.path.clone(), b.rev);
@@ -574,7 +586,7 @@ impl Code {
         if let Some((l, b)) = self.server()
             && let Err(e) = l.complete(&b.path, b.cur)
         {
-            self.say(format!("language server: {e}"));
+            self.say(format!("language server: {}", crate::sys::why(&e)));
         }
     }
 
@@ -787,7 +799,7 @@ impl Code {
         match self.server() {
             Some((l, b)) => {
                 if let Err(e) = l.definition(&b.path, b.cur) {
-                    self.say(format!("language server: {e}"));
+                    self.say(format!("language server: {}", crate::sys::why(&e)));
                 }
             }
             None => self.say("no language server for this file"),
@@ -927,6 +939,7 @@ impl Code {
         if let Some(Prompt::Grep { q, hits, .. }) = &mut self.prompt {
             if q.chars().count() < 2 {
                 hits.clear();
+                self.serr.clear();
                 self.srx = None;
                 return;
             }
@@ -1188,7 +1201,7 @@ impl Code {
         if let Some(l) = self.servers.get_mut(b.lang.name)
             && let Err(e) = l.close(&b.path)
         {
-            self.say(format!("language server: {e}"));
+            self.say(format!("language server: {}", crate::sys::why(&e)));
         }
         self.act = self.act.min(self.tabs.len().saturating_sub(1));
         if self.tabs.is_empty() {
@@ -1216,7 +1229,7 @@ impl Code {
                 if let Some(l) = self.servers.get_mut(lang)
                     && let Err(e) = l.saved(&p)
                 {
-                    self.say(format!("language server: {e}"));
+                    self.say(format!("language server: {}", crate::sys::why(&e)));
                 }
             }
             Err(e) if e.to_string() == "changed on disk" => {
@@ -1225,7 +1238,10 @@ impl Code {
                     "{name} changed on disk  ·  ctrl+s again overwrites it"
                 ));
             }
-            Err(e) => self.say(format!("not saved: {e}")),
+            Err(e) => self.say(format!(
+                "{name} not saved: {}  ·  check that you may write it",
+                crate::sys::why(&e)
+            )),
         }
     }
 
@@ -1652,6 +1668,8 @@ impl Code {
             if hits.is_empty() {
                 let t = if q.chars().count() < 2 {
                     "type at least two letters"
+                } else if !self.serr.is_empty() {
+                    &self.serr
                 } else {
                     "nothing found"
                 };

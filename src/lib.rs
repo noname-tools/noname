@@ -242,7 +242,9 @@ pub mod pal {
         ALL.get_or_init(|| {
             let (files, bad) = files();
             for n in bad {
-                eprintln!("noname: theme file {n} is unreadable or over 64 KB, skipped");
+                crate::report(format!(
+                    "theme file {n} was skipped: it cannot be read or is over 64 KB  ·  fix or remove it"
+                ));
             }
             let all = merge(&files).leak();
             RwLock::new(Loaded { files, all })
@@ -631,6 +633,8 @@ pub enum B {
     Ask(Ask),
     /// A system line, such as `interrupted` or a command result.
     Sys(String),
+    /// What did not work, why, and what to do about it.
+    Err(String),
     /// End-of-turn recap line (time, tokens, cost) and the tick it was added at.
     Rc(String, u64),
 }
@@ -829,7 +833,7 @@ pub struct App {
     /// `/phone`: this window receives text spoken on the phone.
     ph: Option<phone::Ph>,
     /// Move or delete of the session files `/clear` left behind, running in the background.
-    pub swr: Option<std::sync::mpsc::Receiver<String>>,
+    pub swr: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Stats tab of the settings panel: the session log scan, running in the background.
     pub sts: Option<std::sync::mpsc::Receiver<serde_json::Value>>,
     /// Clipboard read for a paste, running in the background (PowerShell or osascript can take a second).
@@ -1372,12 +1376,41 @@ impl App {
         self.toast = Some((s.into(), self.t + 60));
     }
 
+    /// Puts a line into the chat that says what did not work, why and what to do. The same line
+    /// is not repeated before the next message, so something that fails on every tick shows once.
+    pub(crate) fn fail(&mut self, m: impl Into<String>) {
+        let m = m.into();
+        let said = self
+            .bs
+            .iter()
+            .rev()
+            .take_while(|b| !matches!(b, B::U(..)))
+            .any(|b| matches!(b, B::Err(x) if *x == m));
+        if said {
+            return;
+        }
+        // what covers the chat covers the line too
+        let short = m.split("  ·  ").next().unwrap_or_default().to_string();
+        let over = self.over();
+        match &mut self.code {
+            Some(c) if self.cv => c.say(short),
+            _ if over => self.toast(short),
+            _ => {}
+        }
+        self.bs.push(B::Err(m));
+    }
+
+    /// Shows what was reported from places that have no chat to write into.
+    fn complaints(&mut self) {
+        let v = std::mem::take(&mut *errs());
+        for m in v {
+            self.fail(m);
+        }
+    }
+
     /// Advances one tick: runs background polls, timers and update checks, then plays the next scripted step or pumps the live engine.
     pub fn step(&mut self) {
         self.t += 1;
-        if let Some(e) = cfgerr() {
-            self.toast(e);
-        }
         self.dlgsync();
         self.fpoll();
         if let Some((s, true)) = self.tk
@@ -1402,7 +1435,10 @@ impl App {
             && let Ok(m) = r.try_recv()
         {
             self.swr = None;
-            self.toast(m);
+            match m {
+                Ok(m) => self.toast(m),
+                Err(m) => self.fail(m),
+            }
         }
         if let Some(r) = &self.sts {
             match r.try_recv() {
@@ -1454,11 +1490,18 @@ impl App {
                         "noname updated to {r}  ·  restart to use it"
                     )));
                 }
-                upd::Up::Skip(m) | upd::Up::Fail(m) => {
+                upd::Up::Skip(m) => {
                     if f {
                         self.toast(format!("update  {m}"));
                     }
                     self.ups = m;
+                }
+                upd::Up::Fail(m) => {
+                    // the menu row has room for the first part only
+                    self.ups = m.split("  ·  ").next().unwrap_or_default().to_string();
+                    if f {
+                        self.fail(format!("update did not work: {m}"));
+                    }
                 }
             }
         }
@@ -2099,6 +2142,7 @@ impl App {
             }
             .into(),
             Setting::SessionFiles => match sweep::mode() {
+                m if sweep::halted() => format!("{}, but off in this window", m.name()),
                 sweep::Mode::Off => "off, kept by claude".into(),
                 sweep::Mode::Move => "move to the folder below".into(),
                 sweep::Mode::Delete => "delete".into(),
@@ -2142,7 +2186,10 @@ impl App {
                 let t = upd::track().next();
                 match upd::set_track(t) {
                     Ok(()) => self.toast(format!("updates  {}", t.name())),
-                    Err(e) => self.toast(format!("updates not saved: {e}")),
+                    Err(e) => self.fail(format!(
+                        "the update choice was not saved: {}  ·  check your config folder",
+                        sys::why(&e)
+                    )),
                 }
             }
             Setting::DefaultEngine => {
@@ -2195,8 +2242,10 @@ impl App {
             }
             Setting::SessionFiles => {
                 let m = sweep::mode().next();
-                sweep::set_mode(m);
-                self.toast(format!("session files on /clear  {}", m.name()));
+                match sweep::set_mode(m) {
+                    Ok(()) => self.toast(format!("session files on /clear  {}", m.name())),
+                    Err(e) => self.fail(e),
+                }
             }
             Setting::MoveFolder => {
                 self.ns = None;
@@ -3067,10 +3116,18 @@ impl App {
             v.into_iter()
                 .map(|p| {
                     if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAXIMG) {
-                        return Err(format!("image too large  {}", p.display()));
+                        return Err(format!(
+                            "the image was not attached: {} is too large  ·  attach a smaller one",
+                            shown_path(&p.to_string_lossy())
+                        ));
                     }
-                    // lint-allow(flattened-error): the string is the message shown to the user
-                    std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+                    std::fs::read(&p).map_err(|e| {
+                        format!(
+                            "the image was not attached: {}  ·  check {}",
+                            sys::why(&e),
+                            shown_path(&p.to_string_lossy())
+                        )
+                    })
                 })
                 .collect()
         });
@@ -3088,7 +3145,7 @@ impl App {
         for x in v {
             match x {
                 Ok(b) => self.attach(b),
-                Err(e) => self.toast(e),
+                Err(e) => self.fail(e),
             }
         }
     }
@@ -3102,8 +3159,8 @@ impl App {
         };
         self.opq = None;
         if !ok {
-            self.toast(
-                "the window opacity could not be changed; set it in your terminal's own settings",
+            self.fail(
+                "the window opacity could not be changed: the terminal refused it  ·  set it in your terminal's own settings",
             );
         }
         let Some(v) = self.opw.take() else { return };
@@ -3117,8 +3174,8 @@ impl App {
         if sys::opacity_runs() {
             self.opq = Some(job(set));
         } else if !set() {
-            self.toast(
-                "the window opacity could not be changed; set it in your terminal's own settings",
+            self.fail(
+                "the window opacity could not be changed: the terminal refused it  ·  set it in your terminal's own settings",
             );
         }
     }
@@ -3213,7 +3270,10 @@ impl App {
             img::Clip::Files(v) => self.files(v),
             img::Clip::Text(t) => self.paste(t),
             img::Clip::Empty if !self.clip.is_empty() => self.paste(self.clip.clone()),
-            img::Clip::Empty => self.toast("clipboard is empty"),
+            img::Clip::Empty => match img::trouble() {
+                Some(m) => self.fail(m),
+                None => self.toast("clipboard is empty"),
+            },
         }
     }
 
@@ -3349,8 +3409,10 @@ impl App {
             self.rs = None;
             self.rq.clear();
         }
-        if let Some(m) = why.or_else(|| none.then(|| "no sessions here".into())) {
-            self.toast(m);
+        match why {
+            Some(m) => self.fail(m),
+            None if none => self.toast("no sessions here"),
+            None => {}
         }
     }
 
@@ -3422,7 +3484,9 @@ impl App {
             None => Ok(None),
         };
         match r {
-            Err(m) => self.toast(format!("rewind failed: {m}")),
+            Err(m) => self.fail(format!(
+                "rewind did not work: {m}  ·  the chat is as it was"
+            )),
             Ok(None) => self.rwcut(i, mode),
             Ok(Some(cut)) => {
                 // the engine stopped its turn, and nothing is sent until the session is cut
@@ -3460,7 +3524,9 @@ impl App {
                 }
                 self.rwcut(i, mode);
             }
-            Err(m) => self.toast(format!("rewind failed: {m}")),
+            Err(m) => self.fail(format!(
+                "rewind did not work: {m}  ·  the chat is as it was"
+            )),
         }
     }
 
@@ -3635,8 +3701,8 @@ impl App {
             });
             return;
         }
-        copy(&x);
-        self.toast(format!("copied {} lines", x.lines().count()));
+        let sys = copy(&x);
+        self.copied(x, sys);
     }
 
     /// Matches of the find bar in the chat text as (line, column, width). A long chat takes a while to
@@ -4959,6 +5025,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         for _ in 0..due.saturating_sub(done).min(10) {
             a.step();
         }
+        a.complaints();
         done = due;
         if std::env::var("NONAME_MOCK").is_err() {
             let sid = a.resume_args();
@@ -5403,30 +5470,63 @@ pub fn setlay(i: usize, v: usize) {
     wcfg(&f, body);
 }
 
-/// Reads a text file; `None` when it is missing (the normal case) and, after a message on stderr, when it cannot be read.
+/// Reads a text file; `None` when it is missing (the normal case) and, after a report, when it cannot be read.
 pub(crate) fn readopt(p: impl AsRef<std::path::Path>) -> Option<String> {
     let p = p.as_ref();
     match std::fs::read_to_string(p) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
-            eprintln!("noname: cannot read {}: {e}", p.display());
+            report(format!(
+                "a file could not be read: {}  ·  check {}",
+                sys::why(&e),
+                shown_path(&p.to_string_lossy())
+            ));
             None
         }
     }
 }
 
-/// Removes a file; a file that is already gone is fine, any other failure is reported on stderr.
+/// Removes a file; a file that is already gone is fine, any other failure is reported.
 pub(crate) fn rmfile(p: impl AsRef<std::path::Path>) {
     let p = p.as_ref();
     if let Err(e) = std::fs::remove_file(p)
         && e.kind() != io::ErrorKind::NotFound
     {
-        eprintln!("noname: cannot remove {}: {e}", p.display());
+        report(format!(
+            "a file could not be removed: {}  ·  delete {} by hand",
+            sys::why(&e),
+            shown_path(&p.to_string_lossy())
+        ));
     }
 }
 
-static CFGERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Errors that wait for the window to show them. An `eprintln!` would write into the picture.
+static ERRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn errs() -> std::sync::MutexGuard<'static, Vec<String>> {
+    ERRS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Held by the tests that look into the queue, so none takes away what another one put there.
+#[cfg(test)]
+pub(crate) static ERRS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keeps `m` for the chat; without a window it also goes to stderr.
+pub(crate) fn report(m: String) {
+    let mut v = errs();
+    if !v.contains(&m) {
+        if !TERM_ON.load(std::sync::atomic::Ordering::SeqCst) {
+            warn(format_args!("noname: {m}"));
+        }
+        v.push(m);
+    }
+}
+
+/// `p` as the user writes it: the home folder as `~`.
+pub(crate) fn shown_path(p: &str) -> String {
+    sys::tilde(p, &sys::home()).unwrap_or_else(|| p.to_string())
+}
 
 pub(crate) fn strip_note(v: &str) -> &str {
     let v = v.trim();
@@ -5435,19 +5535,26 @@ pub(crate) fn strip_note(v: &str) -> &str {
         .map_or(v, |(i, _)| v[..i].trim_end())
 }
 
-pub(crate) fn wcfg(f: &str, b: impl AsRef<[u8]>) {
-    let r = match std::path::Path::new(f).parent() {
+/// Writes the setting file `f`, or says why that did not work.
+pub(crate) fn scfg(f: &str, b: impl AsRef<[u8]>) -> Result<(), String> {
+    match std::path::Path::new(f).parent() {
         Some(d) => sys::private_dir(d).and_then(|()| sys::save(f, b)),
         None => sys::save(f, b),
-    };
-    if let Err(e) = r {
-        let mut g = CFGERR.lock().unwrap_or_else(|p| p.into_inner());
-        *g = Some(format!("setting not saved ({f}): {e}"));
     }
+    .map_err(|e| {
+        format!(
+            "setting not saved: {}  ·  check that you may write {}",
+            sys::why(&e),
+            shown_path(f)
+        )
+    })
 }
 
-fn cfgerr() -> Option<String> {
-    CFGERR.lock().unwrap_or_else(|p| p.into_inner()).take()
+/// `scfg` for callers that go on either way: the failure is reported.
+pub(crate) fn wcfg(f: &str, b: impl AsRef<[u8]>) {
+    if let Err(m) = scfg(f, b) {
+        report(m);
+    }
 }
 
 /// Path of the file that stores the default permission mode.
@@ -5758,7 +5865,7 @@ impl App {
                     "phone  on: what you say on the phone lands here  ·  /phone off to stop",
                 );
             }
-            Err(e) => self.toast(format!("phone  {e}")),
+            Err(e) => self.fail(format!("/phone did not start: {e}")),
         }
     }
 
@@ -6836,6 +6943,49 @@ mod fix_tests {
     }
 
     #[test]
+    fn an_error_stays_in_the_chat_once_until_the_next_message() {
+        let mut a = App::new();
+        let n = |a: &App| a.bs.iter().filter(|b| matches!(b, B::Err(_))).count();
+        a.fail("x did not work");
+        a.fail("x did not work");
+        assert_eq!(n(&a), 1);
+        a.bs.push(B::U("again".into(), String::new()));
+        a.fail("x did not work");
+        assert_eq!(n(&a), 2);
+    }
+
+    #[test]
+    fn every_setting_that_was_not_saved_shows_up_with_its_reason() {
+        let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let d = scratch::Scratch::new("unsaved");
+        std::fs::write(d.join("file"), "x").unwrap();
+        for f in ["file/one", "file/two"] {
+            wcfg(&d.join(f).to_string_lossy(), "on");
+        }
+        let mut a = App::new();
+        a.complaints();
+        for f in ["one", "two"] {
+            assert!(
+                a.bs.iter().any(|b| matches!(b, B::Err(m)
+                    if m.starts_with("setting not saved: ") && m.ends_with(f) && !m.contains("os error"))),
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_of_the_last_answer_says_when_no_clipboard_tool_took_it() {
+        let mut a = App::new();
+        a.bs.push(B::T("one answer".into()));
+        a.copylast(/* code = */ false);
+        assert!(
+            a.toast.as_ref().is_some_and(|t| t.0.contains("no wl-copy")),
+            "{:?}",
+            a.toast
+        );
+    }
+
+    #[test]
     fn setting_writes_keep_other_keys() {
         assert_eq!(
             layset("input=top\nmodel=off\n", "model", "bottom"),
@@ -7212,7 +7362,7 @@ mod fix_tests {
         tx.send(false).unwrap();
         a.step();
         assert!(a.opq.is_none());
-        assert!(a.toast.is_some_and(|t| t.0.contains("opacity")));
+        assert!(matches!(a.bs.last(), Some(B::Err(m)) if m.contains("opacity")));
     }
 
     #[test]

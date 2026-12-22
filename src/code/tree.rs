@@ -389,10 +389,20 @@ pub struct Hit {
 const MAXH: usize = 300;
 
 /// Lines under `root` that contain `q`, ignoring case, using ripgrep or `git grep`.
-pub fn grep(root: &Path, q: &str) -> Vec<Hit> {
-    let out = if crate::sys::which("rg").is_some() {
-        let mut c = Command::new("rg");
-        c.current_dir(root).args([
+///
+/// # Errors
+///
+/// Says why it could not search, which is not the same as finding nothing.
+pub fn grep(root: &Path, q: &str) -> Result<Vec<Hit>, String> {
+    let rg = crate::sys::which("rg").is_some();
+    grep_with(root, q, rg)
+}
+
+fn grep_with(root: &Path, q: &str, rg: bool) -> Result<Vec<Hit>, String> {
+    let mut c = Command::new(if rg { "rg" } else { "git" });
+    c.current_dir(root);
+    if rg {
+        c.args([
             "--line-number",
             "--no-heading",
             "--color=never",
@@ -403,19 +413,31 @@ pub fn grep(root: &Path, q: &str) -> Vec<Hit> {
             "--",
             q,
         ]);
-        crate::sys::guard(&mut c)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
-        git(
-            root,
-            &["grep", "-n", "-I", "-F", "-i", "--untracked", "-e", q],
-        )
-    };
-    out.map_or_else(Vec::new, |o| hits(&o))
+        c.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+            .args(["grep", "-n", "-I", "-F", "-i", "--untracked", "-e", q]);
+    }
+    let o = crate::sys::guard(&mut c)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "could not search: {}  ·  install ripgrep (rg)",
+                crate::sys::why(&e)
+            )
+        })?;
+    // both end with 1 when nothing matched; rg also ends with 2 when only some files failed
+    if matches!(o.status.code(), Some(0 | 1)) || !o.stdout.is_empty() {
+        return Ok(hits(&String::from_utf8_lossy(&o.stdout)));
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    if !rg && err.contains("not a git repository") {
+        return Err("could not search: not a git folder  ·  install ripgrep (rg)".into());
+    }
+    let l = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Err(format!("could not search: {}", l.trim()))
 }
 
 /// Parses `path:line:text` lines from ripgrep or `git grep`.
@@ -466,6 +488,15 @@ pub fn score(p: &str, q: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_search_that_cannot_run_says_so() {
+        let s = crate::scratch::Scratch::new("code-grep");
+        std::fs::write(s.join("a.txt"), "needle").unwrap();
+        let e = grep_with(s.path(), "needle", /* rg = */ false).unwrap_err();
+        assert!(e.starts_with("could not search: not a git folder"), "{e}");
+    }
 
     #[test]
     fn a_late_listing_selects_what_was_revealed() {

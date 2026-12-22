@@ -930,14 +930,23 @@ impl Sess {
         let _ = feed(&mut self.w, b);
     }
 
-    pub(crate) fn send(&mut self, t: &str, imgs: &[(&str, &[u8])]) {
+    /// The files of the images `imgs`; when they cannot be saved the text is still sent, and it says so.
+    fn kept(&mut self, imgs: &[(&str, &[u8])]) -> Vec<PathBuf> {
+        save(&self.dir, &mut self.nimg, imgs).unwrap_or_else(|e| {
+            crate::report(format!(
+                "your message went without its images: {}  ·  attach them again",
+                crate::sys::why(&e)
+            ));
+            vec![]
+        })
+    }
+
+    pub(crate) fn send(&mut self, t: &str, imgs: &[(&str, &[u8])]) -> Result<(), String> {
         if self.busy && self.pend.is_none() {
             // Claude Code takes it in during the turn or runs it after the turn
             self.wait.push(t.to_string());
-            // lint-allow(result-to-default): when the images cannot be saved the text is still sent
-            let fs = save(&self.dir, &mut self.nimg, imgs).unwrap_or_default();
-            self.typein(&fs, t, /* clear = */ false);
-            return;
+            let fs = self.kept(imgs);
+            return self.typein(&fs, t, /* clear = */ false);
         }
         // lint-allow(drop-call-result): the stop file is usually absent, and a stale one is removed by poll
         let _ = std::fs::remove_file(&self.sig);
@@ -950,8 +959,7 @@ impl Sess {
         self.more = false;
         self.next = None;
         self.sl = slash(t);
-        // lint-allow(result-to-default): when the images cannot be saved the text is still sent
-        let fs = save(&self.dir, &mut self.nimg, imgs).unwrap_or_default();
+        let fs = self.kept(imgs);
         if let Some((f, p)) = &mut self.pend {
             // the first message still waits for Claude Code to start, so this one goes along with it
             f.extend(fs);
@@ -959,14 +967,16 @@ impl Sess {
             p.push_str(t);
         } else if std::mem::take(&mut self.cold) {
             self.pend = Some((fs, t.to_string()));
-        } else {
-            self.typein(&fs, t, self.cut.is_some());
+        } else if let Err(e) = self.typein(&fs, t, self.cut.is_some()) {
+            self.busy = false;
+            return Err(e);
         }
+        Ok(())
     }
 
     /// Types `t` and the images `fs` into Claude Code and sends them. With `clear` the prompt box is
     /// emptied first: Claude Code puts an interrupted message back into it.
-    fn typein(&mut self, fs: &[PathBuf], t: &str, clear: bool) {
+    fn typein(&mut self, fs: &[PathBuf], t: &str, clear: bool) -> Result<(), String> {
         let mut b = vec![];
         for f in fs {
             b.push(format!("\x1b[200~{}\x1b[201~", clean(&f.to_string_lossy())));
@@ -977,10 +987,12 @@ impl Sess {
             format!(" {}", clean(t))
         };
         b.push(format!("\x1b[200~{t}\x1b[201~"));
-        // lint-allow(swallowed-error): without a second handle to the terminal there is nothing to type into
-        let Ok(mut w) = self.w.try_clone() else {
-            return;
-        };
+        let mut w = self.w.try_clone().map_err(|e| {
+            format!(
+                "your message was not sent to code mode: {}  ·  send it again",
+                crate::sys::why(&e)
+            )
+        })?;
         let gap = if fs.is_empty() { 0 } else { 300 };
         let ps = clear.then(|| std::sync::Arc::clone(&self.ps));
         std::thread::spawn(move || {
@@ -1001,6 +1013,7 @@ impl Sess {
             // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
             let _ = feed(&mut w, b"\r");
         });
+        Ok(())
     }
 
     pub(crate) fn key(&mut self, t: &str) {
@@ -1026,8 +1039,11 @@ impl Sess {
         let Some(m) = self.menu.clone() else { return };
         let keys = m.keys(picks, text);
         self.told();
-        // lint-allow(swallowed-error): without a second handle to the terminal there is nothing to type into
         let Ok(mut w) = self.w.try_clone() else {
+            crate::report(
+                "your answer did not reach code mode  ·  press esc and send your message again"
+                    .into(),
+            );
             return;
         };
         std::thread::spawn(move || {
@@ -1253,7 +1269,9 @@ impl Sess {
             if let Some((fs, t)) = self.pend.take() {
                 self.t0 = Instant::now();
                 self.sl = slash(&t);
-                self.typein(&fs, &t, /* clear = */ false);
+                if let Err(e) = self.typein(&fs, &t, /* clear = */ false) {
+                    out.push(Se::Fail(e));
+                }
             }
             return out;
         }
@@ -1593,7 +1611,7 @@ pub(crate) mod tests {
         let (mut s, _tty) = fake(Some((vec![], "delete everything".into())), "starting");
         s.int();
         assert!(!s.busy && s.pend.is_none());
-        s.send("something else", &[]);
+        s.send("something else", &[]).expect("sent");
         assert_eq!(
             s.pend.as_ref().map(|p| p.1.as_str()),
             Some("something else")
@@ -1609,9 +1627,27 @@ pub(crate) mod tests {
     fn a_message_sent_before_the_start_waits_with_the_first() {
         let first = (vec![PathBuf::from("a.png")], "first".to_string());
         let (mut s, _tty) = fake(Some(first), "starting");
-        s.send("second", &[("image/png", b"x")]);
+        s.send("second", &[("image/png", b"x")]).expect("sent");
         let p = s.pend.as_ref().unwrap();
         assert_eq!((p.0.len(), p.1.as_str()), (2, "first\nsecond"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn images_that_cannot_be_saved_are_not_dropped_without_a_word() {
+        let _g = crate::ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let first = (vec![], "first".to_string());
+        let (mut s, _tty) = fake(Some(first), "starting");
+        let gone = s.dir.join("gone");
+        let dir = std::mem::replace(&mut s.dir, gone);
+        s.send("look", &[("image/png", b"x")])
+            .expect("the text goes on");
+        s.dir = dir;
+        assert!(
+            crate::errs()
+                .iter()
+                .any(|m| m.starts_with("your message went without its images: "))
+        );
     }
 
     /// Writes `v` to the end of the transcript of `s`.
@@ -1638,7 +1674,7 @@ pub(crate) mod tests {
         // the note of an interrupt can come after the next message is out
         let (mut s, _tty) = fake(None, READY);
         s.int();
-        s.send("go on", &[]);
+        s.send("go on", &[]).expect("sent");
         append(&s, &cut);
         s.read(&mut evs);
         assert!(s.busy);
@@ -1648,7 +1684,7 @@ pub(crate) mod tests {
     #[test]
     fn a_queued_message_keeps_the_session_busy_until_it_ran() {
         let (mut s, _tty) = fake(None, READY);
-        s.send("then  this", &[]);
+        s.send("then  this", &[]).expect("sent");
         let mut evs = vec![];
         s.end(&mut evs);
         assert!(s.busy && s.next.is_some());
@@ -1677,7 +1713,7 @@ pub(crate) mod tests {
         assert!(!s.busy);
         // taken in while the turn still ran, so its end is the end of both
         s.busy = true;
-        s.send("and that", &[]);
+        s.send("and that", &[]).expect("sent");
         s.took("and that");
         s.end(&mut evs);
         assert!(!s.busy);
@@ -1718,7 +1754,7 @@ pub(crate) mod tests {
     #[test]
     fn a_queued_message_that_never_runs_does_not_hang() {
         let (mut s, _tty) = fake(None, READY);
-        s.send("lost", &[]);
+        s.send("lost", &[]).expect("sent");
         let mut evs = vec![];
         s.end(&mut evs);
         let t = Instant::now();
@@ -1754,7 +1790,7 @@ pub(crate) mod tests {
             assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
         }
         s.int();
-        s.send("hi", &[]);
+        s.send("hi", &[]).expect("sent");
         let mut f = std::fs::File::from(tty);
         let (mut got, mut b) = (vec![], [0; 64]);
         while !got.ends_with(b"\r") {

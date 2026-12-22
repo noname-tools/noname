@@ -15,6 +15,17 @@ Any terminal works. noname looks best with true colour, for example in kitty, We
 
 ## Common problems
 
+### Where errors show up
+
+When something does not work, noname writes a red line starting with `!` into the chat: what did not work, why, and what you can do. It stays there, unlike the short notes at the bottom. The same line is not repeated until you send your next message. Short notes at the bottom are only for things that worked, such as "copied".
+
+| What you see | What to do |
+|---|---|
+| `codex stopped in the middle of the answer: …` (also opencode, agy) | The half answer is not complete. Read the reason and send the message again. |
+| `setting not saved: …` | The setting could not be written. Check that you may write the file that is named. |
+| `pasting did not work: wl-paste or xclip is not installed` | Install wl-clipboard (Wayland) or xclip. |
+| `could not search: …` in the code view | Install ripgrep (`rg`), or open a folder that uses git. |
+
 ### "claude not found"
 
 noname could not start the `claude` command. The full message is:
@@ -91,7 +102,7 @@ Open `/noname` and look at the **check for updates** row. It shows your version 
 | updates stay `off` and cannot be turned on | `NONAME_NO_UPDATE` is set in your environment. Unset it or set it to `0`. |
 | `installed, restart to use` | The update is done. Quit noname and start it again. |
 | `needs curl` or `needs tar` | Install that tool. |
-| `could not reach github` | No connection to GitHub right now. noname tries again later. |
+| `could not reach github` | No connection to GitHub right now, or GitHub was asked too often. noname tries again later. |
 | `another noname is updating` | A second noname window is already doing it. |
 
 noname checks at most every 6 hours, at start. On the `stable` track a nightly release is never installed, so it can be a while between updates.

@@ -18,6 +18,8 @@ pub(crate) struct Lv {
     inp: crate::sys::Pipe,
     /// Whether the user was told that Claude does not take its input.
     deaf: bool,
+    /// When esc asked the running turn to end, until it has.
+    int: Option<Instant>,
     rx: Receiver<Value>,
     ch: Child,
     rid: u64,
@@ -53,6 +55,9 @@ pub(crate) struct Lv {
     #[cfg_attr(windows, allow(dead_code))]
     cre: bool,
 }
+
+/// How long claude may take to end a turn after esc.
+const ENDS: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A transcript a thread reads. The thread gives up once this is dropped.
 struct Load {
@@ -296,8 +301,7 @@ impl Lv {
             self.cs = None;
         }
         if let Some(c) = &mut self.cs {
-            c.send(txt, &im);
-            return Ok(());
+            return c.send(txt, &im);
         }
         self.cre = false;
         let cwd = std::env::current_dir()
@@ -322,7 +326,10 @@ impl Lv {
                 self.cs = Some(c);
                 Ok(())
             }
-            Err(e) => Err(format!("code mode could not start: {e}")),
+            Err(e) => Err(format!(
+                "code mode could not start: {}  ·  /codemode off goes on without it",
+                crate::sys::why(&e)
+            )),
         }
     }
 
@@ -338,6 +345,11 @@ impl Lv {
             .find_map(|x| PM.iter().position(|p| x["mode"] == *p))?;
         self.args = with_mode(&self.args, PM[m]);
         Some(m)
+    }
+
+    /// Notes that esc asked the running turn to end; `lpoll` ends a claude that never does.
+    pub(crate) fn cutting(&mut self) {
+        self.int = Some(Instant::now());
     }
 
     /// Whether a Code Mode message waits for the session to start again.
@@ -1770,9 +1782,19 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
         ("system", "bridge_state") => match e["state"].as_str().unwrap_or("") {
             "connected" => Ev::Toast("remote control  connected".into()),
             "reconnecting" => Ev::Toast("remote control  reconnecting…".into()),
-            "failed" | "disconnected" | "ended" | "off" | "policy_disabled" => {
+            "disconnected" | "ended" | "off" => {
                 l.rc = false;
                 Ev::Toast(format!("remote control  {}", sv(&e, "state")))
+            }
+            "failed" => {
+                l.rc = false;
+                Ev::Err(
+                    "remote control stopped working  ·  /remote-control turns it on again".into(),
+                )
+            }
+            "policy_disabled" => {
+                l.rc = false;
+                Ev::Err("remote control did not work: your organization has switched it off  ·  ask your administrator".into())
             }
             _ => return Ok(vec![]),
         },
@@ -1837,7 +1859,7 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 if r.is_empty() {
                     String::new()
                 } else {
-                    format!(" by {r}")
+                    format!(" by {}", denier(&r))
                 }
             ))
         }
@@ -2053,6 +2075,7 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
         }
         ("result", _) => {
             l.ctrl("get", json!({"subtype": "get_settings"}));
+            let cut = l.int.take().is_some();
             let tot = e["total_cost_usd"].as_f64().unwrap_or(0.0);
             let u = &e["usage"];
             // cache reads repeat the whole context on every call, so they are shown apart
@@ -2067,7 +2090,7 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 Ev::End {
                     text: sv(&e, "result"),
                     error: e["is_error"] == true,
-                    why: rerr(&e),
+                    why: rerr(&e, cut),
                 },
                 Ev::Cost {
                     secs: e["duration_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0,
@@ -2292,8 +2315,20 @@ fn b36(mut n: u64) -> String {
 fn past(
     dir: &std::path::Path,
     cur: &str,
-) -> impl Iterator<Item = (String, String, String)> + use<> {
-    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+) -> Result<impl Iterator<Item = (String, String, String)> + use<>, String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => Some(rd),
+        // a folder nobody has chatted in yet
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "the sessions could not be listed: {}  ·  check {}",
+                crate::sys::why(&e),
+                crate::shown_path(&dir.to_string_lossy())
+            ));
+        }
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
         .into_iter()
         .flatten()
         .flatten()
@@ -2305,7 +2340,7 @@ fn past(
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let now = std::time::SystemTime::now();
     let cur = cur.to_string();
-    files
+    let rows = files
         .into_iter()
         .filter_map(move |(m, p)| {
             let id = p.file_stem()?.to_string_lossy().to_string();
@@ -2325,7 +2360,8 @@ fn past(
             };
             Some((id, one(&title, 120), meta))
         })
-        .take(50)
+        .take(50);
+    Ok(rows)
 }
 
 /// Title, message count and git branch of the session log `f`, or `None` when nothing in it makes a title.
@@ -2406,8 +2442,23 @@ fn newest(cwd: &str) -> Option<String> {
     v.pop().map(|x| x.1)
 }
 
-fn rerr(e: &Value) -> Option<String> {
+/// What denied a tool call, from the reason `r` Claude Code gives.
+fn denier(r: &str) -> &str {
+    match r {
+        "rule" | "subcommandResults" => "one of your rules  ·  /permissions shows them",
+        "mode" => "the permission mode  ·  shift+tab changes it",
+        "hook" => "a hook  ·  /hooks shows them",
+        "classifier" => "auto mode",
+        _ => r,
+    }
+}
+
+/// Why the turn that ended with the result `e` failed; an end the user asked for (`cut`) is none.
+fn rerr(e: &Value, cut: bool) -> Option<String> {
     let st = sv(e, "subtype");
+    if cut && st == "error_during_execution" {
+        return None;
+    }
     let es: Vec<String> = e["errors"]
         .as_array()
         .map(|a| {
@@ -2417,10 +2468,14 @@ fn rerr(e: &Value) -> Option<String> {
                         .map(str::to_string)
                         .unwrap_or_else(|| x.to_string())
                 })
-                .filter(|x| !x.trim().is_empty())
+                // notes for the developers of Claude Code
+                .filter(|x| !x.trim().is_empty() && !x.starts_with("[ede_diagnostic]"))
                 .collect()
         })
         .unwrap_or_default();
+    if es.is_empty() && st == "error_during_execution" {
+        return Some("the answer broke off  ·  send the message again".into());
+    }
     let kind = st.strip_prefix("error_").unwrap_or(&st).replace('_', " ");
     if !es.is_empty() {
         Some(format!("{kind}: {}", one(&es.join("; "), 300)))
@@ -2624,6 +2679,7 @@ impl App {
         a.en = Some(Box::new(Lv {
             inp,
             deaf: false,
+            int: None,
             rx,
             ch,
             rid: 0,
@@ -2881,7 +2937,10 @@ impl App {
                 let old = self.session_id();
                 let n = App::live(args);
                 if let Err(e) = &n {
-                    self.bs.push(B::Sys(format!("clear failed: {e}")));
+                    self.fail(format!(
+                        "/clear did not work: {}  ·  the old session goes on",
+                        crate::sys::why(e)
+                    ));
                 }
                 if let Ok(mut n) = n {
                     n.tc = self.t;
@@ -2895,7 +2954,7 @@ impl App {
             }
             "clear-folder" => match crate::sweep::set_folder(arg) {
                 Ok(f) => self.toast(format!("move folder  {f}")),
-                Err(e) => self.toast(format!("move folder  {e}")),
+                Err(e) => self.fail(format!("move folder not changed: {e}")),
             },
             "model" if self.pickmodel(arg.trim()).is_some() => {
                 // switch right here, so the name on screen changes at once instead of at the next turn
@@ -2985,7 +3044,7 @@ impl App {
                     .map(|d| d.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let (dir, cur) = (std::path::PathBuf::from(pdir(&cwd)), self.session_id());
-                self.rsopen(move || Ok(past(&dir, &cur)));
+                self.rsopen(move || past(&dir, &cur));
             }
             "resume" => self.lresume(arg.trim()),
             "help" if arg.is_empty() => self
@@ -3057,7 +3116,7 @@ impl App {
         if let Some(e) = &mut self.en
             && let Err(m) = e.send(&p)
         {
-            self.bs.push(B::Sys(m));
+            self.fail(format!("the command was not sent: {m}"));
         }
     }
 
@@ -3139,7 +3198,10 @@ impl App {
         let sid = self.session_id();
         if sid.is_empty() {
             if let Err(e) = self.respawn() {
-                self.toast(format!("claude did not start: {e}"));
+                self.fail(format!(
+                    "claude did not start: {}  ·  check that `claude` runs in a terminal",
+                    crate::sys::why(&e)
+                ));
             }
         } else {
             // the command may have changed the session, so the chat is read again
@@ -3152,9 +3214,10 @@ impl App {
                     self.bs.push(B::T(o));
                 }
             }
-            Err(e) => self
-                .bs
-                .push(B::Sys(format!("/{cmd}: Claude Code could not start: {e}"))),
+            Err(e) => self.fail(format!(
+                "/{cmd} did not run: Claude Code could not start ({})  ·  check that `claude` runs in a terminal",
+                crate::sys::why(&e)
+            )),
         }
     }
 
@@ -3183,9 +3246,18 @@ impl App {
             .stderr(Stdio::null());
         tokenv(&mut c);
         guard(&mut c);
-        let Ok(mut ch) = c.spawn() else {
-            self.toast("btw failed");
-            return;
+        let mut ch = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                let why = match e.kind() {
+                    io::ErrorKind::NotFound => "claude was not found".into(),
+                    _ => crate::sys::why(&e),
+                };
+                self.fail(format!(
+                    "/btw did not work: {why}  ·  install Claude Code, or check that `claude` runs in a terminal"
+                ));
+                return;
+            }
         };
         track(&ch);
         let rx = rd(ch.stdout.take().expect("stdout is piped above"));
@@ -3227,9 +3299,10 @@ impl App {
         };
         self.wtq = None;
         match got {
-            None => self
-                .bs
-                .push(B::Sys(format!("no work token in the keyring ({})", tsvc()))),
+            None => self.fail(format!(
+                "the work account was not switched on: the keyring holds no token  ·  store one as {}",
+                tsvc()
+            )),
             // a restart would cut off the message sent in the meantime
             // another engine was picked in the meantime
             Some(_) if !self.claude() => {}
@@ -3250,7 +3323,10 @@ impl App {
             l.cs = None;
         }
         if let Err(e) = self.respawn() {
-            self.toast(format!("claude did not start: {e}"));
+            self.fail(format!(
+                "claude did not start: {}  ·  check that `claude` runs in a terminal",
+                crate::sys::why(&e)
+            ));
             return;
         }
         self.work = to_work;
@@ -3294,7 +3370,11 @@ impl App {
         if let Some(n) = &n
             && let Err(e) = std::fs::create_dir_all(profdir(n))
         {
-            self.toast(format!("cannot create {}: {e}", profdir(n)));
+            self.fail(format!(
+                "the profile was not created: {}  ·  check {}",
+                crate::sys::why(&e),
+                crate::shown_path(&profdir(n))
+            ));
             return;
         }
         setprofile(n.clone());
@@ -3336,7 +3416,10 @@ impl App {
         o.extend(["--resume".into(), id.to_string()]);
         match App::live(o) {
             Ok(n) => self.adopt(n),
-            Err(e) => self.toast(format!("could not resume: {e}")),
+            Err(e) => self.fail(format!(
+                "the session could not be resumed: {}",
+                crate::sys::why(&e)
+            )),
         }
     }
 
@@ -3406,9 +3489,9 @@ impl App {
             return true;
         }
         if self.respawn().is_err() || self.en.as_mut().is_some_and(|e| !e.alive()) {
-            self.bs.push(B::Sys(
-                "claude is not running and could not be restarted".into(),
-            ));
+            self.fail(
+                "claude is not running and could not be restarted  ·  check that `claude` runs in a terminal",
+            );
             return false;
         }
         true
@@ -3539,7 +3622,7 @@ impl App {
                 self.busy = true;
                 self.sb = None;
             }
-            Err(m) => self.bs.push(B::Sys(m)),
+            Err(m) => self.fail(m),
         }
     }
 
@@ -3603,7 +3686,7 @@ impl App {
                 }
                 self.busy = false;
                 self.sb = None;
-                self.bs.push(B::Sys(m));
+                self.fail(m);
             }
         }
     }
@@ -3734,7 +3817,10 @@ impl App {
                     l.sid = if ran { id } else { String::new() };
                 }
                 if ran && let Err(e) = self.respawn() {
-                    self.toast(format!("claude did not start: {e}"));
+                    self.fail(format!(
+                        "claude did not start: {}  ·  check that `claude` runs in a terminal",
+                        crate::sys::why(&e)
+                    ));
                     return;
                 }
             }
@@ -4044,6 +4130,10 @@ impl App {
                 b.fin = true;
             }
             "_eof" => {
+                if b.full.is_empty() {
+                    b.full = "no answer: claude stopped before it said anything  ·  try /btw again"
+                        .into();
+                }
                 b.fin = true;
                 if let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take()) {
                     bury(&mut c, || ());
@@ -4287,14 +4377,17 @@ impl App {
                         .filter(|w| w.1)
                         .map(|w| w.0);
                     match (n, conv) {
-                        (_, Some(_)) if r["subtype"] == "error" => self.bs.push(B::Sys(format!(
+                        (_, Some(_)) if r["subtype"] == "error" => self.fail(format!(
                             "files not restored, so the conversation stays too: {}. Rewind only the conversation to go on without the files.",
                             sv(r, "error").trim_end_matches('.')
-                        ))),
+                        )),
                         (_, Some(i)) => self.rconv(i),
                         (Some(n), None) => self.toast(format!("restored {n} files")),
                         (None, None) if r["subtype"] == "error" => {
-                            self.toast(format!("files not restored  {}", one(&sv(r, "error"), 40)))
+                            self.fail(format!(
+                                "files not restored: {}  ·  restore them with git or by hand",
+                                one(&sv(r, "error"), 200)
+                            ))
                         }
                         (None, None) => self.toast("files restored"),
                     }
@@ -4355,7 +4448,10 @@ impl App {
                     }
                 } else if id.starts_with("mcr") || id.starts_with("mct") {
                     if r["subtype"] == "error" {
-                        self.toast(one(&sv(r, "error"), 60));
+                        self.fail(format!(
+                            "the MCP server did not connect: {}  ·  see /mcp",
+                            one(&sv(r, "error"), 200)
+                        ));
                     }
                     self.ctrl("mcs", json!({"subtype": "mcp_status"}));
                 } else if id.starts_with("dif") {
@@ -4400,12 +4496,18 @@ impl App {
                         k.items = rows;
                     }
                     if r["subtype"] == "error" {
-                        self.toast(one(&sv(r, "error"), 60));
+                        self.fail(format!(
+                            "the changes could not be listed: {}  ·  check them with git diff",
+                            one(&sv(r, "error"), 200)
+                        ));
                     }
                     self.diff = Some(d);
                 } else if id.starts_with("rcn") {
                     if r["subtype"] == "error" {
-                        self.toast(format!("remote control  {}", one(&sv(r, "error"), 60)));
+                        self.fail(format!(
+                            "remote control did not start: {}  ·  try /remote-control again",
+                            one(&sv(r, "error"), 200)
+                        ));
                     } else {
                         if let Some(l) = cl(&mut self.en) {
                             l.rc = true;
@@ -4420,13 +4522,19 @@ impl App {
                     }
                 } else if id.starts_with("rcf") {
                     if r["subtype"] == "error" {
-                        self.toast(format!("remote control  {}", one(&sv(r, "error"), 60)));
+                        self.fail(format!(
+                            "remote control was not switched off: {}  ·  try /remote-control again",
+                            one(&sv(r, "error"), 200)
+                        ));
                     } else {
                         self.bs.push(B::Sys("remote control off".into()));
                     }
                 } else if id.starts_with("stp") {
                     if r["subtype"] == "error" {
-                        self.toast(format!("not stopped  {}", one(&sv(r, "error"), 40)));
+                        self.fail(format!(
+                            "the task was not stopped: {}  ·  press esc to stop the whole turn",
+                            one(&sv(r, "error"), 200)
+                        ));
                     }
                 } else if id.starts_with("ctx") {
                     let t = p["totalTokens"].as_f64().unwrap_or(0.0);
@@ -4474,7 +4582,14 @@ impl App {
             "_eof" => {
                 self.busy = false;
                 let mut lost = 0;
+                let mut status = String::new();
                 if let Some(l) = cl(&mut self.en) {
+                    // none while it still runs, and then there is nothing to tell
+                    if let Ok(Some(s)) = l.ch.try_wait()
+                        && !s.success()
+                    {
+                        status = format!(" ({s})");
+                    }
                     bury(&mut l.ch, || ());
                     l.dead = true;
                     l.areq = None;
@@ -4499,7 +4614,9 @@ impl App {
                 }
                 self.qa = None;
                 self.sb = None;
-                self.bs.push(B::Sys("claude exited".into()));
+                self.fail(format!(
+                    "claude exited{status}  ·  your next message starts it again"
+                ));
                 for l in sv(&e, "stderr").lines() {
                     self.bs.push(B::Sys(one(l, 200)));
                 }
@@ -4587,6 +4704,15 @@ impl App {
                 ));
             }
         }
+        if self.busy
+            && let Some(l) = cl(&mut self.en)
+            && l.int.is_some_and(|t| t.elapsed() > ENDS)
+        {
+            l.int = None;
+            bury(&mut l.ch, || ());
+            self.bs
+                .push(B::Sys("claude did not react to esc and is ended".into()));
+        }
         let Some(l) = cl(&mut self.en) else { return };
         let got = match l.load.as_ref().map(|x| x.rx.try_recv()) {
             None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
@@ -4656,7 +4782,10 @@ impl App {
         }
         #[cfg(unix)]
         if let Err(e) = self.uncode() {
-            self.toast(format!("rewind failed: {e}"));
+            self.fail(format!(
+                "rewind did not work: {}  ·  nothing was changed",
+                crate::sys::why(&e)
+            ));
             return;
         }
         if let Some(l) = cl(&mut self.en) {
@@ -4719,7 +4848,10 @@ impl App {
         let (ch, inp, rx) = match spawn(&ex) {
             Ok(x) => x,
             Err(e) => {
-                self.toast(format!("rewind failed: {e}"));
+                self.fail(format!(
+                    "rewind did not work: claude did not start ({})  ·  the chat is as it was",
+                    crate::sys::why(&e)
+                ));
                 return;
             }
         };
@@ -4745,6 +4877,7 @@ impl App {
         self.en = Some(Box::new(Lv {
             inp,
             deaf: false,
+            int: None,
             rx,
             ch,
             rid: 0,
@@ -4792,8 +4925,9 @@ impl App {
 
 /// The line for older messages that error `e` keeps from being shown.
 fn unshown(e: &io::Error) -> B {
-    B::Sys(format!(
-        "the older messages cannot be shown: {e}  ·  Claude still knows them"
+    B::Err(format!(
+        "the older messages cannot be shown: {}  ·  Claude still knows them",
+        crate::sys::why(e)
     ))
 }
 
@@ -5317,12 +5451,14 @@ mod arg_tests {
     fn result_errors_are_shown() {
         let e = json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "errors": ["Reached maximum number of turns (3)"]});
         assert_eq!(
-            rerr(&e).as_deref(),
+            rerr(&e, true).as_deref(),
             Some("max turns: Reached maximum number of turns (3)")
         );
-        let e = json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
-        assert_eq!(rerr(&e).as_deref(), Some("during execution"));
-        assert_eq!(rerr(&json!({"subtype": "success"})), None);
+        let e = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[ede_diagnostic] result_type=user"]});
+        let m = rerr(&e, false).unwrap_or_default();
+        assert!(m.starts_with("the answer broke off"), "{m}");
+        assert_eq!(rerr(&e, true), None, "the user stopped it");
+        assert_eq!(rerr(&json!({"subtype": "success"}), false), None);
     }
 }
 
@@ -5345,6 +5481,7 @@ mod queue_tests {
         a.en = Some(Box::new(Lv {
             inp,
             deaf: false,
+            int: None,
             rx,
             ch,
             rid: 0,
@@ -5494,7 +5631,7 @@ mod queue_tests {
     #[test]
     fn older_messages_can_be_skipped_and_never_go_missing_silently() {
         let last = |a: &App| match a.bs.last() {
-            Some(B::Sys(t)) => t.clone(),
+            Some(B::Sys(t) | B::Err(t)) => t.clone(),
             _ => String::new(),
         };
         let (mut a, _c) = fake();
@@ -5542,6 +5679,32 @@ mod queue_tests {
     }
 
     #[test]
+    fn a_turn_that_never_ends_after_esc_is_ended() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.stop();
+        assert!(a.busy, "claude says when the turn is over");
+        a.lpoll();
+        let l = cl(&mut a.en).expect("claude runs");
+        assert!(!exited(&mut l.ch));
+        l.int = Instant::now().checked_sub(ENDS * 2);
+        a.lpoll();
+        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("did not react to esc")));
+        buried();
+        a.ev(json!({"type": "_eof"}));
+        assert!(!a.busy);
+
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.stop();
+        a.ev(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[ede_diagnostic] x"], "usage": {}}));
+        assert!(!a.busy && cl(&mut a.en).is_some_and(|l| l.int.is_none()));
+        assert!(!a.bs.iter().any(|b| matches!(b, B::Err(_))));
+    }
+
+    #[test]
     fn a_child_that_ignores_its_end_does_not_hold_up_the_window() {
         let mut c = Command::new("sh")
             .args(["-c", "trap '' TERM; echo; while :; do sleep 0.05; done"])
@@ -5560,6 +5723,33 @@ mod queue_tests {
     }
 
     #[test]
+    fn what_claude_refuses_is_said_in_the_chat_with_its_whole_reason() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        let why =
+            "the server answered with a very long explanation that does not fit into a footer";
+        for id in ["mcr-1", "rcn-1", "rcf-1", "rwf-9"] {
+            a.ev(json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": why}}));
+            assert!(
+                matches!(a.bs.last(), Some(B::Err(t)) if t.contains(why)),
+                "{id}"
+            );
+        }
+        a.btw = Some(Btw {
+            q: "q".into(),
+            a: String::new(),
+            full: String::new(),
+            fin: false,
+        });
+        a.bev(json!({"type": "_eof"}));
+        assert!(
+            a.btw
+                .as_ref()
+                .is_some_and(|b| b.full.starts_with("no answer: claude stopped"))
+        );
+    }
+
+    #[test]
     fn a_rewind_that_fails_leaves_the_chat() {
         let (mut a, _c) = fake();
         a.bs.clear();
@@ -5571,7 +5761,7 @@ mod queue_tests {
         while a.rwq.is_some() && t0.elapsed() < std::time::Duration::from_secs(10) {
             a.step();
         }
-        assert!(matches!(&a.toast, Some((t, _)) if t.starts_with("rewind failed: ")));
+        assert!(matches!(a.bs.last(), Some(B::Err(t)) if t.starts_with("rewind did not work: ")));
         assert_eq!(a.users(), [0]);
     }
 
@@ -5598,7 +5788,7 @@ mod queue_tests {
         a.ev(json!({"type": "control_response", "response": {"subtype": "error", "request_id": "rwf-1", "error": "no checkpoint."}}));
         assert_eq!(a.users(), [0]);
         assert!(
-            matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("not restored") && t.contains("no checkpoint. "))
+            matches!(a.bs.last(), Some(B::Err(t)) if t.contains("not restored") && t.contains("no checkpoint. "))
         );
     }
 
@@ -5638,8 +5828,9 @@ mod queue_tests {
         assert!(
             matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("never read the last message"))
         );
+        a.apply(Ev::User("C".into()));
         a.ev(json!({"type": "_eof"}));
-        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t == "claude exited"));
+        assert!(matches!(a.bs.last(), Some(B::Err(t)) if t.starts_with("claude exited")));
     }
 
     #[test]
@@ -5804,7 +5995,9 @@ mod queue_tests {
         a.wtq = Some(rx);
         tx.send(None).unwrap();
         a.swpoll();
-        assert!(matches!(a.bs.last(), Some(B::Sys(m)) if m.starts_with("no work token")));
+        assert!(
+            matches!(a.bs.last(), Some(B::Err(m)) if m.starts_with("the work account was not switched on: "))
+        );
     }
 
     #[test]
@@ -5826,7 +6019,10 @@ mod queue_tests {
         }
         std::fs::write(d.join("empty.jsonl"), "").unwrap();
         std::fs::write(d.join("cur.jsonl"), line("current")).unwrap();
-        let v: Vec<_> = past(d.path(), "cur").collect();
+        let v: Vec<_> = past(d.path(), "cur").unwrap().collect();
+        assert_eq!(past(&d.join("none"), "cur").unwrap().count(), 0);
+        let e = past(&d.join("cur.jsonl"), "cur").map(Iterator::count);
+        assert!(e.is_err_and(|e| e.starts_with("the sessions could not be listed: ")));
         assert_eq!(v.len(), 50);
         assert_eq!((v[0].0.as_str(), v[0].1.as_str()), ("s59", "prompt 59"));
         assert_eq!(v[0].2, "1h ago  ·  1 messages  ·  dev");
@@ -5848,14 +6044,14 @@ mod queue_tests {
         let sys: Vec<&str> =
             a.bs.iter()
                 .filter_map(|b| match b {
-                    B::Sys(s) => Some(s.as_str()),
+                    B::Sys(s) | B::Err(s) => Some(s.as_str()),
                     _ => None,
                 })
                 .collect();
         assert_eq!(
             sys,
             [
-                "claude exited",
+                "claude exited  ·  your next message starts it again",
                 "No conversation found with session ID: 0123456789",
                 "could not resume 01234567, the next prompt starts a new session",
             ]

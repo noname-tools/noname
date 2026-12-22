@@ -56,7 +56,7 @@ Claude Code keeps every session on disk, so your `~/.claude` folder grows over t
 | `move` | the files are moved to the move folder |
 | `delete` | the files are deleted for good, no copy is kept |
 
-The files are the transcript, its tool results and subagents, the file history, and the session's todos, tasks, plans and debug logs. Nothing else in Claude's folder is touched. The old claude process is stopped first, and the work runs in the background, so a slow drive does not block the screen. A short note in the footer tells you how many items were moved or deleted. A session that is still open in another window keeps its files.
+The files are the transcript, its tool results and subagents, the file history, and the session's todos, tasks, plans and debug logs. Nothing else in Claude's folder is touched. The old claude process is stopped first, and the work runs in the background, so a slow drive does not block the screen. A short note in the footer tells you how many items were moved or deleted. A session that is still open in another window keeps its files. If something cannot be moved or deleted, the chat says how many items, why, and where they still are. If the choice cannot be saved, the chat says so and the row keeps the old value; switching it `off` still holds in that window, so `/clear` leaves the files alone.
 
 With `move`, each session gets its own folder, named after the date and the session id, such as `2026-11-24_<id>`. Inside, the files keep the same layout as under `~/.claude`, so you can put a session back by hand.
 
