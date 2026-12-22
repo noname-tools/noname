@@ -73,6 +73,26 @@ mod tests {
     }
 
     #[test]
+    fn narrow_table_columns_do_not_crash() {
+        // every short line: bars side by side, one column apart, at the start and at the end
+        let cs = ['a', ' ', '\u{2502}'];
+        for n in 0..3usize.pow(7) {
+            let s: String = (0..7).map(|i| cs[n / 3usize.pow(i) % 3]).collect();
+            for bl in [
+                vec![Line::from(s.clone())],
+                vec![Line::from(s.clone()), Line::from(format!("a{s}"))],
+            ] {
+                assert!(links(&bl, 0, bl.len(), 7).is_empty(), "{n}");
+            }
+        }
+        // the link behind an empty column is still found at its place
+        assert_eq!(
+            urls(&Line::from("a \u{2502} \u{2502} https://example.com/a")),
+            vec![(6, 27, "https://example.com/a".to_string())]
+        );
+    }
+
+    #[test]
     fn finds_web_links() {
         assert_eq!(
             u("see https://example.com/a?b=1."),
