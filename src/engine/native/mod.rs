@@ -5,7 +5,7 @@
 pub(crate) mod api;
 pub(crate) mod http;
 pub(crate) mod prov;
-mod tools;
+pub(super) mod tools;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -47,6 +47,8 @@ impl Ctl {
 
 /// How long a session file that is still being written is waited for.
 const WRITTEN: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many times one turn may ask the model again after a tool call.
+const STEPS: usize = 200;
 
 /// The native engine.
 pub(crate) struct Native {
@@ -205,13 +207,15 @@ fn load(p: &std::path::Path) -> Option<(String, String, Vec<Value>)> {
     Some((f("cwd"), f("model"), msgs))
 }
 
-/// The newest session started in the working folder.
-fn latest() -> Option<String> {
+/// The newest session in the folder `d` that was started in the working folder.
+fn latest(d: &std::path::Path) -> Option<String> {
     let here = cwd();
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(sdir())
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(d)
         // lint-allow(swallowed-error): no sessions folder yet means there is no session to continue
         .ok()?
         .flatten()
+        // a save cut short by a kill leaves its temporary file behind
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     v.sort();
@@ -448,8 +452,14 @@ impl Turn {
 
     fn run(self) {
         let mut tok = 0;
-        for n in 0..200 {
+        for n in 0.. {
             if self.stopped() {
+                break;
+            }
+            if n == STEPS {
+                self.ev(Ev::Reply(format!(
+                    "**native:** stopped early, it reached {STEPS} steps for one turn  ·  send `continue` to go on"
+                )));
                 break;
             }
             let (p, model) = prov::split(&self.spec);
@@ -654,7 +664,7 @@ impl Native {
         if let Some(a) = agent_name {
             n.use_agent(&a);
         }
-        if let Some(id) = sid.or_else(|| last.then(latest).flatten()) {
+        if let Some(id) = sid.or_else(|| last.then(|| latest(&sdir())).flatten()) {
             n.resume(&id);
         }
         n
@@ -754,14 +764,8 @@ impl Native {
         let f = d.join(format!("{}.jsonl", self.sid));
         let (pend, d) = (self.pend.clone(), d.clone());
         self.disk.run(move || {
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            let r = o
-                .open(f)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes()));
-            if let Err(e) = r
+            // replaced in one step, so a full disk or a kill leaves the old transcript whole
+            if let Err(e) = crate::sys::save(&f, s)
                 && let Ok(mut p) = pend.lock()
             {
                 p.push(unsaved("this session was not saved", &e, &d));
@@ -1092,6 +1096,18 @@ fn unsaved(what: &str, e: &std::io::Error, d: &std::path::Path) -> Ev {
 
 /// The server's error `e` with HTTP status `status`, with what the user can do about it.
 fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
+    let l = e.to_lowercase();
+    let long = [
+        "prompt is too long",
+        "context length",
+        "context_length",
+        "context window",
+    ];
+    if status == 413 || (status == 400 && long.iter().any(|w| l.contains(w))) {
+        return format!(
+            "the chat is too long for this model ({e})  ·  /clear starts a new one, /model picks one with more room"
+        );
+    }
     match status {
         401 | 403 => {
             let k = p.key.trim();
@@ -1108,7 +1124,7 @@ fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
         500.. => format!("the server has a problem ({e})  ·  send the message again later"),
         // the same message would only fail the same way
         404 => format!("{e}  ·  pick another model with /model"),
-        400 | 413 | 422 => format!("{e}  ·  /clear starts a new chat, /model picks another model"),
+        400 | 422 => format!("{e}  ·  /clear starts a new chat, /model picks another model"),
         _ => format!("{e}  ·  send the message again"),
     }
 }
@@ -1286,6 +1302,70 @@ mod tests {
             dir: PathBuf::new(),
             disk: crate::sys::Queue::new(),
         }
+    }
+
+    #[test]
+    fn a_session_is_replaced_and_not_written_over() {
+        let d = crate::scratch::Scratch::new("replace");
+        let (f, before) = (d.join("s.jsonl"), d.join("before"));
+        std::fs::write(&f, "old\n").unwrap();
+        // a second name for the old file shows whether it was emptied and written again
+        std::fs::hard_link(&f, &before).unwrap();
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.sid = "s".into();
+        n.save();
+        n.disk.wait(WRITTEN);
+        assert_eq!(std::fs::read_to_string(&before).unwrap(), "old\n");
+        assert!(load(&f).is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn a_leftover_of_a_cut_short_save_is_no_session() {
+        let d = crate::scratch::Scratch::new("leftover");
+        let s = json!({"cwd": cwd()}).to_string();
+        std::fs::write(d.join("s.jsonl"), &s).unwrap();
+        // newer than the session, or as new, where it sorts last by name
+        std::fs::write(d.join("s.jsonl.1.tmp"), &s).unwrap();
+        assert_eq!(latest(d.path()).as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_turn_that_reaches_the_step_limit_says_so() {
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"zz\\\"}\"}}]}}]}\n\ndata: [DONE]\n";
+        let (port, _bodies) = http::serve(vec![(call.to_string(), false); STEPS]);
+        let d = crate::scratch::Scratch::new("steps");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        let p = Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        n.send(&p).unwrap();
+        let (mut said, t0) = (String::new(), std::time::Instant::now());
+        'turn: while t0.elapsed().as_secs() < 60 {
+            for e in n.poll() {
+                match e {
+                    Ev::Reply(t) | Ev::Err(t) => said.push_str(&t),
+                    Ev::Done => break 'turn,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(said.contains("200 steps"), "{said:?}");
     }
 
     #[test]
@@ -1537,6 +1617,8 @@ mod tests {
             let m = advice(&p, s, "no such model");
             assert!(m.contains("/model") && !m.contains("again"), "{m}");
         }
+        let long = "prompt is too long: 210000 tokens > 200000 maximum";
+        assert!(advice(&p, 400, long).starts_with("the chat is too long"));
     }
 
     #[test]

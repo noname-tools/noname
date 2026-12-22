@@ -173,13 +173,14 @@ ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`.
 | Mode | What noname answers |
 |---|---|
 | default | you are asked |
-| accept edits | edits, deletes and moves are allowed, the rest asks |
+| accept edits | edits, deletes and moves in the project are allowed, the rest asks. Outside the working folder, in a `.git` folder, in noname's config folder and without a file name they ask too |
 | plan | edits and commands are refused, the rest asks |
 | auto, bypass | everything is allowed |
 
 A mode you switch to during a turn counts from the next question on.
 
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
+- **Images:** an agent that takes none gets the message without them, and the chat says so.
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** ACP cannot cut a session. noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
@@ -198,6 +199,8 @@ The agent has six tools:
 | `bash` | runs a shell command in the working folder |
 | `grep` | searches file contents |
 | `glob` | lists files that match a pattern |
+
+One turn ends after 200 steps of the agent; send `continue` to go on.
 
 Reading never asks. For the rest, the permission mode decides:
 

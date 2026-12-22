@@ -68,6 +68,8 @@ pub(crate) struct Acp {
     primed: bool,
     /// The chat a new session hears with its first message, kept until one gets it.
     carry: Option<String>,
+    /// Events for the chat that came up while a message was sent.
+    notes: Vec<Ev>,
 }
 
 impl Acp {
@@ -108,6 +110,7 @@ impl Acp {
             env: vec![],
             primed: false,
             carry: None,
+            notes: vec![],
         }
     }
 
@@ -253,7 +256,11 @@ impl Acp {
         let Some(mut blocks) = self.queued.take() else {
             return;
         };
-        if !self.can_img {
+        if !self.can_img && blocks.iter().any(|b| b["type"] == "image") {
+            self.notes.push(Ev::Sys(format!(
+                "{} takes no images, the message went without them",
+                self.name
+            )));
             blocks.retain(|b| b["type"] != "image");
         }
         if let Some(b) = blocks.last_mut() {
@@ -436,7 +443,7 @@ impl Acp {
         let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
         let auto = match self.mode {
             3 | 4 => Some('y'),
-            1 if edit => Some('y'),
+            1 if edit && !beyond(&t) => Some('y'),
             2 if edit || kind == "execute" => Some('n'),
             _ => None,
         };
@@ -641,6 +648,33 @@ fn input(ri: &Value, keys: &[&str]) -> Option<String> {
 const COMMAND: [&str; 2] = ["command", "cmd"];
 /// Where a tool input without a command may say what it is about.
 const ABOUT: [&str; 6] = ["path", "filePath", "file_path", "pattern", "query", "url"];
+/// Where a tool input may name the file it changes.
+const PATHS: [&str; 3] = ["path", "filePath", "file_path"];
+
+/// The files the tool call `t` names in its locations and diffs, each once.
+fn files(t: &Value) -> Vec<&str> {
+    let mut v = vec![];
+    let named = [&t["locations"], &t["content"]];
+    for p in named
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|x| x["path"].as_str())
+    {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
+}
+
+/// Whether the tool call `t` names a file the own agent asks about even in accept edits, or no file
+/// at all, so that nobody can tell.
+fn beyond(t: &Value) -> bool {
+    let inp = input(&t["rawInput"], &PATHS);
+    let mut v = files(t).into_iter().chain(inp.as_deref()).peekable();
+    v.peek().is_none() || v.any(|p| super::native::tools::guarded(p).is_some())
+}
 
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
 /// cut: the whole title and the whole command, else all paths, else what the input holds.
@@ -650,12 +684,15 @@ fn question(t: &Value) -> String {
         x => x,
     };
     let ri = &t["rawInput"];
-    let paths: Vec<&str> = t["locations"]
-        .as_array()
+    // a link in the project may lead out of it, so the place it leads to is shown
+    let paths: Vec<String> = files(t)
         .into_iter()
-        .flatten()
-        .filter_map(|l| l["path"].as_str())
-        .map(short)
+        .map(|p| {
+            let at = std::path::Path::new(&Acp::cwd()).join(p);
+            super::native::tools::guarded(p)
+                .filter(|f| std::path::Path::new(f) != at)
+                .unwrap_or_else(|| short(p).to_string())
+        })
         .collect();
     let a = input(ri, &COMMAND)
         .or_else(|| (!paths.is_empty()).then(|| paths.join("\n")))
@@ -799,11 +836,12 @@ impl Engine for Acp {
     fn poll(&mut self) -> Vec<Ev> {
         let raw: Vec<Value> = match &self.rx {
             Some(r) => r.try_iter().collect(),
-            None => return vec![],
+            None => return std::mem::take(&mut self.notes),
         };
-        let mut v = vec![];
+        let mut v = std::mem::take(&mut self.notes);
         for e in raw {
             v.extend(self.ingest(e));
+            v.append(&mut self.notes);
         }
         v
     }
@@ -1024,7 +1062,7 @@ mod tests {
         a.feed(
             json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
                 "sessionId": "s1",
-                "toolCall": {"toolCallId": format!("c{id}"), "title": title, "kind": kind},
+                "toolCall": {"toolCallId": format!("c{id}"), "title": title, "kind": kind, "locations": [{"path": "src/lib.rs"}]},
                 "options": [
                     {"optionId": "once", "name": "Allow", "kind": "allow_once"},
                     {"optionId": "no", "name": "Reject", "kind": "reject_once"},
@@ -1129,6 +1167,34 @@ mod tests {
             answered(&s),
             json!({"outcome": "selected", "optionId": "no"})
         );
+    }
+
+    #[test]
+    fn accept_edits_asks_about_files_beyond_the_project() {
+        let calls = [
+            json!({"kind": "delete", "locations": [{"path": "/etc/hosts"}]}),
+            json!({"kind": "edit", "content": [{"type": "diff", "path": "/etc/hosts", "oldText": "a", "newText": "b"}]}),
+            json!({"kind": "edit", "rawInput": {"filePath": "/etc/hosts"}}),
+            json!({"kind": "move", "locations": [{"path": "src/lib.rs"}, {"path": ".git/config"}]}),
+            json!({"kind": "edit", "title": "change what .git holds"}),
+        ];
+        for mut call in calls {
+            call["toolCallId"] = json!("c1");
+            if call["title"].is_null() {
+                call["title"] = json!("change");
+            }
+            let (mut a, s) = agent(1);
+            ready(&mut a);
+            a.feed(json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": call,
+                "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}]}}));
+            let ask = a.ask.map(|i| match &a.bs[i] {
+                B::Ask(k) => k.cmd.clone(),
+                _ => String::new(),
+            });
+            let ask = ask.unwrap_or_else(|| panic!("no question: {}", answered(&s)));
+            assert!(ask.contains("/etc/hosts") || ask.contains(".git"), "{ask}");
+        }
     }
 
     #[test]
@@ -1426,6 +1492,17 @@ mod tests {
         assert_eq!(q, r#"Run  {"script":"a"}"#);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_question_shows_where_a_link_leads() {
+        let d = crate::scratch::Scratch::new("acp-link");
+        let (real, link) = (d.join("real.txt"), d.join("notes.txt"));
+        std::fs::write(&real, "x").expect("there is room for it");
+        std::os::unix::fs::symlink(&real, &link).expect("the folder is ours");
+        let q = question(&json!({"title": "Edit", "locations": [{"path": link}]}));
+        assert!(q.ends_with("real.txt"), "{q}");
+    }
+
     #[test]
     fn a_mode_set_during_a_turn_answers_its_next_question() {
         let (mut a, s) = agent(4);
@@ -1529,5 +1606,31 @@ mod tests {
         );
         let e = Acp::new(r#""my agent" --stdio"#, vec![]);
         assert_eq!(e.cmd, ["my agent", "--stdio"]);
+    }
+
+    #[test]
+    fn an_agent_without_images_says_that_one_was_left_out() {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        e.ingest(json!({"id": 1, "result": {"agentCapabilities": {}}}));
+        e.ingest(json!({"id": 2, "result": {"sessionId": "s"}}));
+        let imgs = [("image/png", vec![1u8, 2, 3])];
+        let p = Prompt {
+            text: "look",
+            imgs: &imgs,
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        e.send(&p).unwrap();
+        let said = e.poll();
+        let prompt = s.sent().pop().unwrap();
+        assert_eq!(prompt["params"]["prompt"].as_array().unwrap().len(), 1);
+        assert!(
+            said.iter()
+                .any(|v| matches!(v, Ev::Sys(t) if t.contains("no images"))),
+        );
     }
 }

@@ -992,6 +992,16 @@ pub fn split_line(s: &str) -> (&str, &str) {
     }
 }
 
+/// `p` with a leading `~` as the home folder; unchanged otherwise or when there is no home folder.
+pub(crate) fn untilde(p: &str) -> String {
+    let h = home();
+    match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        Some(r) if !h.is_empty() => format!("{h}/{r}"),
+        None if p == "~" && !h.is_empty() => h,
+        _ => p.to_string(),
+    }
+}
+
 /// A path as typed in text made absolute: `~` is the home folder, a relative path
 /// starts in the working folder.
 pub fn resolve(p: &str) -> PathBuf {
