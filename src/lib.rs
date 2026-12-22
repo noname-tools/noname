@@ -2785,9 +2785,12 @@ impl App {
         let l = bt.get(p.0.checked_sub(self.org.get())?)?;
         let mut cs: Vec<(u16, u16, char)> = vec![];
         let mut x = 0u16;
-        for c in l.chars() {
-            let w = c.width().unwrap_or(0) as u16;
-            cs.push((x, x + w.max(1) - 1, c));
+        for (c, w) in l.chars().zip(charw(l)) {
+            let w = w as u16;
+            match cs.last() {
+                Some(&(a, b, _)) if w == 0 => cs.push((a, b, c)),
+                _ => cs.push((x, x + w.max(1) - 1, c)),
+            }
             x += w;
         }
         let i = cs.iter().position(|c| p.1 >= c.0 && p.1 <= c.1)?;
@@ -2846,12 +2849,16 @@ impl App {
             );
             let mut l = String::new();
             let mut x = 0u16;
-            for c in t.chars() {
-                let w = c.width().unwrap_or(0) as u16;
-                if x >= xa && x <= xb {
+            let mut on = false;
+            for (c, w) in t.chars().zip(charw(t)) {
+                // the rest of a cluster goes where its first character went
+                if w > 0 {
+                    on = x >= xa && x <= xb;
+                }
+                if on {
                     l.push(c);
                 }
-                x += w;
+                x += w as u16;
             }
             ls.push(l.trim_end().to_string());
         }
@@ -3404,8 +3411,7 @@ impl App {
         };
         let mut j = st[ty];
         let mut col = 0;
-        for c in ls[ty].chars() {
-            let x = c.width().unwrap_or(0);
+        for x in charw(&ls[ty]) {
             if col + x > cx {
                 break;
             }
@@ -3836,12 +3842,15 @@ impl App {
                 .enumerate()
                 .flat_map(|(k, c)| c.to_lowercase().map(move |x| (x, k)))
                 .unzip();
+            // most lines hold no hit, and the widths take time
+            let mut cw: Option<Vec<usize>> = None;
             let mut j = 0;
             while j + q.len() <= lc.len() {
                 if lc[j..j + q.len()] == q[..] {
                     let (a, b) = (om[j], om[j + q.len() - 1] + 1);
-                    let x: usize = cs[..a].iter().map(|c| c.width().unwrap_or(0)).sum();
-                    let w: usize = cs[a..b].iter().map(|c| c.width().unwrap_or(0)).sum();
+                    let cw = cw.get_or_insert_with(|| charw(l));
+                    let x: usize = cw[..a].iter().sum();
+                    let w: usize = cw[a..b].iter().sum();
                     o.push((i, x, w));
                     j += q.len();
                 } else {

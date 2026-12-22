@@ -188,6 +188,22 @@ pub fn wsegs2(segs: &[(String, Style)], w0: usize, w: usize) -> Vec<Vec<Span<'st
     ls
 }
 
+/// The width of each character of `s` as the screen draws it: a whole cluster, such as an emoji
+/// with a skin tone or a variation selector, counts on its first character, the rest is 0.
+pub(crate) fn charw(s: &str) -> Vec<usize> {
+    let mut o = vec![];
+    // control characters end a cluster and are not drawn
+    for part in s.split_inclusive(char::is_control) {
+        let text = part.trim_end_matches(char::is_control);
+        for g in Span::raw(text).styled_graphemes(Style::new()) {
+            o.push(g.symbol.width());
+            o.resize(o.len() + g.symbol.chars().count() - 1, 0);
+        }
+        o.resize(o.len() + part[text.len()..].chars().count(), 0);
+    }
+    o
+}
+
 /// Input box layout for width `w` as (start, end) character indices of each visual line.
 pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
     let w = w.max(2);
@@ -207,7 +223,7 @@ pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
         }
         i += 1;
     }
-    let cw = |c: char| c.width().unwrap_or(0);
+    let cw = charw(s);
     let mut st = vec![0];
     let mut en = vec![];
     let mut col = 0;
@@ -221,7 +237,7 @@ pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
             brk = None;
             continue;
         }
-        let x = cw(c);
+        let x = cw[i];
         if c == ' ' && !tk[i] {
             if col + x > w {
                 en.push(i + 1);
@@ -239,7 +255,7 @@ pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
             let b = brk.filter(|&b| b > s0 && b <= i).unwrap_or(i);
             en.push(b);
             st.push(b);
-            col = cs[b..i].iter().map(|&c| cw(c)).sum();
+            col = cw[b..i].iter().sum();
             brk = None;
             // a wide character may not fit after the carried word either
             if col + x > w {
@@ -272,10 +288,7 @@ pub fn inwrap(s: &str, cur: usize, w: usize) -> (Vec<String>, (usize, usize)) {
         .collect();
     let cur = cur.min(cs.len());
     let mut cy = st.iter().rposition(|&a| a <= cur).unwrap_or(0);
-    let mut cx: usize = cs[st[cy]..cur]
-        .iter()
-        .map(|&c| c.width().unwrap_or(0))
-        .sum();
+    let mut cx: usize = charw(s)[st[cy]..cur].iter().sum();
     if cx >= w {
         if cur == cs.len() {
             ls.push(String::new());

@@ -411,6 +411,90 @@ mod tests {
         assert_eq!(a.scr.get(), 20);
     }
 
+    fn drawn(a: &App) -> Buffer {
+        let mut t = Terminal::new(TestBackend::new(80, 30)).expect("the test backend cannot fail");
+        let mut v = view();
+        t.draw(|f| v.draw(f, a))
+            .expect("the test backend cannot fail");
+        t.backend().buffer().clone()
+    }
+
+    #[test]
+    fn the_input_cursor_is_right_behind_an_emoji_of_several_characters() {
+        for e in [
+            "\u{2764}\u{fe0f}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+        ] {
+            let mut a = App::new();
+            a.inp = format!("{e}{e}{e}X");
+            a.cur = a.inp.chars().count();
+            a.t += 1000;
+            let b = drawn(&a);
+            let (cx, cy) = a.cp.get().expect("cursor");
+            let x = (0..80).find(|&x| b[(x, cy)].symbol() == "X").expect("X");
+            assert_eq!(cx, x + 1, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn copy_stays_on_the_word_behind_an_emoji_of_several_characters() {
+        for line in [
+            "\u{26a0}\u{fe0f} run rm -i now",
+            "\u{1f44d}\u{1f3fd} run rm -i now",
+        ] {
+            let mut a = App::new();
+            a.bs = vec![B::T(line.into())];
+            a.t += 1000;
+            let b = drawn(&a);
+            let (x, y) = (0..30)
+                .flat_map(|y| (0..76).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    (0..4).map(|i| b[(x + i, y)].symbol()).collect::<String>() == "run "
+                })
+                .expect("run");
+            let p = a.cpos(x, y).expect("in chat");
+            a.csel = Some((p, (p.0, p.1 + 2)));
+            assert_eq!(a.ctext(), "run", "{line:?}");
+            a.csel = a.word(p);
+            assert_eq!(a.ctext(), "run", "{line:?}");
+        }
+    }
+
+    #[test]
+    fn find_marks_the_hit_behind_an_emoji_of_several_characters() {
+        let mut a = App::new();
+        a.bs = vec![B::T(
+            "\u{2705}\u{26a0}\u{fe0f}\u{2764}\u{fe0f} then delete".into(),
+        )];
+        screen(&mut view(), &mut a, 80, 30);
+        a.fs = Some(("delete".into(), (usize::MAX, 0)));
+        a.t += 1000;
+        let b = drawn(&a);
+        let marked: String = (0..29)
+            .flat_map(|y| (0..80).map(move |x| (x, y)))
+            .filter(|&p| b[p].modifier.contains(Modifier::REVERSED))
+            .map(|p| b[p].symbol())
+            .collect();
+        assert_eq!(marked, "delete");
+    }
+
+    #[test]
+    fn a_double_click_takes_a_combining_accent_but_not_the_comma() {
+        let mut a = App::new();
+        a.bs = vec![B::T("cafe\u{301}, then".into())];
+        screen(&mut view(), &mut a, 80, 30);
+        let found = a
+            .btx
+            .borrow()
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| l.find("cafe").map(|x| (i, x as u16)));
+        let (i, x) = found.expect("line");
+        a.csel = a.word((a.org.get() + i, x));
+        assert_eq!(a.ctext(), "cafe\u{301}");
+    }
+
     #[test]
     fn a_deeply_indented_code_line_stays_on_screen() {
         let mut a = App::new();
