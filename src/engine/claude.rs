@@ -483,9 +483,10 @@ impl Lv {
         }
     }
 
-    /// Links the reported message `u` with text `t` to the prompts it came from. Claude joins
-    /// prompts that waited together into the last one's message, so one message can hold several.
-    fn said(&mut self, u: &str, t: &str) {
+    /// Links the reported message `u` with text `t` to the prompts it came from and returns their
+    /// chat blocks. Claude joins prompts that waited together into the last one's message, so one
+    /// message can hold several.
+    fn said(&mut self, u: &str, t: &str) -> Vec<usize> {
         let t = bare(t);
         for s in 0..self.asked.len() {
             let (mut e, mut rest, mut new) = (s, t.as_str(), false);
@@ -503,9 +504,18 @@ impl Lv {
                     self.uid.insert(a.0, u.to_string());
                 }
                 self.asked.drain(..s);
-                return;
+                return self.asked[..e - s].iter().map(|a| a.0).collect();
             }
         }
+        vec![]
+    }
+
+    /// The chat blocks of the prompts that Claude has not taken yet.
+    fn waiting(&self) -> impl Iterator<Item = usize> {
+        self.asked
+            .iter()
+            .filter(|a| !a.2 && !a.1.starts_with('/'))
+            .map(|a| a.0)
     }
 
     /// Writes one line to Claude's stdin.
@@ -4502,13 +4512,13 @@ impl App {
                     self.apply(x);
                 }
                 // it has not named that message yet, so it still has to run
-                if typed
-                    && cl(&mut self.en).is_some_and(|l| {
-                        l.reread();
-                        l.asked.iter().any(|a| !a.2 && !a.1.starts_with('/'))
-                    })
-                {
-                    self.begin();
+                if typed && let Some(l) = cl(&mut self.en) {
+                    l.reread();
+                    let at: Vec<usize> = l.waiting().collect();
+                    if !at.is_empty() {
+                        self.sink(at);
+                        self.begin();
+                    }
                 }
             }
             Err(e) => self.lev(e),
@@ -4622,7 +4632,18 @@ impl App {
                     && !u.is_empty()
                     && let Some(l) = cl(&mut self.en)
                 {
-                    l.said(&u, &t);
+                    let mut at = l.said(&u, &t);
+                    // taken in the middle of a turn: what stands below was said before it
+                    if let Some(&i) = at.first()
+                        && self
+                            .bs
+                            .iter()
+                            .skip(i)
+                            .any(|b| matches!(b, B::T(_) | B::Th(_) | B::Tl(_)))
+                    {
+                        at.extend(l.waiting().filter(|&w| w > i));
+                        self.sink(at);
+                    }
                 }
                 if let Some(a) = e["message"]["content"].as_array() {
                     for c in a.clone() {
@@ -5107,6 +5128,46 @@ impl App {
         match got {
             Ok(o) => self.above(&sid, o),
             Err(e) => self.bs.push(unshown(&e)),
+        }
+    }
+
+    /// Moves the prompts at the blocks `at` to the end of the chat, in the order they stand in.
+    fn sink(&mut self, mut at: Vec<usize>) {
+        let n = self.bs.len();
+        at.retain(|&i| i < n);
+        at.sort_unstable();
+        at.dedup();
+        let stay = n - at.len();
+        if at.iter().copied().eq(stay..n) {
+            return;
+        }
+        let (mut up, mut down) = (vec![], vec![]);
+        for (i, b) in std::mem::take(&mut self.bs).into_iter().enumerate() {
+            if at.contains(&i) { &mut down } else { &mut up }.push(b);
+        }
+        up.append(&mut down);
+        self.bs = up;
+        let to = |i: usize| match at.binary_search(&i) {
+            Ok(k) => stay + k,
+            Err(k) => i - k,
+        };
+        // the place behind a block goes with that block
+        let edge = |i: usize| i.checked_sub(1).map_or(0, |i| to(i) + 1);
+        for i in [&mut self.ask, &mut self.sb].into_iter().flatten() {
+            *i = to(*i);
+        }
+        self.keys.values_mut().for_each(|i| *i = to(*i));
+        self.tb = edge(self.tb);
+        if let Some(q) = &mut self.tq {
+            q.0 = edge(q.0);
+        }
+        self.csel = None;
+        if let Some(l) = cl(&mut self.en) {
+            l.uid = l.uid.drain().map(|(i, u)| (to(i), u)).collect();
+            l.asked.iter_mut().for_each(|a| a.0 = to(a.0));
+            if let Some(w) = &mut l.rwp {
+                w.0 = to(w.0);
+            }
         }
     }
 
@@ -6046,6 +6107,73 @@ mod queue_tests {
             &json!({"plan": "# My plan\n\n1. do this", "planFilePath": "/x/plans/a.md"}),
         );
         assert!(!t.a.contains('{'), "tool line shows {}", t.a);
+    }
+
+    #[test]
+    fn a_message_typed_during_a_turn_stands_above_its_own_answer() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "first");
+        a.busy = true;
+        // typed while claude still thinks about the first one
+        a.tq = Some((a.bs.len(), 0.0));
+        say(&mut a, "second");
+        let answer = |a: &mut App, id: &str, t: &str| {
+            for e in [
+                json!({"type": "message_start", "message": {"id": id}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_stop"}),
+            ] {
+                a.ev(json!({"type": "stream_event", "event": e, "session_id": "s"}));
+            }
+            a.ev(json!({"type": "result", "subtype": "success", "is_error": false, "result": t, "session_id": "s", "usage": {}}));
+        };
+        replay(&mut a, "first", "u1");
+        answer(&mut a, "msg_1", "ANSWER ONE");
+        replay(&mut a, "second", "u2");
+        answer(&mut a, "msg_2", "ANSWER TWO");
+        let v: Vec<&str> =
+            a.bs.iter()
+                .filter_map(|b| match b {
+                    B::U(t, _) | B::T(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(v, ["first", "ANSWER ONE", "second", "ANSWER TWO"]);
+    }
+
+    #[test]
+    fn a_message_taken_in_the_middle_of_a_turn_stands_below_what_came_before() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "first");
+        a.busy = true;
+        a.tb = 1;
+        replay(&mut a, "first", "u1");
+        a.tq = Some((2, 0.0));
+        say(&mut a, "second");
+        say(&mut a, "third");
+        a.tq = Some((3, 0.0));
+        a.bs.push(B::T("BEFORE".into()));
+        a.keys.insert("k".into(), 3);
+        replay(&mut a, "second", "u2");
+        let v: Vec<&str> =
+            a.bs.iter()
+                .filter_map(|b| match b {
+                    B::U(t, _) | B::T(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(v, ["first", "BEFORE", "second", "third"]);
+        assert_eq!((a.tb, a.tq, a.keys["k"]), (1, Some((4, 0.0)), 1));
+        let l = clr(&a.en).unwrap();
+        assert_eq!((l.uid[&0].as_str(), l.uid[&2].as_str()), ("u1", "u2"));
+        assert_eq!(l.waiting().collect::<Vec<_>>(), [3]);
+        // a place the chat no longer has moves nothing
+        a.sink(vec![9]);
+        assert!(matches!(&a.bs[3], B::U(t, _) if t == "third"));
     }
 
     fn say(a: &mut App, t: &str) {
