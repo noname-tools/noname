@@ -911,8 +911,10 @@ pub fn open(path: &str, line: &str) {
         c.arg(path);
         c
     } else if cfg!(windows) {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut c = Command::new("explorer");
-        c.arg(path.replace('/', "\\"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut c, quoted(path));
         c
     } else {
         let mut c = Command::new("xdg-open");
@@ -1285,6 +1287,13 @@ fn quiet(c: &mut Command) -> &mut Command {
         .stderr(std::process::Stdio::null())
 }
 
+/// `path` as `explorer` takes it: a bare comma would separate two arguments, and Windows file names
+/// cannot hold a quote.
+#[cfg(any(windows, test))]
+fn quoted(path: &str) -> String {
+    format!("\"{}\"", path.replace('/', "\\"))
+}
+
 fn reveal(path: &str) {
     if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
@@ -1297,7 +1306,7 @@ fn reveal(path: &str) {
     {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("explorer");
-        c.raw_arg(format!("/select,\"{}\"", path.replace('/', "\\")));
+        c.raw_arg(format!("/select,{}", quoted(path)));
         quiet(&mut c);
         detach(&mut c);
     }
@@ -1901,6 +1910,11 @@ mod tests {
         assert_eq!(why(&own), "claude not found, install it");
         let os = std::io::Error::from_raw_os_error(2);
         assert_eq!(why(&os), "it does not exist");
+    }
+
+    #[test]
+    fn explorer_gets_a_path_with_commas_in_quotes() {
+        assert_eq!(quoted("C:/me/a,b c.txt"), r#""C:\me\a,b c.txt""#);
     }
 
     #[test]
