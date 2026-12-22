@@ -830,7 +830,8 @@ pub(crate) fn profiles() -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // a linked profile folder is one too
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| {
             e.file_name()
                 .to_str()
@@ -5500,6 +5501,18 @@ mod model_tests {
 #[cfg(test)]
 mod arg_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_profile_folder_is_listed() {
+        let h = std::path::PathBuf::from(crate::sys::home());
+        std::fs::create_dir_all(h.join("linked-profile-target")).unwrap();
+        let link = h.join(".claude-linked");
+        std::os::unix::fs::symlink(h.join("linked-profile-target"), &link).unwrap();
+        let v = profiles();
+        std::fs::remove_file(link).unwrap();
+        assert!(v.iter().any(|x| x == "linked"), "{v:?}");
+    }
 
     #[test]
     fn a_session_cut_inside_a_letter_stays_in_the_resume_list() {
