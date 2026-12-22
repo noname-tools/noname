@@ -61,6 +61,9 @@ pub(crate) struct Lv {
     cms: Vec<Cmr>,
     #[cfg(unix)]
     cs: Option<crate::cm::Sess>,
+    /// Whether Code Mode took messages the headless claude has not loaded.
+    #[cfg(unix)]
+    unseen: bool,
     #[cfg_attr(windows, allow(dead_code))]
     cre: bool,
 }
@@ -217,9 +220,15 @@ impl Engine for Lv {
             return true;
         }
         #[cfg(unix)]
-        let code = self.cs.as_mut().map(|c| c.int()).is_some();
+        let (code, goes) = match &mut self.cs {
+            Some(c) => {
+                c.int();
+                (true, c.goes_next())
+            }
+            None => (false, false),
+        };
         #[cfg(not(unix))]
-        let code = false;
+        let (code, goes) = (false, false);
         self.ctrl("int", json!({"subtype": "interrupt"}));
         let queued: Vec<Value> = self.pq.drain(..).collect();
         for x in queued {
@@ -229,7 +238,7 @@ impl Engine for Lv {
         if let Some((id, _, _)) = self.areq.take() {
             self.send(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"behavior": "deny", "message": "The user denied this action."}}}));
         }
-        code || self.dead || exited(&mut self.ch)
+        !goes && (code || self.dead || exited(&mut self.ch))
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {
@@ -341,22 +350,15 @@ impl Lv {
             self.cs = None;
         }
         if let Some(c) = &mut self.cs {
+            self.unseen = true;
             return c.send(txt, &im);
         }
         self.cre = false;
         let cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let mut f: Vec<String> = vec!["--permission-mode".into(), PM[mode].into()];
-        if let Some(v) = fval(&self.args, &["--model"]).filter(|v| !v.is_empty()) {
-            f.extend(["--model".into(), v]);
-        }
-        let ef = Some(effort.to_string())
-            .filter(|v| EFF.contains(&v.as_str()))
-            .or_else(|| fval(&self.args, &["--effort"]).filter(|v| !v.is_empty()));
-        if let Some(v) = ef {
-            f.extend(["--effort".into(), v]);
-        }
+        let ef = Some(effort).filter(|v| EFF.contains(v));
+        let f = cm_flags(&self.args, PM[mode], None, ef);
         let old = Some(self.sid.clone()).filter(|x| {
             !x.is_empty() && std::path::Path::new(&format!("{}/{x}.jsonl", pdir(&cwd))).exists()
         });
@@ -364,6 +366,7 @@ impl Lv {
             Ok(c) => {
                 self.sid = c.id.clone();
                 self.cs = Some(c);
+                self.unseen = true;
                 Ok(())
             }
             Err(e) => {
@@ -378,6 +381,15 @@ impl Lv {
                 ))
             }
         }
+    }
+
+    /// Ends the Code Mode session, if one runs, and returns the session the headless claude has to load
+    /// again: a code session that ended by itself leaves turns behind that it has not seen either.
+    #[cfg(unix)]
+    fn endcode(&mut self) -> Option<String> {
+        let live = self.cs.take().map(|c| c.id.clone());
+        let unseen = std::mem::take(&mut self.unseen);
+        live.or_else(|| unseen.then(|| self.sid.clone()))
     }
 
     /// The permission mode that "always allow" switches to for the open question, if it does.
@@ -396,6 +408,11 @@ impl Lv {
 
     /// Notes that esc asked the running turn to end; `lpoll` ends a claude that never does.
     pub(crate) fn cutting(&mut self) {
+        // what a Code Mode session runs after esc is the next turn, not one that ignores it
+        #[cfg(unix)]
+        if self.cs.as_ref().is_some_and(|c| c.busy) {
+            return;
+        }
         self.int = Some(Instant::now());
     }
 
@@ -410,6 +427,14 @@ impl Lv {
     /// Remembers that the prompt in chat block `at` went out as `text`.
     pub(crate) fn sent(&mut self, at: usize, text: &str) {
         self.asked.push((at, bare(text), false));
+    }
+
+    /// Whether the messages that waited at esc run as the next turn.
+    pub(crate) fn goes_next(&self) -> bool {
+        #[cfg(unix)]
+        return self.cs.as_ref().is_some_and(|c| c.goes_next());
+        #[cfg(not(unix))]
+        false
     }
 
     /// Whether a rewind waits for the files to be restored.
@@ -1297,6 +1322,19 @@ fn with_mode(args: &[String], m: &str) -> Vec<String> {
         .cloned()
         .collect();
     with_opt(&a, "--permission-mode", m)
+}
+
+/// The start flags `args` as a Code Mode session takes them, with permission mode `mode` and, where
+/// given, another model and effort.
+fn cm_flags(args: &[String], mode: &str, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+    let mut f = with_mode(&fresh(args), mode);
+    if let Some(v) = model {
+        f = with_model(&f, v);
+    }
+    if let Some(v) = effort {
+        f = with_opt(&f, "--effort", v);
+    }
+    f
 }
 
 /// The value of the last of the flags `ns` in `args`, given as `FLAG VALUE` or `FLAG=VALUE`.
@@ -2901,6 +2939,8 @@ impl App {
             cms: vec![],
             #[cfg(unix)]
             cs: None,
+            #[cfg(unix)]
+            unseen: false,
             cre: false,
         }));
         a.ctrl("init", init());
@@ -3744,6 +3784,10 @@ impl App {
         (l.int, l.felled) = (None, false);
         l.args = a;
         l.ld = l.sid.clone();
+        #[cfg(unix)]
+        {
+            l.unseen = false;
+        }
         l.dead = false;
         l.areq = None;
         l.stale.clear();
@@ -3870,6 +3914,33 @@ impl App {
         true
     }
 
+    /// Puts the messages back into the input that an esc took out of a turn without an answer.
+    #[cfg(unix)]
+    pub(crate) fn takeback(&mut self) {
+        let Some(l) = cl(&mut self.en) else { return };
+        let Some(c) = &mut l.cs else { return };
+        let back = std::mem::take(&mut c.back);
+        if back.is_empty() {
+            return;
+        }
+        // a command is no message in the chat, so its own text goes back
+        let cmds: Vec<String> = back.iter().filter(|t| l.iscmd(t)).cloned().collect();
+        l.held
+            .splice(0..0, back.into_iter().map(|t| (t, Default::default())));
+        let found = self.unheld();
+        if !found && cmds.is_empty() {
+            return;
+        }
+        if !cmds.is_empty() {
+            let own = std::mem::take(&mut self.inp);
+            let all: Vec<String> = cmds.into_iter().chain(Some(own)).collect();
+            self.setinp(all.join("\n").trim_end().to_string());
+        }
+        self.bs.push(B::Sys(
+            "the message that waited is back in the input".into(),
+        ));
+    }
+
     #[cfg(unix)]
     fn cmsend(&mut self, txt: &str, im: &[(&'static str, Vec<u8>)]) {
         if !self.busy {
@@ -3945,6 +4016,11 @@ impl App {
                 "code mode is asking for permission, answer with the option number or n:\n{t}"
             ))),
             crate::cm::Se::Gone => self.cgone(),
+            crate::cm::Se::Back => {
+                self.busy = false;
+                self.sb = None;
+                self.takeback();
+            }
             crate::cm::Se::Fail(m) => {
                 self.cgone();
                 if let Some(l) = cl(&mut self.en) {
@@ -4070,10 +4146,7 @@ impl App {
         setcodemode(on);
         if !on {
             self.cgone();
-            let c = cl(&mut self.en).and_then(|l| l.cs.take());
-            if let Some(c) = c {
-                let id = c.id.clone();
-                drop(c);
+            if let Some(id) = cl(&mut self.en).and_then(Lv::endcode) {
                 let cut = std::mem::take(&mut self.busy);
                 let cwd = std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
@@ -4299,7 +4372,10 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".into());
-        let run = match crate::cm::Run::start(&task, Some(model.as_str()), mode, &cwd) {
+        let args = clr(&self.en).map_or(&[][..], |l| &l.args);
+        let model = Some(model.trim()).filter(|m| !m.is_empty());
+        let flags = cm_flags(args, mode, model, None);
+        let run = match crate::cm::Run::start(&task, &flags, &cwd) {
             Ok(r) => r,
             Err(e) => {
                 self.mres(&rid, fail(format!("could not start the code agent: {e}")));
@@ -5107,7 +5183,8 @@ impl App {
     /// on request. The next message starts Code Mode again.
     #[cfg(unix)]
     fn uncode(&mut self) -> io::Result<()> {
-        if cl(&mut self.en).and_then(|l| l.cs.take()).is_none() {
+        // a code session that ended by itself left turns behind too
+        if cl(&mut self.en).and_then(Lv::endcode).is_none() {
             return Ok(());
         }
         self.busy = false;
@@ -5218,6 +5295,8 @@ impl App {
             cms: vec![],
             #[cfg(unix)]
             cs: None,
+            #[cfg(unix)]
+            unseen: false,
             cre: false,
         }));
         self.tb = 0;
@@ -5901,6 +5980,8 @@ mod queue_tests {
             cms: vec![],
             #[cfg(unix)]
             cs: None,
+            #[cfg(unix)]
+            unseen: false,
             cre: false,
         }));
         a.w0 = 0.0;
@@ -7243,6 +7324,81 @@ mod queue_tests {
 
     #[cfg(unix)]
     #[test]
+    fn code_mode_takes_the_start_flags() {
+        let args: Vec<String> = [
+            "--disallowedTools",
+            "Bash",
+            "--add-dir=/x",
+            "--mcp-config",
+            "m.json",
+            "--append-system-prompt",
+            "be brief",
+            "--resume",
+            "old",
+            "--model",
+            "a",
+            "--dangerously-skip-permissions",
+        ]
+        .map(String::from)
+        .to_vec();
+        let f = cm_flags(&args, "plan", Some("b"), Some("low"));
+        assert_eq!(
+            f.join(" "),
+            "--disallowedTools Bash --add-dir=/x --mcp-config m.json --append-system-prompt be brief \
+             --permission-mode plan --model b --effort low"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_code_session_is_still_loaded_again_when_code_mode_ends() {
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "");
+        let l = cl(&mut a.en).expect("claude runs");
+        l.cs = Some(s);
+        l.sid = "x".into();
+        a.cmsend("hi", &[]);
+        a.csev(crate::cm::Se::Fail("The code mode session exited.".into()));
+        let l = cl(&mut a.en).expect("claude runs");
+        assert!(l.cs.is_none());
+        assert_eq!(l.endcode().as_deref(), Some("x"));
+        assert_eq!(l.endcode(), None, "once loaded there is nothing left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn esc_lets_the_waiting_message_go_next_and_a_second_one_gives_it_back() {
+        let (mut a, _c) = fake();
+        let (s, _tty) = crate::cm::tests::fake(None, "Working… (esc to interrupt)");
+        cl(&mut a.en).expect("claude runs").cs = Some(s);
+        a.busy = true;
+        a.bs = vec![B::U("next".into(), String::new())];
+        a.cmsend("next", &[]);
+        a.estop();
+        let said = |a: &App, t: &str| a.bs.iter().any(|b| matches!(b, B::Sys(s) if s == t));
+        assert!(a.busy && said(&a, "the waiting message goes next"));
+        assert!(
+            cl(&mut a.en).is_some_and(|l| l.int.is_none()),
+            "no time limit"
+        );
+        a.estop();
+        assert!(!a.busy);
+        assert_eq!(a.inp, "", "not before claude's box is seen to hold it");
+        let back = |a: &mut App, t: &[&str]| {
+            let c = cl(&mut a.en).and_then(|l| l.cs.as_mut()).expect("runs");
+            c.back = t.iter().map(|t| t.to_string()).collect();
+            a.csev(crate::cm::Se::Back);
+        };
+        back(&mut a, &["next"]);
+        assert_eq!(a.inp, "next");
+        assert!(!a.bs.iter().any(|b| matches!(b, B::U(..))));
+        a.inp.clear();
+        back(&mut a, &["/context"]);
+        assert_eq!(a.inp, "/context");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_code_mode_message_after_a_mode_change_waits_for_the_new_mode() {
         let (mut a, _c) = fake();
         let (s, _tty) = crate::cm::tests::fake(None, "");
@@ -7270,6 +7426,7 @@ mod queue_tests {
                 .collect(),
             ticks,
             text,
+            alone: false,
         };
         let (mut a, _c) = fake();
         let (s, _tty) = crate::cm::tests::fake(None, "");

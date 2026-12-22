@@ -110,6 +110,103 @@ fn hooks(sig: &std::path::Path) -> Value {
     json!({"hooks": {"Stop": h, "StopFailure": h}})
 }
 
+/// Start flags a session on a terminal of its own cannot work with: without hooks the end of a turn
+/// goes unseen, and in a worktree of its own so does the transcript.
+#[cfg(unix)]
+const UNFIT: [&str; 5] = ["--bare", "--safe-mode", "--worktree", "-w", "--tmux"];
+
+/// The arguments for `claude` in folder `cwd`: `args` with one `--settings`, a file next to `sig` that
+/// holds noname's hooks and what the `--settings` in `args` say, because `claude` reads the flag once.
+#[cfg(unix)]
+fn with_hooks(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Vec<String>> {
+    let (mut rest, mut theirs) = (vec![], None);
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        let name = x.split_once('=').map_or(x.as_str(), |f| f.0);
+        if x == "--" {
+            // the first message follows, which is no flag
+            rest.push(x.clone());
+            rest.extend(it.by_ref().cloned());
+        } else if x == "--settings" {
+            theirs = it.next().map(String::as_str);
+        } else if let Some(v) = x.strip_prefix("--settings=") {
+            theirs = Some(v);
+        } else if UNFIT.contains(&name) {
+            return Err(io::Error::other(format!("it does not work with {name}")));
+        } else {
+            rest.push(x.clone());
+        }
+    }
+    let mut st = theirs.map_or_else(|| Ok(json!({})), |v| user_settings(v, cwd))?;
+    add_hooks(&mut st, hooks(sig)).ok_or_else(|| {
+        io::Error::other("your --settings have hooks in a form Claude Code does not know")
+    })?;
+    if st["disableAllHooks"] == true {
+        return Err(io::Error::other(
+            "your --settings turn all hooks off, and it needs one to see the end of a turn",
+        ));
+    }
+    // as a file: settings can hold keys, which other users could read off a command line
+    let file = sig.with_file_name("settings.json");
+    std::fs::write(&file, st.to_string())?;
+    let mut a = vec!["--settings".into(), file.to_string_lossy().into_owned()];
+    a.extend(rest);
+    Ok(a)
+}
+
+/// The settings a `--settings` value stands for: inline JSON, or a file relative to `cwd`.
+#[cfg(unix)]
+fn user_settings(v: &str, cwd: &str) -> io::Result<Value> {
+    let inline = v.trim().starts_with('{') && v.trim().ends_with('}');
+    // inline settings are not repeated in the error: they can hold keys
+    let name = if inline { "" } else { v };
+    let text = if inline {
+        Ok(v.to_string())
+    } else {
+        let p = std::path::Path::new(cwd).join(v);
+        std::fs::metadata(&p).and_then(|m| {
+            // reading a pipe could wait for good, and this runs on the drawing thread
+            if m.is_file() {
+                std::fs::read_to_string(&p)
+            } else {
+                Err(io::Error::other("it is no regular file"))
+            }
+        })
+    };
+    let text = text.map_err(|e| {
+        io::Error::other(format!(
+            "your --settings file {name} cannot be read: {}",
+            crate::sys::why(&e)
+        ))
+    })?;
+    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| io::Error::other(format!("your --settings {name} are no JSON object")))
+}
+
+/// Adds the hooks of `ours` behind those of `st`; `None` when `st` has its hooks in another form.
+#[cfg(unix)]
+fn add_hooks(st: &mut Value, ours: Value) -> Option<()> {
+    let all = st
+        .as_object_mut()?
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    let all = all.as_object_mut()?;
+    for (event, list) in ours["hooks"].as_object()? {
+        let to = all.entry(event.as_str()).or_insert_with(|| json!([]));
+        to.as_array_mut()?.extend(list.as_array()?.iter().cloned());
+    }
+    Some(())
+}
+
+/// Removes the temp folder of a session that did not start.
+#[cfg(unix)]
+fn discard(dir: &std::path::Path) {
+    // lint-allow(drop-call-result): the start error is what the user hears of, and the folder is in the temp dir
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 type Pty = (
     std::process::Child,
@@ -160,7 +257,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
-    let st = hooks(sig);
+    let args = with_hooks(args, cwd, sig)?;
     let (rows, cols) = (50u16, 200u16);
     let (m, s) = pty_pair(rows, cols)?;
     let mut c = Command::new(crate::sys::bin("claude"));
@@ -168,9 +265,7 @@ fn pty(args: &[String], cwd: &str, sig: &std::path::Path) -> io::Result<Pty> {
         c.env_remove(k);
     }
     crate::engine::claude::tokenv_pub(&mut c);
-    c.arg("--settings")
-        .arg(st.to_string())
-        .args(args)
+    c.args(args)
         .current_dir(cwd)
         .env("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "1")
         .env("TERM", "xterm-256color")
@@ -246,16 +341,29 @@ fn dialog(sc: &str) -> Option<u8> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    // a question takes the place of the prompt box: with the box there, what looks like one is
+    // part of the chat above it
+    let edge = |l: Option<&&str>| l.is_some_and(|l| l.starts_with('─'));
+    if let Some(i) = v.iter().rposition(|l| l.starts_with('❯'))
+        && edge(v.get(i.wrapping_sub(1)))
+        && edge(v.get(i + 1))
+    {
+        return None;
+    }
     let b = &v[v.len().saturating_sub(16)..];
     let esc = b.iter().any(|l| l.to_lowercase().contains("esc to cancel"));
-    let list = b.iter().any(|l| {
+    let marked = |l: &str, any: bool| {
         l.strip_prefix('❯').map(str::trim_start).is_some_and(|r| {
             (r.chars().next().is_some_and(|c| c.is_ascii_digit()) && r.contains(". "))
-                || (esc && !r.is_empty())
+                || (any && !r.is_empty())
         })
-    });
-    if !list {
-        return None;
+    };
+    // the hint under a menu is the last line, below it there is no prompt box
+    let last = b.last().is_some_and(|l| l.contains("esc to cancel"));
+    if !b.iter().any(|l| marked(l, esc)) {
+        // a question can be taller than what is looked at here, with the marked answer above
+        let tall = last && v.iter().any(|l| marked(l, false)) && menu(sc).is_some();
+        return tall.then_some(2);
     }
     let has = |p: &str| b.iter().any(|l| l.contains(p));
     if has("turn on Code Mode") {
@@ -268,8 +376,6 @@ fn dialog(sc: &str) -> Option<u8> {
     } else if has("Do you want to") {
         Some(2)
     } else {
-        // the hint under a menu is the last line, below it there is no prompt box
-        let last = b.last().is_some_and(|l| l.contains("esc to cancel"));
         (last && menu(sc).is_some()).then_some(2)
     }
 }
@@ -288,6 +394,8 @@ pub(crate) struct Menu {
     pub(crate) ticks: Option<Vec<bool>>,
     /// Whether a typed answer is possible too, as the last option.
     pub(crate) text: bool,
+    /// Whether it is the only question of an AskUserQuestion, where tab only moves to "Submit".
+    pub(crate) alone: bool,
 }
 
 impl Menu {
@@ -309,7 +417,7 @@ impl Menu {
         if self.ticks.is_some() {
             keys.push("\t".into());
         }
-        if typed {
+        if typed || (self.alone && self.ticks.is_some()) {
             keys.push("\r".into());
         }
         keys
@@ -361,6 +469,7 @@ fn menu(sc: &str) -> Option<Menu> {
             .or_else(|| h.starts_with("  ").then_some(""))
             .map(str::to_string)
     });
+    let alone = body.first().is_some_and(|l| l.starts_with("Ask · "));
     let mut opts: Vec<(String, String)> = vec![];
     for r in &v[first..] {
         let l = row(r);
@@ -416,6 +525,7 @@ fn menu(sc: &str) -> Option<Menu> {
         opts,
         ticks,
         text,
+        alone,
     })
 }
 
@@ -443,7 +553,7 @@ fn lines(part: &mut Vec<u8>) -> Vec<String> {
 
 impl Run {
     #[cfg(windows)]
-    pub(crate) fn start(_: &str, _: Option<&str>, _: &str, _: &str) -> io::Result<Run> {
+    pub(crate) fn start(_: &str, _: &[String], _: &str) -> io::Result<Run> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the code agent needs a unix pty",
@@ -451,21 +561,14 @@ impl Run {
     }
 
     #[cfg(unix)]
-    pub(crate) fn start(task: &str, model: Option<&str>, mode: &str, cwd: &str) -> io::Result<Run> {
+    pub(crate) fn start(task: &str, flags: &[String], cwd: &str) -> io::Result<Run> {
         let id = uuid();
         let dir = crate::sys::tmpdir("cm")?;
         let sig = dir.join("stop");
-        let mut a: Vec<String> = vec![
-            "--session-id".into(),
-            id.clone(),
-            "--permission-mode".into(),
-            mode.into(),
-        ];
-        if let Some(md) = model.filter(|x| !x.trim().is_empty()) {
-            a.extend(["--model".into(), md.trim().into()]);
-        }
+        let mut a: Vec<String> = vec!["--session-id".into(), id.clone()];
+        a.extend(flags.iter().cloned());
         a.extend(["--".into(), task.into()]);
-        let (ch, m, ps) = pty(&a, cwd, &sig)?;
+        let (ch, m, ps) = pty(&a, cwd, &sig).inspect_err(|_| discard(&dir))?;
         let tr = PathBuf::from(format!(
             "{}/{id}.jsonl",
             crate::engine::claude::pdir_pub(cwd)
@@ -686,6 +789,8 @@ pub(crate) enum Se {
     Raw(String),
     /// The question that waited is gone without an answer from here.
     Gone,
+    /// Claude Code put messages back into its prompt box, they are in [`Sess::back`].
+    Back,
     Fail(String),
 }
 
@@ -724,6 +829,18 @@ pub(crate) struct Sess {
     cold: bool,
     /// Messages typed during a turn that the transcript does not have yet.
     wait: Vec<String>,
+    /// The waiting messages that run as a turn of their own, until it prints something, and whether the
+    /// transcript is past the turn before.
+    goes: Option<(Vec<String>, bool)>,
+    /// The messages an esc may put back into the prompt box, whether that esc is sent, and since when
+    /// the box is looked at for them.
+    look: Option<(
+        Vec<String>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        Option<Instant>,
+    )>,
+    /// The messages an esc did put back there, for the input.
+    pub(crate) back: Vec<String>,
     /// Whether the prompt of the next turn came while the end of this one is still settling.
     more: bool,
     /// Since when a turn should run that Claude Code starts by itself, until its first answer.
@@ -748,7 +865,10 @@ fn idle(sc: &str) -> bool {
         && sc
             .lines()
             .any(|l| l.trim_start().starts_with('❯') && !l.contains(". "))
-        && sc.contains("shift+tab")
+        // the line below the prompt box; in the default mode it names no key for the mode
+        && ["shift+tab", "? for shortcuts", "manual mode on"]
+            .iter()
+            .any(|x| sc.contains(x))
 }
 
 /// The text on the screen `ps`.
@@ -757,8 +877,8 @@ fn shown(ps: &std::sync::Mutex<vt100::Parser>) -> String {
     ps.lock().map(|p| p.screen().contents()).unwrap_or_default()
 }
 
-/// Whether the prompt box on screen `sc` holds text: the `❯` line right below a border.
-fn typed(sc: &str) -> bool {
+/// The first line in the prompt box on screen `sc`: the `❯` line right below a border.
+fn boxed(sc: &str) -> Option<&str> {
     let v: Vec<&str> = sc
         .lines()
         .map(str::trim)
@@ -767,8 +887,31 @@ fn typed(sc: &str) -> bool {
     v.windows(2)
         .rev()
         .find_map(|w| w[1].strip_prefix('❯').filter(|_| w[0].starts_with('─')))
-        .is_some_and(|t| !t.trim().is_empty())
+        .map(str::trim)
 }
+
+/// Whether the prompt box on screen `sc` holds text.
+fn typed(sc: &str) -> bool {
+    boxed(sc).is_some_and(|t| !t.is_empty())
+}
+
+/// Whether the prompt box on screen `sc` holds one of `texts`, as Claude Code shows them. Its own hints
+/// stand in the box too, so any text is not enough.
+fn holds(sc: &str, texts: &[String]) -> bool {
+    boxed(sc).is_some_and(|b| {
+        b.starts_with("[Pasted text")
+            || b.starts_with("[Image")
+            || texts.iter().any(|t| {
+                let t = clean(t);
+                let line = t.trim_start().lines().next().unwrap_or_default();
+                let head: String = line.chars().take(30).collect();
+                !head.is_empty() && b.starts_with(head.trim_end())
+            })
+    })
+}
+
+/// How long Claude Code may take after esc to put a message back into its prompt box.
+const LOOK: Duration = Duration::from_millis(1500);
 
 /// How the note starts that Claude Code writes when the user interrupts a turn.
 const CUT: &str = "[Request interrupted";
@@ -867,6 +1010,31 @@ fn save(dir: &std::path::Path, n: &mut usize, imgs: &[(&str, &[u8])]) -> io::Res
     Ok(v)
 }
 
+/// Text `t` in a form that Claude Code's prompt box takes for a message: it runs what starts with `!` as a
+/// shell command, without asking, and ends at a word it takes for "quit".
+#[cfg(unix)]
+fn message(t: &str) -> String {
+    let t = clean(t);
+    match t.trim() {
+        "exit" | "quit" | ":q" | ":q!" | ":wq" | ":wq!" => format!("{}.", t.trim()),
+        x if x.starts_with('!') => format!(" {t}"),
+        _ => t,
+    }
+}
+
+/// Puts the message `first` on the command line `a`. With images `fs`, or too long for one argument,
+/// it comes back instead, to be typed in once Claude Code is ready.
+#[cfg(unix)]
+fn opening(a: &mut Vec<String>, fs: Vec<PathBuf>, first: &str) -> Option<(Vec<PathBuf>, String)> {
+    // Linux takes at most 128 KiB in one argument
+    if fs.is_empty() && first.len() < 128 * 1024 {
+        a.extend(["--".into(), message(first)]);
+        None
+    } else {
+        Some((fs, first.to_string()))
+    }
+}
+
 #[cfg(unix)]
 impl Sess {
     pub(crate) fn start(
@@ -893,19 +1061,14 @@ impl Sess {
         ];
         a.extend(flags.iter().cloned());
         let mut nimg = 0;
-        let pend = if imgs.is_empty() {
-            a.extend(["--".into(), first.into()]);
-            None
-        } else {
-            Some((save(&dir, &mut nimg, imgs)?, first.to_string()))
-        };
+        let pend = opening(&mut a, save(&dir, &mut nimg, imgs)?, first);
         let tr = PathBuf::from(format!(
             "{}/{id}.jsonl",
             crate::engine::claude::pdir_pub(cwd)
         ));
         // lint-allow(result-to-default): a transcript that does not exist yet starts reading at 0
         let pos = std::fs::metadata(&tr).map(|m| m.len()).unwrap_or(0);
-        let (ch, m, ps) = pty(&a, cwd, &sig)?;
+        let (ch, m, ps) = pty(&a, cwd, &sig).inspect_err(|_| discard(&dir))?;
         let w = std::fs::File::from(m.try_clone()?);
         Ok(Sess {
             ch,
@@ -937,6 +1100,9 @@ impl Sess {
             bad: None,
             cold: false,
             wait: vec![],
+            goes: None,
+            look: None,
+            back: vec![],
             more: false,
             next: None,
             cut: None,
@@ -962,6 +1128,8 @@ impl Sess {
     }
 
     pub(crate) fn send(&mut self, t: &str, imgs: &[(&str, &[u8])]) -> Result<(), String> {
+        // a message that came back is noticed before this one is typed behind it
+        self.looked();
         if self.busy && self.pend.is_none() {
             // Claude Code takes it in during the turn or runs it after the turn
             self.wait.push(t.to_string());
@@ -1002,7 +1170,7 @@ impl Sess {
             b.push(format!("\x1b[200~{}\x1b[201~", clean(&f.to_string_lossy())));
         }
         let t = if fs.is_empty() {
-            clean(t)
+            message(t)
         } else {
             format!(" {}", clean(t))
         };
@@ -1084,8 +1252,48 @@ impl Sess {
         });
     }
 
+    /// Whether the messages that waited at esc run now.
+    pub(crate) fn goes_next(&self) -> bool {
+        self.busy && self.goes.is_some()
+    }
+
+    /// Ends the turn. Claude Code runs what waits as the next one, so that stays busy.
     pub(crate) fn int(&mut self) {
-        self.esc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        if !self.wait.is_empty()
+            && self.pend.is_none()
+            && let Ok(mut w) = self.w.try_clone()
+        {
+            let sent = std::sync::Arc::new(AtomicBool::new(false));
+            let done = std::sync::Arc::clone(&sent);
+            // behind the messages still being typed, so that they all wait when it arrives
+            self.keys.run(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
+                let _ = feed(&mut w, b"\x1b");
+                done.store(true, SeqCst);
+            });
+            // lint-allow(drop-call-result): the stop file is usually absent, and a stale one would end the next turn
+            let _ = std::fs::remove_file(&self.sig);
+            self.sd = None;
+            self.sl = None;
+            self.bad = None;
+            self.told();
+            let texts = std::mem::take(&mut self.wait);
+            // the turn may have ended by itself just now: this esc then hits the waiting messages
+            self.look = Some((texts.clone(), sent, None));
+            self.goes = Some((texts, false));
+            self.act = false;
+            self.more = false;
+            self.next = Some(Instant::now());
+            self.cut = None;
+            return;
+        }
+        // Claude Code puts a prompt without an answer back into its box, its screen tells whether it did
+        if let Some((texts, _)) = self.goes.take() {
+            self.look = Some((texts, std::sync::Arc::new(AtomicBool::new(true)), None));
+        }
+        self.esc.fetch_add(1, SeqCst);
         self.put(b"\x1b");
         self.cold |= self.pend.take().is_some();
         self.sl = None;
@@ -1102,15 +1310,42 @@ impl Sess {
         shown(&self.ps)
     }
 
+    /// Takes the messages an esc put back into the prompt box; the turn they were for does not run.
+    fn looked(&mut self) {
+        let sc = self.screen();
+        let Some((texts, sent, since)) = &mut self.look else {
+            return;
+        };
+        if !sent.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if !holds(&sc, texts) {
+            if since.get_or_insert_with(Instant::now).elapsed() >= LOOK {
+                self.look = None;
+            }
+            return;
+        }
+        self.back = std::mem::take(texts);
+        self.look = None;
+        self.goes = None;
+        self.next = None;
+        self.more = false;
+        self.sd = None;
+        self.busy = false;
+        // the box is emptied before the next message is typed
+        self.cut = Some(Instant::now());
+    }
+
     fn end(&mut self, out: &mut Vec<Se>) {
         self.sd = None;
         self.sl = None;
         self.bad = None;
         self.next = (self.more || !self.wait.is_empty()).then(Instant::now);
+        let wait = std::mem::take(&mut self.wait);
+        self.goes = (!wait.is_empty()).then_some((wait, self.more));
         self.more = false;
         self.busy = self.next.is_some();
         self.act = false;
-        self.wait.clear();
         if std::mem::take(&mut self.ask) {
             out.push(Se::Gone);
         }
@@ -1124,8 +1359,13 @@ impl Sess {
     /// Takes the messages that prompt `t` in the transcript holds off the waiting ones.
     fn took(&mut self, t: &str) {
         let t = crate::engine::claude::bare(t);
-        self.wait
-            .retain(|w| !t.contains(&crate::engine::claude::bare(w)));
+        let waits = |w: &String| !t.contains(&crate::engine::claude::bare(w));
+        self.wait.retain(waits);
+        // one the turn took in while esc was on its way does not run after it
+        if let Some(g) = &mut self.goes {
+            g.0.retain(waits);
+            self.goes.take_if(|g| g.0.is_empty());
+        }
     }
 
     /// Passes on the question on screen `sc`, unless it is the one that was asked or just answered.
@@ -1209,6 +1449,7 @@ impl Sess {
             match v["type"].as_str().unwrap_or("") {
                 "assistant" => {
                     self.act = true;
+                    self.goes.take_if(|g| g.1);
                     // the line that started the turn may be a late one of the turn before
                     self.next = self.next.filter(|_| own);
                     let bad = v["isApiErrorMessage"] == true;
@@ -1256,6 +1497,13 @@ impl Sess {
                         && let Some(u) = v["uuid"].as_str()
                     {
                         let t = crate::engine::claude::rtext(&v["message"]);
+                        if let Some(g) = &mut self.goes {
+                            g.1 = true;
+                            // the note of the turn that esc ended, not of the one that runs now
+                            if t.starts_with(CUT) {
+                                continue;
+                            }
+                        }
                         if t.starts_with(CUT) {
                             // an answer of no ends the turn, and Claude Code runs no stop hook for that
                             if self.busy && over(self.cut).unwrap_or(true) {
@@ -1281,6 +1529,10 @@ impl Sess {
         self.lp = Instant::now();
         let stop = self.sig.exists();
         self.read(&mut out);
+        self.looked();
+        if !self.back.is_empty() {
+            out.push(Se::Back);
+        }
         if stop && !self.busy {
             // lint-allow(drop-call-result): a stop file that stays is seen and removed on the next poll
             let _ = std::fs::remove_file(&self.sig);
@@ -1416,6 +1668,28 @@ pub(crate) mod tests {
         assert!(c.status().unwrap().success());
     }
 
+    /// Claude Code 2.1.355 after a finished turn, the message was a numbered one.
+    #[test]
+    fn an_answer_above_the_prompt_box_is_no_permission_question() {
+        let line = "─".repeat(200);
+        let sc = format!(
+            "❯ 1. DYW rename the file\n\n● Done, both are changed. Do you want to see the diff?\n\n✻ Brewed for 0s · done 10:51 AM\n\n                    ◐ medium · /effort\n{line}\n❯\u{a0}\n{line}\n  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"
+        );
+        assert_eq!(dialog(&sc), None);
+        assert_eq!(dialog(&sc.replace("❯\u{a0}\n", "❯ u\n")), None);
+    }
+
+    /// Claude Code 2.1.355 with one multi-select question: tab only moves to Submit.
+    #[test]
+    fn one_multi_select_question_is_submitted() {
+        let line = "─".repeat(200);
+        let sc = format!(
+            "❯ ASKM direct\n{line}\n  Ask · Size\n\n  Which sizes?\n\n  ❯ 1. [ ] Small\n           S\n    2. [ ] Large\n           L\n    3. [ ] Type something else\n       Submit\n\n  ↑/↓ to navigate · space to toggle · esc to cancel"
+        );
+        let m = menu(&sc).expect("a question");
+        assert_eq!(m.keys(&[0], ""), ["1", "\t", "\r"]);
+    }
+
     #[test]
     fn dialogs_need_the_menu() {
         let task =
@@ -1547,6 +1821,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_default_mode_waits_for_input_too() {
+        let r = "\u{2500}".repeat(80);
+        for f in [
+            "⏸ manual mode on · ? for shortcuts · ← for agents",
+            "⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+        ] {
+            assert!(idle(&format!("{r}\n❯ \n{r}\n  {f}")), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_question_taller_than_a_dialog_is_seen() {
+        let line = "\u{2500}".repeat(80);
+        // what was said above it must not turn it into the dialog that confirms Code Mode
+        let mut sc =
+            format!("> how do I turn on Code Mode\n{line}\n  Ask · Plan\n\n  Which way?\n\n");
+        for i in 1..=4 {
+            let m = if i == 1 { "❯" } else { " " };
+            sc += &format!("  {m} {i}. Option {i}\n       one\n       two\n       three\n");
+        }
+        sc += &format!("    5. Type something else\n{line}\n    6. Chat about this\n\n");
+        sc += "  enter to select · esc to cancel";
+        assert_eq!(dialog(&sc), Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_is_never_a_command_of_the_prompt_box() {
+        assert_eq!(message("!ls"), " !ls");
+        assert_eq!(message("\u{1b}!ls"), " !ls");
+        assert_eq!(message(" exit "), "exit.");
+        for t in ["exit the loop", "/context", "hi!"] {
+            assert_eq!(message(t), t);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_message_too_long_for_an_argument_is_typed_in() {
+        let mut a = vec![];
+        let big = "x".repeat(200_000);
+        assert_eq!(opening(&mut a, vec![], &big), Some((vec![], big.clone())));
+        assert!(a.is_empty());
+        assert_eq!(opening(&mut a, vec![], "hi"), None);
+        assert_eq!(a, ["--", "hi"]);
+    }
+
+    #[test]
     fn pasted_text_loses_its_escapes() {
         assert_eq!(
             clean("a\x1b[200~b\x1b[201~c\r\nd\te\u{9b}"),
@@ -1593,6 +1915,52 @@ pub(crate) mod tests {
         let c = &h["hooks"]["Stop"][0]["hooks"][0]["command"];
         assert_eq!(c, "touch '/tmp/it'\\''s/stop'");
         assert_eq!(h["hooks"]["StopFailure"], h["hooks"]["Stop"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_of_the_user_are_merged_with_the_hooks() {
+        let dir = crate::sys::tmpdir("cstest").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let own = r#"{"model":"m","hooks":{"Stop":[{"hooks":[]}],"PreToolUse":[1]}}"#;
+        std::fs::write(dir.join("mine.json"), own).unwrap();
+        let flags = |v: &str| -> Vec<String> {
+            ["--settings", v, "--add-dir", "/x", "--", "--bare"]
+                .map(String::from)
+                .to_vec()
+        };
+        for v in ["mine.json", own] {
+            let a = with_hooks(&flags(v), &cwd, &dir.join("stop")).unwrap();
+            assert_eq!(a[2..], ["--add-dir", "/x", "--", "--bare"]);
+            assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1);
+            let st: Value = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+            assert_eq!(st["model"], "m");
+            assert_eq!(st["hooks"]["PreToolUse"], json!([1]));
+            assert_eq!(st["hooks"]["Stop"].as_array().unwrap().len(), 2);
+            assert_eq!(st["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_mode_does_not_start_without_what_it_cannot_take_over() {
+        let dir = crate::sys::tmpdir("cstest").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("bad.json"), "no json").unwrap();
+        for (flag, why) in [
+            ("--settings=gone.json", "cannot be read"),
+            ("--settings=.", "no regular file"),
+            ("--settings=bad.json", "no JSON"),
+            (r#"--settings={"hooks":[]}"#, "form"),
+            (r#"--settings={"disableAllHooks":true}"#, "hooks off"),
+            ("--worktree=x", "--worktree"),
+            ("--bare", "--bare"),
+        ] {
+            let e = with_hooks(&[flag.into()], &cwd, &dir.join("stop")).unwrap_err();
+            assert!(e.to_string().contains(why), "{flag}: {e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A session on a terminal of its own that shows `screen`, with `sleep` in place of Claude Code.
@@ -1652,6 +2020,9 @@ pub(crate) mod tests {
             bad: None,
             cold: false,
             wait: vec![],
+            goes: None,
+            look: None,
+            back: vec![],
             more: false,
             next: None,
             cut: None,
@@ -1679,6 +2050,22 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(200));
         s.poll();
         assert!(s.pend.is_none() && s.busy);
+    }
+
+    /// Claude Code 2.1.355 runs a pasted "!…" as a shell command, without asking.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_with_a_bang_is_not_a_shell_command() {
+        use std::io::Read;
+        let (mut s, tty) = fake(None, READY);
+        s.busy = false;
+        s.send("!echo boom > bang.txt", &[]).expect("sent");
+        let mut b = [0u8; 200];
+        let n = std::fs::File::from(tty)
+            .read(&mut b)
+            .expect("the terminal reads");
+        let typed = String::from_utf8_lossy(&b[..n]).into_owned();
+        assert!(!typed.starts_with("\x1b[200~!"), "{typed:?}");
     }
 
     #[cfg(unix)]
@@ -1872,14 +2259,7 @@ pub(crate) mod tests {
     fn a_second_message_after_esc_does_not_overtake_the_first() {
         use std::io::Read;
         let (mut s, tty) = fake(None, READY);
-        // SAFETY: `t` is a zeroed plain struct and the descriptor is open for both calls
-        unsafe {
-            use std::os::fd::AsRawFd;
-            let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0);
-            libc::cfmakeraw(&mut t);
-            assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
-        }
+        raw(&tty);
         s.int();
         s.send("FIRST", &[]).expect("sent");
         std::thread::sleep(Duration::from_millis(80));
@@ -1893,16 +2273,125 @@ pub(crate) mod tests {
         let g = String::from_utf8_lossy(&got).to_string();
         assert!(g.find("FIRST") < g.find("SECOND"), "typed: {g:?}");
 
-        // esc while the first is on its way keeps the second out
+        // esc while a message is on its way to start a turn keeps it out: the two before it end the
+        // running turn and the one of SECOND, which waited
+        s.int();
+        s.int();
         s.send("THIRD", &[]).expect("sent");
-        s.send("FOURTH", &[]).expect("sent");
         s.int();
         s.send("LAST", &[]).expect("sent");
         while !String::from_utf8_lossy(&got).contains("LAST") {
             let n = f.read(&mut b).unwrap();
             got.extend_from_slice(&b[..n]);
         }
-        assert!(!String::from_utf8_lossy(&got).contains("FOURTH"));
+        let g = String::from_utf8_lossy(&got).to_string();
+        assert!(!g.contains("THIRD\x1b[201~\r"), "typed: {g:?}");
+    }
+
+    /// Lets `tty` pass on every key as it comes, without echo.
+    #[cfg(unix)]
+    fn raw(tty: &std::os::fd::OwnedFd) {
+        // SAFETY: `t` is a zeroed plain struct and the descriptor is open for both calls
+        unsafe {
+            use std::os::fd::AsRawFd;
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0);
+            libc::cfmakeraw(&mut t);
+            assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_that_waits_at_esc_goes_next_and_comes_back_at_a_second_one() {
+        use std::io::Read;
+        for returns in [false, true] {
+            let (mut s, tty) = fake(None, "Working… (esc to interrupt)");
+            raw(&tty);
+            s.send("NEXT", &[]).expect("sent");
+            s.int();
+            assert!(s.busy && s.goes_next() && s.back.is_empty());
+            let mut f = std::fs::File::from(tty);
+            let (mut got, mut b) = (vec![], [0; 64]);
+            while !String::from_utf8_lossy(&got).contains("\r\x1b") {
+                let n = f.read(&mut b).unwrap();
+                got.extend_from_slice(&b[..n]);
+            }
+
+            let user = |t: &str| json!({"type": "user", "uuid": "u", "message": {"content": t}});
+            let lines = format!("{}\n{}\n", user(CUT), user("NEXT"));
+            std::fs::write(&s.tr, lines).unwrap();
+            let mut out = vec![];
+            s.read(&mut out);
+            assert!(s.busy, "the note of the ended turn does not end this one");
+            assert!(!out.iter().any(|e| matches!(e, Se::Done(_))));
+            s.int();
+            assert!(!s.busy);
+            // no answer in the transcript says nothing, the box of Claude Code does
+            assert!(looks(&mut s, "").is_empty());
+            if returns {
+                assert_eq!(looks(&mut s, "NEXT"), ["NEXT"]);
+            } else {
+                // it went on with the message, what stands there much later is something else
+                std::thread::sleep(LOOK);
+                assert!(looks(&mut s, "").is_empty());
+                assert!(looks(&mut s, "NEXT").is_empty());
+            }
+        }
+    }
+
+    /// Shows `text` in the prompt box of `s` and returns what `s` takes back from there.
+    #[cfg(unix)]
+    fn looks(s: &mut Sess, text: &str) -> Vec<String> {
+        let r = "\u{2500}".repeat(40);
+        let sc = format!("\x1b[2J\x1b[H{r}\r\n❯ {text}\r\n{r}\r\n  shift+tab\r\n esc to interrupt");
+        s.ps.lock().unwrap().process(sc.as_bytes());
+        s.looked();
+        std::mem::take(&mut s.back)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_esc_hit_as_its_turn_started_comes_back() {
+        use std::io::Read;
+        let (mut s, tty) = fake(None, "Working… (esc to interrupt)");
+        raw(&tty);
+        s.send("NEXT", &[]).expect("sent");
+        s.int();
+        let mut f = std::fs::File::from(tty);
+        let (mut got, mut b) = (vec![], [0; 64]);
+        while !String::from_utf8_lossy(&got).contains("\r\x1b") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(looks(&mut s, "Press up to edit queued messages").is_empty());
+        assert_eq!(looks(&mut s, "NEXT"), ["NEXT"]);
+        assert!(!s.busy && !s.goes_next());
+
+        s.send("MORE", &[]).expect("sent");
+        got.clear();
+        while !got.ends_with(b"\r") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        assert!(got.starts_with(b"\x1b[200~") || got.starts_with(b"\x03"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_taken_in_as_esc_came_does_not_keep_the_turn_busy() {
+        let (mut s, _tty) = fake(None, "Working… (esc to interrupt)");
+        s.send("taken in", &[]).expect("sent");
+        s.int();
+        let lines = [
+            json!({"type": "attachment", "uuid": "a", "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "taken in"}}),
+            json!({"type": "assistant", "message": {"content": []}}),
+            json!({"type": "user", "uuid": "u", "message": {"content": CUT}}),
+        ];
+        std::fs::write(&s.tr, lines.map(|l| format!("{l}\n")).concat()).unwrap();
+        s.read(&mut vec![]);
+        assert!(!s.busy);
     }
 
     #[test]
