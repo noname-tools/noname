@@ -683,7 +683,7 @@ pub(crate) fn split_cmd(x: &str) -> Option<(&str, &str)> {
 
 /// One `opencode run` per message, like the Codex engine runs one `codex exec`.
 fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
-    let (imgs, t, x) = (r.p.imgs, r.p.t, r.p.text);
+    let x = r.p.text;
     let mut cmd = Command::new(crate::sys::bin("opencode"));
     cmd.args(["run", "--format", "json", "--thinking"]);
     match r.p.mode {
@@ -715,15 +715,8 @@ fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
     if let Some(n) = name {
         cmd.args(["--command", n]);
     }
-    for (k, (m, b)) in imgs.iter().enumerate() {
-        let n = format!(
-            "noname-{}-{t}-{k}.{}",
-            std::process::id(),
-            crate::img::ext(m)
-        );
-        if let Some(f) = crate::sys::tmp_write(&n, b) {
-            cmd.arg("-f").arg(f);
-        }
+    for f in r.imgs {
+        cmd.arg("-f").arg(f);
     }
     (cmd, Some(x))
 }
@@ -1028,7 +1021,7 @@ mod tests {
                 t: 0,
                 effort: "",
             };
-            let (c, i) = c.build(&p);
+            let (c, i) = c.build(&p, &[]);
             let v = c
                 .get_args()
                 .map(|s| s.to_string_lossy().to_string())
@@ -1061,7 +1054,7 @@ mod tests {
                 t: 0,
                 effort: "",
             };
-            let (cmd, _) = c.build(&p);
+            let (cmd, _) = c.build(&p, &[]);
             let auto = cmd.get_args().any(|a| a == "--auto");
             let own_server = cmd.get_args().any(|a| a == "--standalone");
             let denied = cmd.get_envs().any(|(k, v)| {

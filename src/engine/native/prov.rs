@@ -146,6 +146,12 @@ pub(crate) fn builtin(name: &str) -> Option<Prov> {
 /// Provider `name`: the user's file wins over the built-in one, which it extends. Engine files
 /// come first, the older `providers/` folder still counts.
 pub(crate) fn get(name: &str) -> Option<Prov> {
+    // tests talk to a server of their own, on a port they get to know at run time
+    #[cfg(test)]
+    if let Some(port) = name.strip_prefix("test-port-") {
+        let src = format!("url = http://127.0.0.1:{port}/v1");
+        return Some(parse(name, &src, None));
+    }
     for d in [crate::engine::reg::dir(), dir()] {
         if let Ok(src) = std::fs::read_to_string(std::path::Path::new(&d).join(name)) {
             return Some(parse(name, &src, builtin(name)));
@@ -160,7 +166,8 @@ pub(crate) fn names() -> Vec<String> {
     names_in(&crate::engine::reg::dir(), &dir())
 }
 
-fn names_in(engines: &str, old: &str) -> Vec<String> {
+/// Like [`names`], from the folders `engines` and `old`.
+pub(crate) fn names_in(engines: &str, old: &str) -> Vec<String> {
     let files = |d: &str| -> Vec<(String, std::path::PathBuf)> {
         std::fs::read_dir(d)
             .into_iter()

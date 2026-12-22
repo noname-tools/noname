@@ -48,7 +48,7 @@ pub(crate) struct Acp {
     loading: bool,
     can_load: bool,
     can_img: bool,
-    /// The prompt waiting for the session to be ready.
+    /// The prompt waiting for the session to be ready, its text last.
     queued: Option<Vec<Value>>,
     /// Id of the running `session/prompt`.
     prompt: Option<u64>,
@@ -64,7 +64,9 @@ pub(crate) struct Acp {
     cmds: Vec<(String, String)>,
     model: String,
     env: Vec<std::path::PathBuf>,
+    /// Whether the session knows the environment's skills.
     primed: bool,
+    /// The chat a new session hears with its first message, kept until one gets it.
     carry: Option<String>,
 }
 
@@ -229,6 +231,7 @@ impl Acp {
                     )));
                 }
                 self.sid = None;
+                self.primed = false;
                 self.call(
                     Want::New,
                     "session/new",
@@ -254,6 +257,9 @@ impl Acp {
         if !self.can_img {
             blocks.retain(|b| b["type"] != "image");
         }
+        if let Some(b) = blocks.last_mut() {
+            b["text"] = json!(self.opening(sv(b, "text")));
+        }
         self.turn += 1;
         self.seg = 0;
         self.msg.clear();
@@ -267,8 +273,34 @@ impl Acp {
         self.prompt = Some(id);
     }
 
+    /// `text` as it goes to the session: the first message that is no command brings the skills
+    /// and the kept chat along.
+    fn opening(&mut self, text: String) -> String {
+        if text.starts_with('/') {
+            return text;
+        }
+        let mut pre = vec![];
+        if !std::mem::replace(&mut self.primed, true) {
+            let sk = super::skills(&self.env);
+            if !sk.is_empty() {
+                pre.push(super::skill_text(&sk));
+            }
+        }
+        pre.extend(self.carry.take());
+        pre.push(text);
+        pre.join("\n\n---\n\n")
+    }
+
+    /// Cancels every permission question that waits for the user.
+    fn unask(&mut self) {
+        while let Some((id, _, _)) = self.asks.pop_front() {
+            self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+        }
+    }
+
     /// A failed start, session or prompt: the message and the end of the turn.
     fn fail(&mut self, m: &str) -> Vec<Ev> {
+        self.unask();
         self.prompt = None;
         self.queued = None;
         self.loading = false;
@@ -277,7 +309,11 @@ impl Acp {
         if let Some(l) = e.lines().rev().find(|l| !l.trim().is_empty()) {
             m = format!("{m} ({})", one(l, 160));
         }
-        vec![Ev::Reply(format!("**{}:** {m}", self.name)), Ev::Done]
+        vec![
+            Ev::Reply(format!("**{}:** {m}", self.name)),
+            Ev::Failed,
+            Ev::Done,
+        ]
     }
 
     fn response(&mut self, id: u64, v: &Value) -> Vec<Ev> {
@@ -409,12 +445,7 @@ impl Acp {
             self.choose(&id, &opts, c);
             return vec![];
         }
-        let (_, nm, a) = label(&t);
-        let what = if a.is_empty() {
-            nm
-        } else {
-            format!("{nm}  {a}")
-        };
+        let what = question(&t);
         self.asks.push_back((id, opts, what.clone()));
         if self.asks.len() == 1 {
             vec![Ev::Ask(what)]
@@ -588,6 +619,60 @@ fn merge(old: &Value, new: &Value) -> Value {
     t
 }
 
+/// Path `p` as the chat shows it, relative to the working folder when it is in there.
+fn short(p: &str) -> &str {
+    p.strip_prefix(&format!("{}/", Acp::cwd())).unwrap_or(p)
+}
+
+/// The first of `keys` that the tool input `ri` has, as text.
+fn input(ri: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| match &ri[*k] {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => Some(
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    })
+}
+
+/// Where a tool input may hold the command.
+const COMMAND: [&str; 2] = ["command", "cmd"];
+/// Where a tool input without a command may say what it is about.
+const ABOUT: [&str; 6] = ["path", "filePath", "file_path", "pattern", "query", "url"];
+
+/// The permission question for the tool call `t`. Unlike the chat line of the call it is not
+/// cut: the whole title and the whole command, else all paths, else what the input holds.
+fn question(t: &Value) -> String {
+    let title = match sv(t, "title") {
+        x if x.trim().is_empty() => sv(t, "kind"),
+        x => x,
+    };
+    let ri = &t["rawInput"];
+    let paths: Vec<&str> = t["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["path"].as_str())
+        .map(short)
+        .collect();
+    let a = input(ri, &COMMAND)
+        .or_else(|| (!paths.is_empty()).then(|| paths.join("\n")))
+        .or_else(|| input(ri, &ABOUT))
+        .or_else(|| {
+            let some = ri.as_object().is_some_and(|o| !o.is_empty());
+            some.then(|| ri.to_string())
+        })
+        .unwrap_or_default();
+    if a.is_empty() || a == title {
+        title
+    } else {
+        format!("{title}  {a}")
+    }
+}
+
 /// Kind, name and argument of the tool call `t`, for the chat.
 fn label(t: &Value) -> (Tk, String, String) {
     let k = match sv(t, "kind").as_str() {
@@ -604,35 +689,12 @@ fn label(t: &Value) -> (Tk, String, String) {
     } else {
         one(&title, 60)
     };
-    let cwd = Acp::cwd();
-    let path = t["locations"][0]["path"]
-        .as_str()
-        .map(|p| p.strip_prefix(&format!("{cwd}/")).unwrap_or(p).to_string());
     let ri = &t["rawInput"];
-    let a = path
-        .or_else(|| {
-            [
-                "command",
-                "cmd",
-                "path",
-                "filePath",
-                "file_path",
-                "pattern",
-                "query",
-                "url",
-            ]
-            .iter()
-            .find_map(|k| match &ri[*k] {
-                Value::String(s) => Some(s.clone()),
-                Value::Array(a) => Some(
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-                _ => None,
-            })
-        })
+    let a = t["locations"][0]["path"]
+        .as_str()
+        .map(|p| short(p).to_string())
+        .or_else(|| input(ri, &COMMAND))
+        .or_else(|| input(ri, &ABOUT))
         .map(|a| one(&a, 140))
         .unwrap_or_default();
     (k, nm, a)
@@ -714,34 +776,18 @@ impl Engine for Acp {
     }
 
     fn send(&mut self, p: &Prompt) -> Result<(), String> {
-        let sk = super::skills(&self.env);
-        let mut pre = vec![];
-        if !self.primed && self.sid.is_none() && !sk.is_empty() && !p.text.starts_with('/') {
-            pre.push(super::skill_text(&sk));
-        }
-        let carry = if p.text.starts_with('/') {
-            None
-        } else {
-            self.carry.take()
-        };
-        pre.extend(carry.clone());
-        pre.push(p.text.to_string());
-        let primed = std::mem::replace(&mut self.primed, true);
         self.mode = p.mode;
         let mut blocks: Vec<Value> = p
             .imgs
             .iter()
             .map(|(m, b)| json!({"type": "image", "mimeType": m, "data": crate::img::b64(b)}))
             .collect();
-        blocks.push(json!({"type": "text", "text": pre.join("\n\n---\n\n")}));
+        blocks.push(json!({"type": "text", "text": p.text}));
         if self.out.is_none() {
             self.kill();
             self.queued = Some(blocks);
             if let Err(e) = self.start() {
-                // nothing was sent: the next message brings the skills and the kept chat along
                 self.queued = None;
-                self.carry = carry;
-                self.primed = primed;
                 return Err(e);
             }
             return Ok(());
@@ -792,9 +838,7 @@ impl Engine for Acp {
     }
 
     fn stop(&mut self) -> bool {
-        while let Some((id, _, _)) = self.asks.pop_front() {
-            self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
-        }
+        self.unask();
         if self.prompt.take().is_some()
             && let Some(s) = self.sid.clone()
         {
@@ -816,6 +860,7 @@ impl Engine for Acp {
     fn resume(&mut self, id: &str) {
         self.kill();
         self.sid = Some(id.to_string());
+        self.primed = true;
         self.carry = None;
     }
 
@@ -841,6 +886,15 @@ impl Engine for Acp {
 
     fn limits(&self) -> bool {
         false
+    }
+
+    fn carry(&mut self, c: String) -> Option<String> {
+        self.carry.get_or_insert(c);
+        None
+    }
+
+    fn set_mode(&mut self, m: usize) {
+        self.mode = m;
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {
@@ -1286,6 +1340,140 @@ mod tests {
         assert!(!e.primed);
     }
 
+    fn prompts(s: &Sink) -> Vec<String> {
+        s.sent()
+            .iter()
+            .filter(|v| v["method"] == "session/prompt")
+            .map(|v| v["params"]["prompt"].to_string())
+            .collect()
+    }
+
+    fn say(a: &mut App, s: &str) {
+        a.inp = s.into();
+        a.submit();
+    }
+
+    /// Like [`agent`], but the chat of another engine goes along and nothing was sent yet.
+    fn switched() -> (App, Sink) {
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.call(Want::Init, "initialize", json!({}));
+        let mut a = App::with_engine(Box::new(e)).expect("app");
+        a.carry = Some("kept chat".into());
+        (a, s)
+    }
+
+    #[test]
+    fn a_stop_before_the_session_is_ready_keeps_the_chat() {
+        let (mut a, s) = switched();
+        say(&mut a, "first");
+        a.stop();
+        say(&mut a, "second");
+        ready(&mut a);
+        let p = prompts(&s);
+        assert!(p.len() == 1 && p[0].contains("kept chat") && p[0].contains("second"));
+        a.feed(json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}));
+        say(&mut a, "third");
+        assert!(!prompts(&s)[1].contains("kept chat"));
+    }
+
+    #[test]
+    fn a_failed_session_keeps_the_chat() {
+        let mut e = Acp::new("opencode", vec![]);
+        e.out = Some(Box::new(Sink::default()));
+        e.call(Want::Init, "initialize", json!({}));
+        assert_eq!(e.carry("kept chat".into()), None);
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        e.send(&p).expect("the agent runs");
+        e.ingest(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}));
+        e.ingest(json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Authentication required"}}));
+        assert_eq!(e.opening("hi".into()), "kept chat\n\n---\n\nhi");
+    }
+
+    #[test]
+    fn the_permission_question_shows_the_whole_command() {
+        let ask = |call: Value| {
+            let (mut a, _s) = agent(0);
+            ready(&mut a);
+            a.feed(json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": call,
+                "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}],
+            }}));
+            match a.bs.last() {
+                Some(B::Ask(q)) => q.cmd.clone(),
+                _ => panic!("no question"),
+            }
+        };
+        let long = format!("echo {}\necho second", "x".repeat(300));
+        let q = ask(
+            json!({"toolCallId": "c", "title": "Shell", "kind": "execute",
+            "locations": [{"path": "/tmp"}], "rawInput": {"command": long}}),
+        );
+        assert_eq!(q, format!("Shell  {long}"));
+        let q = ask(json!({"toolCallId": "c", "title": long, "kind": "execute"}));
+        assert_eq!(q, long);
+        let q = ask(json!({"toolCallId": "c", "title": "Move", "kind": "move",
+            "locations": [{"path": "/a"}, {"path": "/b"}]}));
+        assert_eq!(q, "Move  /a\n/b");
+        let q = ask(json!({"toolCallId": "c", "title": "Run", "kind": "execute",
+            "rawInput": {"script": "a"}}));
+        assert_eq!(q, r#"Run  {"script":"a"}"#);
+    }
+
+    #[test]
+    fn a_mode_set_during_a_turn_answers_its_next_question() {
+        let (mut a, s) = agent(4);
+        ready(&mut a);
+        a.key(crate::Ke::new(crate::K::BackTab, crate::M::NONE));
+        assert_eq!(a.mode, 0);
+        perm(&mut a, "execute");
+        assert!(a.ask.is_some());
+        a.answer('n');
+        a.setdefmode(2);
+        perm(&mut a, "edit");
+        assert!(a.ask.is_none());
+        assert_eq!(answered(&s)["optionId"], "no");
+    }
+
+    #[test]
+    fn resuming_during_a_turn_ends_it() {
+        let (mut a, _s) = agent(0);
+        ready(&mut a);
+        a.carry = Some("other chat".into());
+        a.ecmd("resume abc");
+        assert!(!a.busy);
+        assert!(a.bs.is_empty() && a.carry.is_none());
+        assert_eq!(a.resume_args(), "-r acp:opencode:abc");
+    }
+
+    #[test]
+    fn a_question_closes_when_the_agent_exits() {
+        let (mut a, _s) = agent(0);
+        ready(&mut a);
+        a.feed(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "ls", "kind": "execute", "status": "pending",
+        }}}));
+        perm(&mut a, "execute");
+        a.feed(json!({"_eof": true}));
+        assert!(!a.busy && a.ask.is_none());
+        a.answer('y');
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Ask(q) if q.ans == Some('n')))
+        );
+        assert!(
+            a.bs.iter()
+                .any(|b| matches!(b, B::Tl(t) if t.st == St::Err))
+        );
+    }
+
     #[test]
     fn known_agents_and_custom_commands_start_the_right_program() {
         let e = Acp::new("gemini", vec!["-m".into(), "x".into()]);
@@ -1314,6 +1502,11 @@ mod tests {
         let mut e = Acp::new("my-agent --stdio", vec![]);
         e.sid = Some("abc".into());
         assert_eq!(e.id(), "acp:my-agent --stdio");
+        let a = App::with_engine(Box::new(e)).expect("app");
+        assert_eq!(a.resume_args(), "");
+        // an id goes to the terminal as it is, so only plain ones do
+        let mut e = Acp::new("gemini", vec![]);
+        e.sid = Some("a\u{1b}[1mb".into());
         let a = App::with_engine(Box::new(e)).expect("app");
         assert_eq!(a.resume_args(), "");
     }

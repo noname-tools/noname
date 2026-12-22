@@ -2,6 +2,7 @@
 //! JSON lines into [`Ev`]s through a [`Proto`].
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::thread;
@@ -35,8 +36,10 @@ pub(crate) struct Req<'a> {
     pub(crate) last: bool,
     /// Arguments passed through to the CLI; `--model` is already `-m`.
     pub(crate) args: &'a [String],
-    /// Text, images and permission mode of the message.
+    /// Text and permission mode of the message.
     pub(crate) p: &'a Prompt<'a>,
+    /// The images of the message as files.
+    pub(crate) imgs: &'a [PathBuf],
 }
 
 /// How one engine CLI is called and how its output reads.
@@ -81,6 +84,11 @@ pub(crate) trait Proto: 'static {
     fn sessions(_cwd: &str) -> Result<Vec<super::Sess>, String> {
         Err(format!("{} cannot list its sessions", Self::NAME))
     }
+    /// Whether the agent opens an image by its path, maybe again in a later turn, so the file has
+    /// to stay until the session ends. Without that it goes when the run does.
+    fn reopens(&self) -> bool {
+        false
+    }
     /// Whether the CLI cannot cut its sessions, so a rewind starts a new session that hears the
     /// kept chat with its first message instead.
     fn replays(&self) -> bool {
@@ -90,6 +98,29 @@ pub(crate) trait Proto: 'static {
     /// when nothing is left, so the next message starts a new session.
     fn rewind(_sid: &str, _back: usize) -> Result<Option<String>, String> {
         Err(format!("{} cannot rewind its session", Self::NAME))
+    }
+}
+
+/// An image as a file, removed when dropped.
+struct Img(PathBuf);
+
+impl Drop for Img {
+    fn drop(&mut self) {
+        // lint-allow(drop-call-result): cleanup in drop has nowhere to report a failure
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Appends line `l` to `buf`, dropping the oldest lines past [`ERRTAIL`] bytes.
+pub(crate) fn keep_tail(buf: &mut String, l: &str) {
+    buf.push_str(l);
+    buf.push('\n');
+    if buf.len() > 2 * ERRTAIL {
+        let mut cut = buf.len() - ERRTAIL;
+        while !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
     }
 }
 
@@ -111,10 +142,14 @@ pub(crate) struct Cli<P: Proto> {
     rx: Option<Receiver<Value>>,
     /// Environment folders with skills, announced in the first message of a session.
     env: Vec<std::path::PathBuf>,
-    /// Whether this session's first message went out with the skills.
+    /// Whether the session knows the skills: it was told, or it is an older one.
     primed: bool,
-    /// The chat kept by a rewind, which the new session hears with its first message.
+    /// The chat a new session hears with its first message, kept until a session has it.
     carry: Option<String>,
+    /// Whether the message of the current run is no command, so it brings both along.
+    told: bool,
+    /// The images of this session that are still needed.
+    imgs: Vec<Img>,
     /// The end of the current run's stderr, at most about [`ERRTAIL`] bytes.
     err: String,
     /// Whether the current run showed any reply text.
@@ -142,39 +177,51 @@ impl<P: Proto> Cli<P> {
         }
         Cli {
             p,
+            primed: last || tid.is_some(),
             tid,
             last,
             args: rest,
             ch: None,
             rx: None,
             env: vec![],
-            primed: false,
             carry: None,
+            told: false,
+            imgs: vec![],
             err: String::new(),
             said: false,
         }
     }
 
-    /// The command line and stdin text for prompt `p`.
-    pub(crate) fn build(&self, p: &Prompt) -> (Command, Option<String>) {
+    /// The command line and stdin text for prompt `p` with its images in the files `imgs`.
+    pub(crate) fn build(&self, p: &Prompt, imgs: &[PathBuf]) -> (Command, Option<String>) {
         self.p.build(&Req {
             tid: self.tid.as_deref(),
             last: self.last,
             args: &self.args,
             p,
+            imgs,
         })
     }
 
-    /// Keeps stderr line `l`, dropping the oldest lines past [`ERRTAIL`] bytes.
-    fn keep_err(&mut self, l: &str) {
-        self.err.push_str(l);
-        self.err.push('\n');
-        if self.err.len() > 2 * ERRTAIL {
-            let mut cut = self.err.len() - ERRTAIL;
-            while !self.err.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.err.drain(..cut);
+    /// Writes the images of `p` to files, which [`Cli::drop_imgs`] removes again.
+    fn save_imgs(&mut self, p: &Prompt) -> Vec<PathBuf> {
+        let v: Vec<PathBuf> = p
+            .imgs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (m, b))| {
+                let (id, t, x) = (std::process::id(), p.t, crate::img::ext(m));
+                crate::sys::tmp_write(&format!("noname-{id}-{t}-{k}.{x}"), b)
+            })
+            .collect();
+        self.imgs.extend(v.iter().cloned().map(Img));
+        v
+    }
+
+    /// Removes the image files the end of a run leaves without use.
+    fn drop_imgs(&mut self) {
+        if !self.p.reopens() {
+            self.imgs.clear();
         }
     }
 
@@ -202,6 +249,17 @@ impl<P: Proto> Cli<P> {
             claude::reap_pub(&mut ch);
         }
         self.rx = None;
+        self.drop_imgs();
+    }
+
+    /// Leaves the session, so nothing of it goes along to the next one.
+    fn leave(&mut self) {
+        self.kill();
+        self.imgs.clear();
+        self.tid = None;
+        self.last = false;
+        self.primed = false;
+        self.carry = None;
     }
 }
 
@@ -232,21 +290,16 @@ impl<P: Proto> Engine for Cli<P> {
         self.p.begin(fresh);
         self.err.clear();
         self.said = false;
-        // the CLIs have no flag for extra skill folders, so a new session hears about them first;
-        // a resumed one heard it when it began
-        let sk = super::skills(&self.env);
+        self.told = !p.text.starts_with('/');
         let mut pre = vec![];
-        let hint = !self.primed && fresh && !sk.is_empty() && !p.text.starts_with('/');
-        if hint {
-            pre.push(super::skill_text(&sk));
-        }
-        let carry = if p.text.starts_with('/') {
-            None
-        } else {
-            self.carry.take()
-        };
-        if let Some(c) = &carry {
-            pre.push(c.clone());
+        if self.told {
+            // the CLIs have no flag for extra skill folders, so a new session hears about them
+            // first; a resumed one heard it when it began
+            let sk = super::skills(&self.env);
+            if !self.primed && !sk.is_empty() {
+                pre.push(super::skill_text(&sk));
+            }
+            pre.extend(self.carry.clone());
         }
         let text;
         let p = if pre.is_empty() {
@@ -256,7 +309,8 @@ impl<P: Proto> Engine for Cli<P> {
             text = pre.join("\n\n---\n\n");
             &Prompt { text: &text, ..*p }
         };
-        let (mut cmd, inp) = self.build(p);
+        let imgs = self.save_imgs(p);
+        let (mut cmd, inp) = self.build(p, &imgs);
         cmd.stdin(if inp.is_some() {
             Stdio::piped()
         } else {
@@ -268,12 +322,10 @@ impl<P: Proto> Engine for Cli<P> {
         let mut ch = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
-                // nothing went out, so the next message still takes the kept chat
-                self.carry = carry;
+                self.drop_imgs();
                 return Err(spawn_err(P::NAME, &e));
             }
         };
-        self.primed |= hint;
         claude::track_child(&ch);
         if let (Some(mut si), Some(p)) = (ch.stdin.take(), inp) {
             thread::spawn(move || {
@@ -341,7 +393,6 @@ impl<P: Proto> Engine for Cli<P> {
         });
         self.ch = Some(ch);
         self.rx = Some(rx);
-        self.last = false;
         Ok(())
     }
 
@@ -368,6 +419,7 @@ impl<P: Proto> Engine for Cli<P> {
                 }
             });
             self.rx = None;
+            self.drop_imgs();
             let mut v = self.p.finish();
             if let Some(status) = failed {
                 if !self.said && !v.iter().any(|x| matches!(x, Ev::Reply(_))) {
@@ -384,7 +436,7 @@ impl<P: Proto> Engine for Cli<P> {
         }
         if e["event"] == "_stderr" {
             let l = e["text"].as_str().unwrap_or("");
-            self.keep_err(l);
+            keep_tail(&mut self.err, l);
             self.p.stderr(l);
             return vec![];
         }
@@ -406,6 +458,14 @@ impl<P: Proto> Engine for Cli<P> {
         if self.tid.is_none() {
             self.tid = sid.filter(|s| !s.is_empty());
         }
+        // a run that failed before it had a session leaves all of this to the next one
+        if self.tid.is_some() {
+            self.last = false;
+            if std::mem::take(&mut self.told) {
+                self.primed = true;
+                self.carry = None;
+            }
+        }
         v
     }
 
@@ -415,16 +475,18 @@ impl<P: Proto> Engine for Cli<P> {
     }
 
     fn reset(&mut self) {
-        self.kill();
-        self.tid = None;
-        self.last = false;
-        self.primed = false;
-        self.carry = None;
+        self.leave();
     }
 
     fn resume(&mut self, id: &str) {
+        self.leave();
         self.tid = Some(id.to_string());
-        self.carry = None;
+        self.primed = true;
+    }
+
+    fn carry(&mut self, c: String) -> Option<String> {
+        self.carry.get_or_insert(c);
+        None
     }
 
     fn session(&self) -> Option<String> {
@@ -472,9 +534,7 @@ impl<P: Proto> Engine for Cli<P> {
             return Ok(None);
         }
         if self.p.replays() {
-            self.tid = None;
-            self.last = false;
-            self.primed = false;
+            self.leave();
             self.carry = super::carry_text(kept);
             return Ok(None);
         }
@@ -519,7 +579,7 @@ mod tests {
 
     /// This test binary run with `args` (no test matches `--exact noname-no-such-test`), or a
     /// CLI that is never installed when `args` is empty; it remembers the prompts it was asked
-    /// to send.
+    /// to send, and an event with a `sid` names its session.
     struct Fake(RefCell<Vec<String>>, Vec<&'static str>);
 
     impl Proto for Fake {
@@ -539,7 +599,8 @@ mod tests {
             (c, None)
         }
 
-        fn parse(&mut self, _e: &Value, _sid: &mut Option<String>) -> Vec<Ev> {
+        fn parse(&mut self, e: &Value, sid: &mut Option<String>) -> Vec<Ev> {
+            *sid = e["sid"].as_str().map(String::from);
             vec![]
         }
     }
@@ -710,8 +771,49 @@ mod tests {
         let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
         c.carry = Some("User: one".into());
         assert_eq!(send(&mut c, "/review"), "/review");
+        c.ingest(json!({"sid": "s1"}));
         assert!(send(&mut c, "two").starts_with("User: one"));
+        c.ingest(json!({"sid": "s1"}));
         assert_eq!(send(&mut c, "three"), "three");
+    }
+
+    #[test]
+    fn a_run_without_a_session_leaves_the_kept_chat_for_the_next() {
+        let fails = Fake(RefCell::new(vec![]), vec!["--noname-no-such-flag"]);
+        let mut c = Cli::new(fails, vec![]);
+        assert_eq!(c.carry("User: one".into()), None);
+        c.send(&prompt("two")).unwrap();
+        run(&mut c);
+        // and one that was stopped
+        assert!(send(&mut c, "three").starts_with("User: one"));
+        assert!(send(&mut c, "four").starts_with("User: one"));
+    }
+
+    #[test]
+    fn continue_lasts_until_a_session_is_there() {
+        let fails = Fake(RefCell::new(vec![]), vec!["--noname-no-such-flag"]);
+        let mut c = Cli::new(fails, vec!["-c".into()]);
+        c.send(&prompt("one")).unwrap();
+        run(&mut c);
+        assert!(c.last);
+        c.ingest(json!({"sid": "s1"}));
+        assert!(!c.last);
+    }
+
+    #[test]
+    fn image_files_go_when_the_run_ends() {
+        let img = [("image/png", b"pixels".to_vec())];
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
+        let p = Prompt {
+            imgs: &img,
+            t: 94_001,
+            ..prompt("look")
+        };
+        c.send(&p).unwrap();
+        let f = c.imgs[0].0.clone();
+        assert_eq!(std::fs::read(&f).unwrap(), b"pixels");
+        run(&mut c);
+        assert!(!f.exists());
     }
 
     #[test]
@@ -731,6 +833,7 @@ mod tests {
         assert_eq!(send(&mut c, "/review"), "/review");
         let first = send(&mut c, "hi");
         assert!(first.contains("- xray: See through.") && first.ends_with("\n\nhi"));
+        c.ingest(json!({"sid": "s1"}));
         assert_eq!(send(&mut c, "again"), "again");
         c.reset();
         assert!(send(&mut c, "new").contains("xray"));
@@ -787,10 +890,10 @@ mod tests {
             c.failure("exit status: 3"),
             "ended with exit status: 3 and no answer"
         );
-        c.keep_err("first");
-        c.keep_err("");
-        c.keep_err("second");
-        c.keep_err("third");
+        keep_tail(&mut c.err, "first");
+        keep_tail(&mut c.err, "");
+        keep_tail(&mut c.err, "second");
+        keep_tail(&mut c.err, "third");
         assert_eq!(c.failure("exit status: 3"), "second · third");
     }
 
@@ -798,7 +901,7 @@ mod tests {
     fn only_the_end_of_stderr_is_kept() {
         let mut c = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
         for i in 0..2000 {
-            c.keep_err(&format!("line {i} ü"));
+            keep_tail(&mut c.err, &format!("line {i} ü"));
         }
         assert!(c.err.len() <= 2 * ERRTAIL);
         assert!(c.err.ends_with("line 1999 ü\n"));

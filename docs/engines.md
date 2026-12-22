@@ -177,6 +177,8 @@ ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`.
 | plan | edits and commands are refused, the rest asks |
 | auto, bypass | everything is allowed |
 
+A mode you switch to during a turn counts from the next question on.
+
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** ACP cannot cut a session. noname starts a new one and sends the chat you kept along with your next message.
@@ -202,11 +204,13 @@ Reading never asks. For the rest, the permission mode decides:
 | Mode | Edits (`write`, `edit`) | Commands (`bash`) |
 |---|---|---|
 | default | asks | asks |
-| accept edits | allowed | asks |
+| accept edits | allowed in the project, asks elsewhere | asks |
 | plan | refused | refused |
 | auto, bypass | allowed | allowed |
 
-`a` allows all edits for the rest of the session, or that exact command.
+Elsewhere means outside the working folder, in a `.git` folder and in noname's config folder. The question then names where the file really is. A mode you switch to during a turn counts from the agent's next action on.
+
+`a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. `/clear` and `/resume` end the session.
 
 - **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`.
 - **Skills:** skills from an environment come along, see [extras.md](extras.md#environments).

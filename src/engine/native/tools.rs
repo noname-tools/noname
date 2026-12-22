@@ -1,7 +1,7 @@
 //! The tools the native engine gives a model: read, write, edit, bash, grep and glob.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,6 +19,8 @@ pub(crate) enum Need {
     Read,
     /// Changes files.
     Edit,
+    /// Changes a file that [`guarded`] names.
+    Guarded,
     /// Runs commands.
     Shell,
 }
@@ -112,13 +114,51 @@ pub(crate) fn defs() -> Value {
     ])
 }
 
-/// What tool `n` may do.
-pub(crate) fn need(n: &str) -> Need {
+/// What a call of tool `n` with arguments `a` may do.
+pub(crate) fn need(n: &str, a: &Value) -> Need {
     match n {
+        "write" | "edit" if guarded(&sv(a, "path")).is_some() => Need::Guarded,
         "write" | "edit" => Need::Edit,
         "bash" => Need::Shell,
         _ => Need::Read,
     }
+}
+
+/// Where `p` really is, with `..` and links resolved. The end of the path may not exist yet;
+/// `None` for a link to nowhere, as writing to it creates a file its name does not show.
+fn real(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in std::env::current_dir().ok()?.join(p).components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+        if !matches!(c, Component::Prefix(_)) && out.symlink_metadata().is_ok() {
+            out = out.canonicalize().ok()?;
+        }
+    }
+    Some(out)
+}
+
+/// The real path of `p` when an edit of it always needs a question, even in accept edits: it is
+/// outside the working folder, in a `.git` or in noname's config folder, where a change reaches
+/// beyond the project's own files. `None` for any other file.
+pub(crate) fn guarded(p: &str) -> Option<String> {
+    let Some(f) = real(Path::new(p)) else {
+        return Some(p.to_string());
+    };
+    let inside = |d: &Path| real(d).is_some_and(|d| f.starts_with(d));
+    let git = f
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
+    let free = inside(Path::new("")) && !git && !inside(Path::new(&crate::sys::cfgdir()));
+    (!free).then(|| {
+        let f = f.to_string_lossy();
+        // the prefix of resolved paths on Windows
+        f.strip_prefix(r"\\?\").unwrap_or(&f).to_string()
+    })
 }
 
 /// How the chat labels a call of tool `n`: kind and main argument.
@@ -614,6 +654,46 @@ mod tests {
     }
 
     #[test]
+    fn edits_beyond_the_project_are_guarded() {
+        for p in [
+            "Cargo.toml",
+            "src/new/a.rs",
+            "src/../new.txt",
+            "src/.github/x",
+        ] {
+            assert_eq!(guarded(p), None, "{p}");
+        }
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(guarded(&here.join("a.txt").to_string_lossy()), None);
+        for p in [
+            "../a.txt",
+            "src/../../a.txt",
+            "new/../../a.txt",
+            ".git/config",
+            "src/.GIT/hooks/x",
+        ] {
+            assert!(guarded(p).is_some(), "{p}");
+        }
+        let d = crate::scratch::Scratch::new("guarded");
+        assert!(guarded(&d.join("a.txt").to_string_lossy()).is_some());
+        assert!(guarded(&crate::sys::cfgfile("engines/x")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_to_the_real_place() {
+        use std::os::unix::fs::symlink;
+        let d = crate::scratch::Scratch::new("links");
+        let to = d.path().canonicalize().unwrap().join("to");
+        std::fs::create_dir_all(to.join("sub")).unwrap();
+        symlink(to.join("sub"), d.join("dir")).unwrap();
+        symlink(to.join("missing"), d.join("nowhere")).unwrap();
+        assert_eq!(real(&d.join("dir/new/a")), Some(to.join("sub/new/a")));
+        assert_eq!(real(&d.join("dir/../a")), Some(to.join("a")));
+        assert_eq!(real(&d.join("nowhere")), None);
+    }
+
+    #[test]
     fn edit_replaces_once_and_refuses_ambiguity() {
         let d = crate::scratch::Scratch::new("edit");
         let f = d.join("a.txt");
@@ -768,9 +848,11 @@ mod tests {
 
     #[test]
     fn only_writes_and_commands_need_permission() {
-        assert_eq!(need("read"), Need::Read);
-        assert_eq!(need("glob"), Need::Read);
-        assert_eq!(need("edit"), Need::Edit);
-        assert_eq!(need("bash"), Need::Shell);
+        let need = |n, p: &str| need(n, &json!({"path": p}));
+        assert_eq!(need("read", "/x"), Need::Read);
+        assert_eq!(need("glob", ""), Need::Read);
+        assert_eq!(need("edit", "a"), Need::Edit);
+        assert_eq!(need("write", ".git/config"), Need::Guarded);
+        assert_eq!(need("bash", ""), Need::Shell);
     }
 }

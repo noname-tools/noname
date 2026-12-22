@@ -1379,7 +1379,7 @@ impl App {
     }
 
     /// Value of the model that `/model <q>` names: exact value, exact display name, or a unique-enough prefix/word such as "opus".
-    fn pickmodel(&self, q: &str) -> Option<String> {
+    pub(crate) fn pickmodel(&self, q: &str) -> Option<String> {
         let nm = |s: &str| {
             s.to_lowercase()
                 .replace(['-', '.'], " ")
@@ -3024,6 +3024,9 @@ impl App {
     }
 
     pub(crate) fn lmode(&mut self) {
+        if let Some(e) = &mut self.en {
+            e.set_mode(self.mode);
+        }
         let m = PM[self.mode];
         if self.bypok() {
             BYP.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4915,6 +4918,27 @@ mod queue_tests {
         tx.send(Some("t".to_string())).unwrap();
         a.swpoll();
         assert!(a.wtq.is_none() && !a.work && a.is_engine());
+    }
+
+    #[test]
+    fn the_model_picker_starts_on_the_running_model() {
+        let (mut a, _c) = fake();
+        let any = |v: &str, d: &str| (v.to_string(), d.to_string(), String::new(), vec![]);
+        a.models = vec![
+            any("default", "Default (recommended)"),
+            any("opus", "Opus 5.5"),
+            any("claude-opus-5", "Opus 5"),
+            any("claude-haiku-5-5", "Haiku 5.5"),
+        ];
+        let rows: Vec<_> = a
+            .models
+            .iter()
+            .map(|m| (m.1.clone(), String::new(), format!("claude\t{}", m.0)))
+            .collect();
+        for (name, row) in [("opus 5.5", 1), ("opus-5", 2), ("haiku-5.5", 3), ("…", 0)] {
+            a.mname = name.into();
+            assert_eq!(a.mrow(&rows), row, "{name}");
+        }
     }
 
     #[test]

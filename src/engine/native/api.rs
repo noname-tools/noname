@@ -26,10 +26,38 @@ pub(crate) struct Step {
     /// The index the provider gave each of `calls`, for OpenAI's format.
     slots: Vec<Option<u64>>,
     pub(crate) tok: u64,
+    /// The limit that cut the answer short, if one did.
+    pub(crate) cut: Option<&'static str>,
     /// An error the provider sent instead of an answer.
     pub(crate) err: Option<String>,
     /// Lines that were not server-sent events, kept to explain an error body.
     raw: String,
+}
+
+/// The limit a finish or stop reason `r` stands for, or `None` when the answer is complete.
+fn limit(r: &Value) -> Option<&'static str> {
+    match r.as_str()? {
+        "length" | "max_tokens" => Some("the token limit"),
+        "model_length" | "model_context_window_exceeded" => Some("the context limit"),
+        _ => None,
+    }
+}
+
+/// Why a request failed, from the error body `b`: its message, which some APIs wrap in a list.
+fn message(b: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(b).ok()?;
+    let v = v.get(0).unwrap_or(&v);
+    v["error"]["message"]
+        .as_str()
+        .or(v["error"].as_str())
+        .or(v["message"].as_str())
+        .map(String::from)
+}
+
+/// Error body `b` on one line: its message, or its start when it holds none.
+pub(crate) fn failure(b: &str) -> String {
+    let m = message(b).unwrap_or_else(|| b.split_whitespace().collect::<Vec<_>>().join(" "));
+    super::super::one(&m, 200)
 }
 
 /// A piece of the answer as it streams in.
@@ -203,7 +231,9 @@ impl Step {
         if let Some(t) = v["usage"]["total_tokens"].as_u64() {
             self.tok = t;
         }
-        let d = &v["choices"][0]["delta"];
+        let c = &v["choices"][0];
+        self.cut = limit(&c["finish_reason"]).or(self.cut);
+        let d = &c["delta"];
         for c in d["tool_calls"].as_array().into_iter().flatten() {
             let set = |v: &Value| v.as_str().filter(|x| !x.is_empty()).map(String::from);
             let (i, id, name) = (
@@ -264,6 +294,7 @@ impl Step {
                 None
             }
             "message_delta" => {
+                self.cut = limit(&v["delta"]["stop_reason"]).or(self.cut);
                 self.tok += v["usage"]["output_tokens"].as_u64().unwrap_or(0);
                 None
             }
@@ -314,23 +345,16 @@ impl Step {
         }
         let r = self.raw.trim();
         if r.is_empty() {
-            self.err = Some(if status >= 400 {
-                format!("HTTP {status} without a message")
-            } else {
-                "the model sent an empty answer".into()
+            self.err = Some(match self.cut {
+                _ if status >= 400 => format!("HTTP {status} without a message"),
+                Some(l) => format!("no answer, the model reached {l} before it"),
+                None => "the model sent an empty answer".into(),
             });
             return;
         }
-        let m = serde_json::from_str::<Value>(r).ok().and_then(|v| {
-            v["error"]["message"]
-                .as_str()
-                .or(v["error"].as_str())
-                .or(v["message"].as_str())
-                .map(String::from)
-        });
-        self.err = Some(m.unwrap_or_else(|| match status {
-            400.. => format!("HTTP {status}: {}", super::super::one(r, 200)),
-            _ => super::super::one(r, 200),
+        self.err = Some(message(r).unwrap_or_else(|| match status {
+            400.. => format!("HTTP {status}: {}", failure(r)),
+            _ => failure(r),
         }));
     }
 
@@ -471,6 +495,43 @@ mod tests {
         s.line(Api::Openai, r#"{"error":{"message":"invalid api key"}}"#);
         s.end(401);
         assert_eq!(s.err.as_deref(), Some("invalid api key"));
+    }
+
+    #[test]
+    fn an_error_body_over_several_lines_keeps_its_message() {
+        let mut s = Step::default();
+        let b = "[{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"API key not valid.\"\n  }\n}\n]";
+        for l in b.lines() {
+            s.line(Api::Openai, l);
+        }
+        s.end(400);
+        assert_eq!(s.err.as_deref(), Some("API key not valid."));
+        assert_eq!(failure(b), "API key not valid.");
+        let mut s = Step::default();
+        for l in ["<html>", "  <h1>Bad Gateway</h1>"] {
+            s.line(Api::Openai, l);
+        }
+        s.end(502);
+        let e = s.err.as_deref();
+        assert_eq!(e, Some("HTTP 502: <html> <h1>Bad Gateway</h1>"));
+    }
+
+    #[test]
+    fn an_answer_cut_by_a_limit_is_marked() {
+        let cut = |api, l: &str| {
+            let mut s = Step::default();
+            s.line(api, l);
+            s.end(200);
+            (s.cut, s.err)
+        };
+        let l = r#"data: {"choices":[{"delta":{"content":"The first"},"finish_reason":"length"}]}"#;
+        assert_eq!(cut(Api::Openai, l), (Some("the token limit"), None));
+        let l = r#"data: {"choices":[{"delta":{"content":"All"},"finish_reason":"stop"}]}"#;
+        assert_eq!(cut(Api::Openai, l), (None, None));
+        let l = r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}"#;
+        let (c, e) = cut(Api::Anthropic, l);
+        assert_eq!(c, Some("the token limit"));
+        assert!(e.unwrap().contains("token limit"));
     }
 
     #[test]
