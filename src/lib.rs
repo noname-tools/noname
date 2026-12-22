@@ -2090,6 +2090,9 @@ impl App {
             return false;
         }
         if ce && !self.solo {
+            if let Some(c) = &mut self.code {
+                c.leave();
+            }
             self.cv = false;
             return true;
         }

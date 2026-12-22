@@ -123,6 +123,8 @@ pub struct Code {
     /// Where a definition was asked for, until the next key, paste or click.
     asked: Option<(PathBuf, Pos)>,
     tsel: Option<usize>,
+    /// The first tab in view.
+    tab0: std::cell::Cell<usize>,
     trust: bool,
     vim: Option<vim::Vim>,
     keep: bool,
@@ -207,6 +209,7 @@ impl Code {
             jumps: Vec::new(),
             asked: None,
             tsel: None,
+            tab0: Default::default(),
             trust: lsp::trusted(&root),
             vim: None,
             keep: false,
@@ -225,6 +228,11 @@ impl Code {
         }
     }
 
+    /// The user went back to the chat, so nothing they asked for here may move them any more.
+    pub fn leave(&mut self) {
+        self.asked = None;
+    }
+
     /// Opens the file at `p` in a tab, or switches to its tab when it is already open. Returns
     /// `false`, and says why, when the file cannot be opened.
     pub fn open(&mut self, p: &Path) -> bool {
@@ -239,6 +247,8 @@ impl Code {
                     self.act = self.tabs.len() - 1;
                     if self.tabs[self.act].ro {
                         self.say("not valid UTF-8, opened read-only");
+                    } else if std::fs::metadata(&p).is_ok_and(|m| m.permissions().readonly()) {
+                        self.say("this file is read-only, changes to it cannot be saved");
                     }
                 }
                 Err(e) => {
@@ -320,8 +330,11 @@ impl Code {
                 // the selection may have moved, so the tree scrolls to it again
                 self.tsel = None;
             } else if self.tsel == Some(was) {
-                // what other programs add or remove above must not scroll the view
-                self.tree.top = (self.tree.top + self.tree.sel).saturating_sub(was);
+                // what other programs add or remove above must not scroll the view; at the very top
+                // a new first row is to be seen
+                if self.tree.top > 0 {
+                    self.tree.top = (self.tree.top + self.tree.sel).saturating_sub(was);
+                }
                 self.tsel = Some(self.tree.sel);
             }
         }
@@ -1644,17 +1657,20 @@ impl Code {
         }
     }
 
-    /// The first tab drawn in a row `w` wide, chosen so that the active one fits in it.
+    /// The first tab drawn in a row `w` wide. It stays the same as long as the active tab fits, and
+    /// goes back when there is room for the tabs before it.
     fn first_tab(&self, w: u16) -> usize {
-        let mut used = 0;
-        let mut first = self.act;
-        for i in (0..self.tabs.len().min(self.act + 1)).rev() {
-            used += self.tab_width(i);
-            if used > usize::from(w) {
-                break;
-            }
-            first = i;
+        let fits =
+            |a: usize, b: usize| (a..b).map(|i| self.tab_width(i)).sum::<usize>() <= usize::from(w);
+        let n = self.tabs.len();
+        let mut first = self.tab0.get().min(self.act);
+        while first < self.act && !fits(first, (self.act + 1).min(n)) {
+            first += 1;
         }
+        while first > 0 && fits(first - 1, n) {
+            first -= 1;
+        }
+        self.tab0.set(first);
         first
     }
 
@@ -2573,6 +2589,10 @@ mod tests {
         assert_eq!((c.act, c.tabs.len()), (0, 1));
         let from = (from.0, (0, 1));
         c.asked = Some(from.clone());
+        c.leave();
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!((c.act, c.tabs.len()), (0, 1), "back in the chat");
+        c.asked = Some(from.clone());
         c.got_def(&other, (0, 0), &from);
         assert_eq!(c.tabs[c.act].path, other);
     }
@@ -2613,7 +2633,7 @@ mod tests {
     fn the_active_tab_is_drawn_and_clicks_hit_what_is_drawn() {
         let (s, mut c) = view("x\n");
         for i in 0..8 {
-            let p = s.join(&format!("some_long_name_{i}.txt"));
+            let p = s.join(format!("some_long_name_{i}.txt"));
             std::fs::write(&p, "y").unwrap();
             c.open(&p);
         }
@@ -2637,13 +2657,23 @@ mod tests {
             modifiers: M::NONE,
         });
         assert!(c.tabs[c.act].path.ends_with(first));
+        let was = c.tab0.get();
+        assert!(was > 0 && was == c.act);
+        t.draw(|f| {
+            c.draw(f, "");
+        })
+        .unwrap();
+        assert_eq!(c.tab0.get(), was, "a click moves no tab");
+        c.act = 0;
+        assert_eq!(c.first_tab(80), 0);
+        assert_eq!(c.first_tab(u16::MAX), 0);
     }
 
     #[test]
     fn the_tree_follows_other_programs_without_scrolling() {
         let (s, mut c) = view("x\n");
         for i in 0..20 {
-            std::fs::write(s.join(&format!("f{i:02}")), "y").unwrap();
+            std::fs::write(s.join(format!("f{i:02}")), "y").unwrap();
         }
         c.tree.build();
         let wait = |c: &mut Code, n: usize| {
@@ -2663,6 +2693,14 @@ mod tests {
         std::fs::write(s.join("e"), "y").unwrap();
         wait(&mut c, 22);
         assert_eq!((c.tree.sel, c.tree.top, c.tsel), (2, 11, Some(2)));
+        c.tree.top = 0;
+        std::fs::write(s.join("d"), "y").unwrap();
+        wait(&mut c, 23);
+        assert_eq!(
+            (c.tree.sel, c.tree.top),
+            (3, 0),
+            "the new first row is seen"
+        );
     }
 
     #[test]
