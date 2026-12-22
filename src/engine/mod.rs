@@ -644,16 +644,12 @@ impl App {
             match App::live(claude_args(model, &env, self.mode)) {
                 Ok(mut n) => {
                     n.mode = self.mode;
-                    n.t = self.t;
                     n.tc = self.tc;
                     n.bs = std::mem::take(&mut self.bs);
-                    n.hist = std::mem::take(&mut self.hist);
-                    n.pst = std::mem::take(&mut self.pst);
-                    n.imgs = std::mem::take(&mut self.imgs);
                     n.todo = std::mem::take(&mut self.todo);
                     n.proj = std::mem::take(&mut self.proj);
                     n.carry = carry_text(&kept);
-                    *self = n;
+                    self.adopt(n);
                     if !model.is_empty() {
                         self.setmodel(model);
                     }
@@ -686,6 +682,7 @@ impl App {
             self.d7 = -1.0;
         }
         self.lgone("stopped: switched to another engine");
+        self.wtq = None;
         self.en = Some(e);
         self.keys.clear();
         self.ask = None;
@@ -773,7 +770,7 @@ impl App {
                 }
                 self.toast("next message resumes that session");
             }
-            ("quit" | "exit", _) => self.quit = true,
+            ("quit" | "exit", _) => self.leave(),
             (_, Reply::Toast(t)) => self.toast(t),
             (_, Reply::Send(s)) => self.esubmit(s),
             (_, Reply::Model(m)) => {

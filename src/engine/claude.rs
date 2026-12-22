@@ -270,6 +270,49 @@ impl Lv {
         self.asked.push((at, bare(text), false));
     }
 
+    /// Whether a rewind waits for the files to be restored.
+    pub(crate) fn rewinding(&self) -> bool {
+        self.rwp.is_some()
+    }
+
+    /// Forgets the prompts Claude did not take in and returns how many there were. Code Mode has a claude
+    /// of its own that they went to.
+    fn unread(&mut self) -> usize {
+        if codemode() {
+            return 0;
+        }
+        // a claude that dies may have written a prompt down without reporting it
+        if let Ok(d) = std::env::current_dir()
+            && crate::sweep::valid(&self.sid)
+            && let Ok(f) = std::fs::read_to_string(format!(
+                "{}/{}.jsonl",
+                pdir(&d.to_string_lossy()),
+                self.sid
+            ))
+        {
+            self.catchup(&f);
+        }
+        self.asked.drain(..).filter(|a| !a.2).count()
+    }
+
+    /// Links the prompts in transcript `f` that Claude did not report.
+    fn catchup(&mut self, f: &str) {
+        for l in f.lines() {
+            // lint-allow(swallowed-error): a line that is not JSON holds no prompt, skip it
+            let Ok(o) = serde_json::from_str::<Value>(l) else {
+                continue;
+            };
+            let (u, t) = match queued(&o) {
+                Some(q) => q,
+                None if o["type"] == "user" => (sv(&o, "uuid"), rtext(&o["message"])),
+                None => continue,
+            };
+            if !self.uid.values().any(|x| *x == u) {
+                self.said(&u, &t);
+            }
+        }
+    }
+
     /// Links the reported message `u` with text `t` to the prompts it came from. Claude joins
     /// prompts that waited together into the last one's message, so one message can hold several.
     fn said(&mut self, u: &str, t: &str) {
@@ -2539,12 +2582,9 @@ impl App {
                 }
                 if let Ok(mut n) = n {
                     n.tc = self.t;
-                    n.t = self.t;
-                    n.hist = std::mem::take(&mut self.hist);
-                    n.pst = std::mem::take(&mut self.pst);
-                    // assigning drops the previous state, which stops its claude before the sweep starts,
+                    // this drops the previous state, which stops its claude before the sweep starts,
                     // so nothing writes to the files while they are moved or deleted
-                    *self = n;
+                    self.adopt(n);
                     if !old.is_empty() {
                         self.swr = crate::sweep::start(&old);
                     }
@@ -2631,7 +2671,7 @@ impl App {
                     json!({"subtype": "remote_control", "enabled": on}),
                 );
             }
-            "quit" | "exit" => self.quit = true,
+            "quit" | "exit" => self.leave(),
             "profile" => self.lprofile(arg),
             "switch" if self.swok() => self.lswitch(),
             x if self.swok() && swcmd().as_deref() == Some(x) => self.lswitch(),
@@ -2762,10 +2802,14 @@ impl App {
         if let (Some(id), Some(l)) = (&to, cl(&mut self.en)) {
             l.sid = id.clone();
         }
-        if self.session_id().is_empty() {
-            self.lcmd("clear");
+        let sid = self.session_id();
+        if sid.is_empty() {
+            if let Err(e) = self.respawn() {
+                self.toast(format!("claude did not start: {e}"));
+            }
         } else {
-            self.revive();
+            // the command may have changed the session, so the chat is read again
+            self.lresume(&sid);
         }
         match r {
             Ok(o) => {
@@ -2853,6 +2897,8 @@ impl App {
                 .bs
                 .push(B::Sys(format!("no work token in the keyring ({})", tsvc()))),
             // a restart would cut off the message sent in the meantime
+            // another engine was picked in the meantime
+            Some(_) if !self.claude() => {}
             Some(_) if self.busy => self.toast("a turn is running, /switch again when it is done"),
             Some(t) => self.account(Some(t)),
         }
@@ -2864,15 +2910,16 @@ impl App {
         if let Ok(mut t) = TOK.lock() {
             *t = tok;
         }
-        let sid = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
-        if sid.is_empty() {
-            self.work = to_work;
-            self.lcmd("clear");
-            self.work = to_work;
-        } else {
-            self.lresume(&sid);
-            self.work = to_work;
+        // Code Mode runs a claude of its own, which the next message starts again
+        #[cfg(unix)]
+        if let Some(l) = cl(&mut self.en) {
+            l.cs = None;
         }
+        if let Err(e) = self.respawn() {
+            self.toast(format!("claude did not start: {e}"));
+            return;
+        }
+        self.work = to_work;
         self.toast(if to_work {
             "account  work"
         } else {
@@ -2954,13 +3001,7 @@ impl App {
         let mut o: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
         o.extend(["--resume".into(), id.to_string()]);
         match App::live(o) {
-            Ok(mut n) => {
-                n.t = self.t;
-                n.hist = std::mem::take(&mut self.hist);
-                n.pst = std::mem::take(&mut self.pst);
-                n.bgw = self.bgw;
-                *self = n;
-            }
+            Ok(n) => self.adopt(n),
             Err(_) => self.toast("resume failed"),
         }
     }
@@ -2999,25 +3040,41 @@ impl App {
         if self.en.as_mut().is_none_or(|e| e.alive()) {
             return true;
         }
-        let sid = self.session_id();
-        // the prompt being sent may point at pasted images, which are read after this restart
-        let imgs = std::mem::take(&mut self.imgs);
-        if sid.is_empty() {
-            // a new session has no transcript to load, so the chat on screen stays as it was
-            let bs = std::mem::take(&mut self.bs);
-            self.lcmd("clear");
-            self.bs.splice(0..0, bs);
-        } else {
-            self.lresume(&sid);
-        }
-        self.imgs = imgs;
-        if self.en.as_mut().is_some_and(|e| !e.alive()) {
+        if self.respawn().is_err() || self.en.as_mut().is_some_and(|e| !e.alive()) {
             self.bs.push(B::Sys(
                 "claude is not running and could not be restarted".into(),
             ));
             return false;
         }
         true
+    }
+
+    /// Starts the headless claude again on the current session. The chat and everything else on screen
+    /// stay as they are.
+    fn respawn(&mut self) -> io::Result<()> {
+        let Some(l) = cl(&mut self.en) else {
+            return Ok(());
+        };
+        let mut a = fresh(&l.args);
+        if !l.sid.is_empty() {
+            a.extend(["--resume".into(), l.sid.clone()]);
+        }
+        let (ch, inp, rx) = spawn(&a)?;
+        reap(&mut l.ch);
+        (l.ch, l.inp, l.rx) = (ch, inp, rx);
+        l.args = a;
+        l.ld = l.sid.clone();
+        l.dead = false;
+        l.areq = None;
+        l.pq.clear();
+        l.rwp = None;
+        self.lgone("stopped: claude was restarted");
+        self.ask = None;
+        self.qa = None;
+        self.sb = None;
+        self.cinfo = Value::Null;
+        self.ctrl("init", init());
+        Ok(())
     }
 
     pub(crate) fn lgone(&mut self, why: &str) {
@@ -3174,6 +3231,11 @@ impl App {
             "off" => false,
             _ => !codemode(),
         };
+        if on && !codemode() && self.busy {
+            // the session would run in two claudes at once
+            self.toast("a turn is running, /codemode again when it is done");
+            return;
+        }
         setcodemode(on);
         if !on {
             let c = cl(&mut self.en).and_then(|l| l.cs.take());
@@ -3185,10 +3247,13 @@ impl App {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
                 // a first message interrupted early enough left no session behind to go on with
-                if std::path::Path::new(&format!("{}/{id}.jsonl", pdir(&cwd))).exists() {
-                    self.lresume(&id);
-                } else if let Some(l) = cl(&mut self.en) {
-                    l.sid.clear();
+                let ran = std::path::Path::new(&format!("{}/{id}.jsonl", pdir(&cwd))).exists();
+                if let Some(l) = cl(&mut self.en) {
+                    l.sid = if ran { id } else { String::new() };
+                }
+                if ran && let Err(e) = self.respawn() {
+                    self.toast(format!("claude did not start: {e}"));
+                    return;
                 }
             }
         }
@@ -3742,7 +3807,10 @@ impl App {
                             "files not restored, so the conversation stays too: {}. Rewind only the conversation to go on without the files.",
                             sv(r, "error").trim_end_matches('.')
                         ))),
-                        (_, Some(i)) => self.rconv(i),
+                        (_, Some(i)) => {
+                            self.keepinp();
+                            self.rconv(i);
+                        }
                         (Some(n), None) => self.toast(format!("restored {n} files")),
                         (None, None) if r["subtype"] == "error" => {
                             self.toast(format!("files not restored  {}", one(&sv(r, "error"), 40)))
@@ -3924,11 +3992,14 @@ impl App {
             }
             "_eof" => {
                 self.busy = false;
+                let mut lost = 0;
                 if let Some(l) = cl(&mut self.en) {
                     reap(&mut l.ch);
                     l.dead = true;
                     l.areq = None;
                     l.pq.clear();
+                    l.rwp = None;
+                    lost = l.unread();
                 }
                 self.lgone("stopped: the Claude session ended");
                 for b in self.bs.iter_mut() {
@@ -3950,6 +4021,17 @@ impl App {
                 self.bs.push(B::Sys("claude exited".into()));
                 for l in sv(&e, "stderr").lines() {
                     self.bs.push(B::Sys(one(l, 200)));
+                }
+                if lost > 0 {
+                    self.bs.push(B::Sys(format!(
+                        "claude never read the last {}, press up to send {} again",
+                        if lost == 1 {
+                            "message".into()
+                        } else {
+                            format!("{lost} messages")
+                        },
+                        if lost == 1 { "it" } else { "them" }
+                    )));
                 }
                 // a resume claude refused (an unknown id) ends before it answers init; relaunching it would fail the same way
                 let sid = self.session_id();
@@ -4097,8 +4179,8 @@ impl App {
             return;
         }
         #[cfg(unix)]
-        if !self.uncode() {
-            self.toast("rewind failed");
+        if let Err(e) = self.uncode() {
+            self.toast(format!("rewind failed: {e}"));
             return;
         }
         if let Some(l) = cl(&mut self.en) {
@@ -4111,26 +4193,14 @@ impl App {
     }
 
     /// Ends the Code Mode session and resumes it in the headless claude, the only one that restores files
-    /// on request. The next message starts Code Mode again. Returns `false` when claude does not start.
+    /// on request. The next message starts Code Mode again.
     #[cfg(unix)]
-    fn uncode(&mut self) -> bool {
-        let Some(l) = cl(&mut self.en) else {
-            return true;
-        };
-        if l.cs.take().is_none() {
-            return true;
+    fn uncode(&mut self) -> io::Result<()> {
+        if cl(&mut self.en).and_then(|l| l.cs.take()).is_none() {
+            return Ok(());
         }
-        let mut a = fresh(&l.args);
-        a.extend(["--resume".into(), l.sid.clone()]);
-        let Ok((ch, inp, rx)) = spawn(&a) else {
-            return false;
-        };
-        reap(&mut l.ch);
-        (l.ch, l.inp, l.rx) = (ch, inp, rx);
-        l.dead = false;
         self.busy = false;
-        self.ctrl("init", init());
-        true
+        self.respawn()
     }
 
     fn rconv(&mut self, i: usize) {
@@ -4790,6 +4860,69 @@ mod queue_tests {
         assert!(
             matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("not restored") && t.contains("no checkpoint. "))
         );
+    }
+
+    #[test]
+    fn nothing_is_sent_while_files_are_restored() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "A");
+        replay(&mut a, "A", "u-a");
+        a.lrewind(0, 2);
+        a.inp = "next".into();
+        a.submit();
+        assert_eq!((a.inp.as_str(), a.users().len()), ("next", 1));
+        a.ev(json!({"type": "control_response", "response": {"subtype": "success", "request_id": "rwf-1", "response": {"canRewind": true}}}));
+        assert!(clr(&a.en).is_some_and(|l| !l.rewinding()));
+    }
+
+    #[test]
+    fn messages_a_dead_claude_never_read_are_reported() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        say(&mut a, "A");
+        replay(&mut a, "A", "u-a");
+        say(&mut a, "B");
+        a.ev(json!({"type": "_eof"}));
+        assert!(
+            matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("never read the last message"))
+        );
+        a.ev(json!({"type": "_eof"}));
+        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t == "claude exited"));
+    }
+
+    #[test]
+    fn a_prompt_only_the_transcript_has_counts_as_read() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        for t in ["yes", "yes", "more"] {
+            say(&mut a, t);
+        }
+        replay(&mut a, "yes", "u-1");
+        let f = ["u-1", "u-2"]
+            .map(|u| json!({"type": "user", "uuid": u, "message": {"content": "yes"}}).to_string());
+        let l = cl(&mut a.en).unwrap();
+        l.catchup(&f.join("\n"));
+        assert_eq!(l.unread(), 1);
+        assert_eq!(uuids(&a), ["u-1", "u-2", ""]);
+    }
+
+    #[test]
+    fn a_late_keyring_answer_leaves_another_engine_alone() {
+        let mut a = App::with_engine(crate::engine::by_name("codex", vec![]).unwrap()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.wtq = Some(rx);
+        tx.send(Some("t".to_string())).unwrap();
+        a.swpoll();
+        assert!(a.wtq.is_none() && !a.work && a.is_engine());
+    }
+
+    #[test]
+    fn code_mode_does_not_start_during_a_turn() {
+        let (mut a, _c) = fake();
+        a.busy = true;
+        a.lcode("on");
+        assert!(!codemode() && a.busy);
     }
 
     #[test]

@@ -810,6 +810,8 @@ pub struct App {
     le: u64,
     /// Tick of the last Ctrl+C press (0 = none): a second press within CC_WIN ticks exits.
     cc: u64,
+    /// Tick at which quitting was held back for unsaved changes in the editor (0 = never).
+    qw: u64,
     /// Attached images as (media type, bytes); `[image #N]` in the input refers to entry N.
     pub imgs: Vec<(&'static str, Vec<u8>)>,
     /// Pasted blocks folded into `[pasted #N]` tokens in the input; entry N holds the full text.
@@ -1166,6 +1168,7 @@ impl App {
             clat: None,
             le: 0,
             cc: 0,
+            qw: 0,
             imgs: vec![],
             pst: vec![],
             fs: None,
@@ -1222,6 +1225,20 @@ impl App {
             lc: (Instant::now(), u16::MAX, u16::MAX, 0),
             tf: false,
         }
+    }
+
+    /// Puts the new session `n` into this window. What belongs to the window and not to the chat stays: the
+    /// input and its history, the open editor, `/phone` and the jobs running in the background.
+    pub(crate) fn adopt(&mut self, mut n: App) {
+        macro_rules! keep {
+            ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut n.$f);)* };
+        }
+        keep!(t, inp, cur, und, red, uk, hist, pst, imgs, imq, clq, clip);
+        keep!(open, stodo, code, cv, bgw, ph, wtq, swr, upr, ups, upf);
+        keep!(frr, frv, frat, clr, clv, clat);
+        #[cfg(feature = "voice")]
+        keep!(vrec, vjob);
+        *self = n;
     }
 
     /// Mock wall-clock time as `HH:MM`, derived from the tick counter.
@@ -1551,7 +1568,7 @@ impl App {
         if self.inp.trim().is_empty() {
             return;
         }
-        if self.rwq.is_some() {
+        if self.rwq.is_some() || claude::clr(&self.en).is_some_and(|l| l.rewinding()) {
             self.toast("still rewinding, one moment");
             return;
         }
@@ -2095,6 +2112,13 @@ impl App {
             Setting::CodeMode => {
                 let v = !claude::defcode();
                 claude::setdefcode(v);
+                #[cfg(unix)]
+                if self.claude() {
+                    self.lcode(on(v));
+                } else {
+                    claude::setcodemode(v);
+                }
+                #[cfg(not(unix))]
                 claude::setcodemode(v);
                 self.toast(format!("code mode at start  {}", on(v)));
             }
@@ -3255,6 +3279,7 @@ impl App {
                 if let Some(e) = &mut self.en {
                     e.rewound(sid);
                 }
+                self.keepinp();
                 self.rwcut(i, mode);
             }
             Err(m) => self.toast(format!("rewind failed: {m}")),
@@ -3298,6 +3323,15 @@ impl App {
             self.red.clear();
             self.uk = typ;
         } else if !typ {
+            self.uk = false;
+        }
+    }
+
+    /// Makes what is typed an undo step, before something in the background replaces it.
+    pub(crate) fn keepinp(&mut self) {
+        if !self.inp.is_empty() {
+            self.snap((self.inp.clone(), self.cur));
+            self.red.clear();
             self.uk = false;
         }
     }
@@ -3595,11 +3629,24 @@ impl App {
         self.cur = self.nch();
     }
 
+    /// Quits. With unsaved changes in the editor the first request only says so, and one that follows soon
+    /// goes through.
+    pub(crate) fn leave(&mut self) {
+        let sure = self.qw > 0 && self.t.saturating_sub(self.qw) <= QUIT_WIN;
+        if !sure && self.code.as_ref().is_some_and(|c| c.dirty()) {
+            self.qw = self.t.max(1);
+            self.toast("unsaved changes in the editor  ·  again quits without saving");
+            return;
+        }
+        self.quit = true;
+    }
+
     /// Ctrl+C as in Claude Code: the first press interrupts a running turn or clears the
     /// input and shows a hint; a second press within CC_WIN ticks (~2 s) exits.
     fn ctrlc(&mut self) {
         if self.cc > 0 && self.t.saturating_sub(self.cc) <= CC_WIN {
-            self.quit = true;
+            self.cc = self.t.max(1);
+            self.leave();
             return;
         }
         self.cc = self.t.max(1);
@@ -3789,7 +3836,7 @@ impl App {
             KeyCode::Up if k.modifiers.contains(Km::ALT) => self.jump(/* up = */ true),
             KeyCode::Down if k.modifiers.contains(Km::ALT) => self.jump(/* up = */ false),
             KeyCode::Char('f') if ct => self.fs = Some((String::new(), 0)),
-            KeyCode::Char('d') if ct && self.inp.is_empty() => self.quit = true,
+            KeyCode::Char('d') if ct && self.inp.is_empty() => self.leave(),
             KeyCode::Esc => {
                 let dbl = self.t.saturating_sub(self.le) < 18;
                 self.le = self.t;
@@ -5423,6 +5470,9 @@ fn handoff<R>(f: impl FnOnce() -> R) -> R {
 /// Ticks (~33 ms) in which a second Ctrl+C exits: as long as the "press again" toast shows.
 const CC_WIN: u64 = 60;
 
+/// Ticks in which quitting again drops unsaved changes in the editor.
+const QUIT_WIN: u64 = 300;
+
 const QGRACE: u64 = 15;
 
 impl App {
@@ -5589,6 +5639,62 @@ mod ctrlc_tests {
 
     fn cc(a: &mut App) {
         a.key(KeyEvent::new(KeyCode::Char('c'), Km::CONTROL));
+    }
+
+    /// An editor with unsaved text in the file `a.txt` of `s`.
+    fn unsaved(s: &crate::scratch::Scratch) -> code::Code {
+        std::fs::write(s.join("a.txt"), "one\n").expect("scratch is writable");
+        let mut c = code::Code::new(s.path(), /* solo = */ false);
+        c.open(&s.join("a.txt"));
+        c.paste("edit ");
+        assert!(c.dirty());
+        c
+    }
+
+    #[test]
+    fn unsaved_editor_text_holds_back_every_way_to_quit() {
+        let s = crate::scratch::Scratch::new("quit");
+        for ways in [
+            ["ctrl+c", "ctrl+c"],
+            ["ctrl+d", "ctrl+d"],
+            ["/exit", "/quit"],
+        ] {
+            let mut a = App::with_engine(engine::by_name("codex", vec![]).unwrap()).unwrap();
+            a.code = Some(unsaved(&s));
+            a.t = 100;
+            if ways[0] == "ctrl+c" {
+                cc(&mut a);
+            }
+            for (i, w) in ways.iter().enumerate() {
+                match *w {
+                    "ctrl+c" => cc(&mut a),
+                    "ctrl+d" => a.key(KeyEvent::new(KeyCode::Char('d'), Km::CONTROL)),
+                    w => {
+                        a.inp = w.into();
+                        a.submit();
+                    }
+                }
+                assert_eq!(a.quit, i == 1, "{w}");
+                a.t += 20;
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_session_keeps_the_window() {
+        let s = crate::scratch::Scratch::new("adopt");
+        let mut a = App::new();
+        (a.t, a.inp, a.hist, a.pst) = (9, "draft".into(), vec!["old".into()], vec!["p".into()]);
+        a.imgs = vec![("image/png", vec![1])];
+        a.code = Some(unsaved(&s));
+        a.busy = true;
+        let mut n = App::new();
+        n.bs.clear();
+        a.adopt(n);
+        assert!(a.bs.is_empty() && !a.busy);
+        assert_eq!((a.t, a.inp.as_str(), a.hist.len()), (9, "draft", 1));
+        assert_eq!((a.pst.len(), a.imgs.len()), (1, 1));
+        assert!(a.code.is_some_and(|c| c.dirty()));
     }
 
     #[test]
