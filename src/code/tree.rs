@@ -361,6 +361,7 @@ pub fn head(p: &Path) -> Option<Vec<String>> {
     let name = p.file_name()?.to_str()?;
     // Unlike `show`, this never prints a commit, whose diff would go through the repository's own programs.
     let s = git(dir, &["cat-file", "blob", &format!("HEAD:./{name}")])?;
+    let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
     Some(s.lines().map(str::to_string).collect())
 }
 

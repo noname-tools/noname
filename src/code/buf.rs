@@ -68,6 +68,8 @@ pub struct Buf {
     eol: bool,
     /// Whether the file held nothing but a line end when it was loaded.
     blank: bool,
+    /// Whether the file starts with a byte order mark; it is not part of the text.
+    bom: bool,
     mtime: Option<SystemTime>,
     und: Vec<Edit>,
     red: Vec<Edit>,
@@ -175,6 +177,7 @@ impl Buf {
             crlf: Vec::new(),
             eol: true,
             blank: false,
+            bom: false,
             mtime: m.modified().ok(),
             und: Vec::new(),
             red: Vec::new(),
@@ -191,6 +194,8 @@ impl Buf {
             Err(_) => (String::from_utf8_lossy(raw).into_owned(), true),
         };
         self.ro = ro;
+        self.bom = t.starts_with('\u{feff}');
+        let t = t.strip_prefix('\u{feff}').unwrap_or(&t);
         self.low.set(0);
         self.eol = t.is_empty() || t.ends_with('\n');
         self.l.clear();
@@ -225,6 +230,9 @@ impl Buf {
         let eol = self.eol && (self.blank || self.l != [""]);
         let last = self.l.len() - 1;
         let mut t = String::new();
+        if self.bom {
+            t.push('\u{feff}');
+        }
         for (i, (l, cr)) in self.l.iter().zip(&self.crlf).enumerate() {
             t.push_str(l);
             if i < last || eol {
@@ -718,6 +726,17 @@ mod tests {
         assert_eq!(mk("a\nb").1.text(), "a\nb");
         assert_eq!(mk("").1.text(), "");
         for t in ["\n", "\r\n", "\n\n", "a\nb\r\nc\n", "a\r\nb\n\nc", "a\nb\r"] {
+            assert_eq!(mk(t).1.text(), t);
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_stays_at_the_start() {
+        let (_s, mut b) = mk("\u{feff}key: 1\r\n");
+        assert_eq!(b.l, ["key: 1"]);
+        b.insert("#");
+        assert_eq!(b.text(), "\u{feff}#key: 1\r\n");
+        for t in ["\u{feff}", "\u{feff}\n"] {
             assert_eq!(mk(t).1.text(), t);
         }
     }
