@@ -1597,9 +1597,8 @@ impl Code {
                     }
                 } else if hit(hs.tabs) && !drag {
                     let mut x = hs.tabs.x;
-                    for i in 0..self.tabs.len() {
-                        let w = u16::try_from(self.tab_label(i).chars().count() + 2)
-                            .unwrap_or(u16::MAX);
+                    for i in self.first_tab(hs.tabs.width)..self.tabs.len() {
+                        let w = u16::try_from(self.tab_width(i)).unwrap_or(u16::MAX);
                         if m.column < x + w {
                             self.act = i;
                             self.focus = Focus::Edit;
@@ -1635,6 +1634,25 @@ impl Code {
             }
             _ => {}
         }
+    }
+
+    /// The first tab drawn in a row `w` wide, chosen so that the active one fits in it.
+    fn first_tab(&self, w: u16) -> usize {
+        let mut used = 0;
+        let mut first = self.act;
+        for i in (0..self.tabs.len().min(self.act + 1)).rev() {
+            used += self.tab_width(i);
+            if used > usize::from(w) {
+                break;
+            }
+            first = i;
+        }
+        first
+    }
+
+    /// Columns tab `i` takes, with the space on both sides.
+    fn tab_width(&self, i: usize) -> usize {
+        unicode_width::UnicodeWidthStr::width(self.tab_label(i).as_str()) + 2
     }
 
     fn tab_label(&self, i: usize) -> String {
@@ -1812,7 +1830,7 @@ impl Code {
             );
         }
         let mut x = r.x + tw;
-        for i in 0..self.tabs.len() {
+        for i in self.first_tab(r.width.saturating_sub(tw))..self.tabs.len() {
             let l = format!(" {} ", self.tab_label(i));
             let s = if i == self.act {
                 st(WH()).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -2581,6 +2599,31 @@ mod tests {
             );
             assert_eq!(c.tabs[0].l, ["keep"]);
         }
+    }
+
+    #[test]
+    fn the_active_tab_is_drawn_and_clicks_hit_what_is_drawn() {
+        let (s, mut c) = view("x\n");
+        for i in 0..8 {
+            let p = s.join(&format!("some_long_name_{i}.txt"));
+            std::fs::write(&p, "y").unwrap();
+            c.open(&p);
+        }
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+        t.draw(|f| {
+            c.draw(f, "");
+        })
+        .unwrap();
+        let top: String = (0..100)
+            .map(|x| t.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(top.contains("some_long_name_7.txt"), "tab row {top:?}");
+        let first = top
+            .split_whitespace()
+            .find(|w| w.starts_with("some_"))
+            .unwrap();
+        click(&mut c, c.hits.tabs.x + 1);
+        assert!(c.tabs[c.act].path.ends_with(first));
     }
 
     #[test]
