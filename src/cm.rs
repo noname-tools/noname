@@ -730,6 +730,10 @@ pub(crate) struct Sess {
     next: Option<Instant>,
     /// When the last turn was interrupted; what still gets written after that starts no turn.
     cut: Option<Instant>,
+    /// Types one message after another, so a later one cannot overtake.
+    keys: crate::sys::Queue,
+    /// How often esc was pressed; what was not typed yet by then stays out.
+    esc: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn tagged(s: &str, t: &str) -> Option<String> {
@@ -936,6 +940,8 @@ impl Sess {
             more: false,
             next: None,
             cut: None,
+            keys: crate::sys::Queue::new(),
+            esc: std::sync::Arc::default(),
         })
     }
 
@@ -1009,7 +1015,13 @@ impl Sess {
         })?;
         let gap = if fs.is_empty() { 0 } else { 300 };
         let ps = clear.then(|| std::sync::Arc::clone(&self.ps));
-        std::thread::spawn(move || {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (esc, old) = (std::sync::Arc::clone(&self.esc), self.esc.load(SeqCst));
+        let cut = move || esc.load(SeqCst) != old;
+        self.keys.run(move || {
+            if cut() {
+                return;
+            }
             if let Some(ps) = ps {
                 std::thread::sleep(Duration::from_millis(300));
                 if typed(&shown(&ps)) {
@@ -1024,6 +1036,9 @@ impl Sess {
                 std::thread::sleep(Duration::from_millis(gap));
             }
             std::thread::sleep(Duration::from_millis(250));
+            if cut() {
+                return;
+            }
             // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
             let _ = feed(&mut w, b"\r");
         });
@@ -1070,6 +1085,7 @@ impl Sess {
     }
 
     pub(crate) fn int(&mut self) {
+        self.esc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.put(b"\x1b");
         self.cold |= self.pend.take().is_some();
         self.sl = None;
@@ -1628,6 +1644,8 @@ pub(crate) mod tests {
             more: false,
             next: None,
             cut: None,
+            keys: crate::sys::Queue::new(),
+            esc: std::sync::Arc::default(),
         };
         (x, s)
     }
@@ -1828,6 +1846,44 @@ pub(crate) mod tests {
             got.extend_from_slice(&b[..n]);
         }
         assert_eq!(got, b"\x1b\x03\x1b[200~hi\x1b[201~\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_message_after_esc_does_not_overtake_the_first() {
+        use std::io::Read;
+        let (mut s, tty) = fake(None, READY);
+        // SAFETY: `t` is a zeroed plain struct and the descriptor is open for both calls
+        unsafe {
+            use std::os::fd::AsRawFd;
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0);
+            libc::cfmakeraw(&mut t);
+            assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
+        }
+        s.int();
+        s.send("FIRST", &[]).expect("sent");
+        std::thread::sleep(Duration::from_millis(80));
+        s.send("SECOND", &[]).expect("sent");
+        let mut f = std::fs::File::from(tty);
+        let (mut got, mut b) = (vec![], [0; 64]);
+        while got.iter().filter(|c| **c == b'\r').count() < 2 {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        let g = String::from_utf8_lossy(&got).to_string();
+        assert!(g.find("FIRST") < g.find("SECOND"), "typed: {g:?}");
+
+        // esc while the first is on its way keeps the second out
+        s.send("THIRD", &[]).expect("sent");
+        s.send("FOURTH", &[]).expect("sent");
+        s.int();
+        s.send("LAST", &[]).expect("sent");
+        while !String::from_utf8_lossy(&got).contains("LAST") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        assert!(!String::from_utf8_lossy(&got).contains("FOURTH"));
     }
 
     #[test]

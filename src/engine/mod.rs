@@ -293,6 +293,10 @@ pub(crate) trait Engine {
     fn rewind(&mut self, _back: usize, _kept: &str) -> Result<Option<Cut>, String> {
         Err(format!("{} cannot rewind its session", self.name()))
     }
+    /// Whether its session has no messages, so what is left of the chat has to go along again.
+    fn blank(&self) -> bool {
+        false
+    }
     /// Continues with session `sid`, which the work of [`Engine::rewind`] cut.
     fn rewound(&mut self, _sid: Option<String>) {}
 }
@@ -683,6 +687,12 @@ impl App {
             }
             return;
         }
+        let back = self.unheld();
+        let note = if back {
+            "the message that waited is back in the input"
+        } else {
+            "the chat so far goes along with the next message"
+        };
         let kept = crate::kept_text(&self.bs);
         let env: Vec<std::path::PathBuf> = crate::env_dir().into_iter().collect();
         if eng == "claude" {
@@ -698,9 +708,7 @@ impl App {
                     if !model.is_empty() {
                         self.setmodel(model);
                     }
-                    self.toast(
-                        "now on claude  ·  the chat so far goes along with the next message",
-                    );
+                    self.toast(format!("now on claude  ·  {note}"));
                 }
                 Err(e) => self.fail(format!(
                     "claude did not start: {}  ·  check that `claude` runs in a terminal",
@@ -738,10 +746,7 @@ impl App {
         self.qa = None;
         self.sb = None;
         self.carry = carry_text(&kept);
-        self.toast(format!(
-            "now on {}  ·  the chat so far goes along with the next message",
-            self.eng()
-        ));
+        self.toast(format!("now on {}  ·  {note}", self.eng()));
     }
 
     pub(crate) fn epump(&mut self) {
@@ -791,6 +796,11 @@ impl App {
         }
         self.sb = None;
         self.bs.push(B::Sys("interrupted".into()));
+        self.waits();
+    }
+
+    /// Says that a message still waits, if there is one.
+    pub(crate) fn waits(&mut self) {
         if claude::clr(&self.en).is_some_and(|l| l.holds()) {
             self.bs.push(B::Sys(
                 "the message that waited goes along with your next one".into(),
@@ -1461,5 +1471,25 @@ mod tests {
         a.apply(Ev::Done);
         assert!(!a.busy);
         assert!(matches!(&a.bs[0], B::Tl(t) if t.st == St::Err && t.sum == "failed"));
+    }
+
+    #[test]
+    fn messages_rewound_right_after_a_switch_do_not_go_along() {
+        for name in ["agy", "acp:gemini"] {
+            let mut a = App::with_engine(by_name(name, vec![]).unwrap()).unwrap();
+            a.bs.push(B::U("KEPT".into(), String::new()));
+            a.bs.push(B::T("answer".into()));
+            a.bs.push(B::U("REMOVED".into(), String::new()));
+            a.carry = carry_text(&crate::kept_text(&a.bs));
+            a.rewind(2, 1);
+            let c = a.carry.clone().unwrap_or_default();
+            assert!(c.contains("KEPT") && !c.contains("REMOVED"), "{name}: {c}");
+            a.rewind(0, 1);
+            assert!(
+                a.bs.is_empty() && a.carry.is_none(),
+                "{name}: {:?}",
+                a.carry
+            );
+        }
     }
 }
