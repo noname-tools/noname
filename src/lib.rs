@@ -5833,10 +5833,18 @@ fn editor(s: &str) -> Result<String, String> {
                 "vi".into()
             }
         });
-    let mut v = ed.split_whitespace();
-    let p = v.next().unwrap_or("vi");
-    let r = handoff(|| std::process::Command::new(p).args(v).arg(&f).status());
+    let p = ed.split_whitespace().next().unwrap_or("vi");
+    let r = handoff(|| editor_cmd(&ed, &f).status());
     edited(p, &f, s, r)
+}
+
+/// The command that edits `f` with `ed`, a program and its arguments. The program is looked up as
+/// `which` does, so `code --wait` finds `code.cmd` on Windows.
+fn editor_cmd(ed: &str, f: &std::path::Path) -> std::process::Command {
+    let mut v = ed.split_whitespace();
+    let mut c = std::process::Command::new(sys::bin(v.next().unwrap_or("vi")));
+    c.args(v).arg(f);
+    c
 }
 
 /// The text in `f` after the editor `p` ended with `r`. When that went wrong and the text is no longer
@@ -7060,6 +7068,14 @@ mod fix_tests {
                 "{f}"
             );
         }
+    }
+
+    #[test]
+    fn the_editor_starts_from_the_path_which_found() {
+        let sh = if cfg!(windows) { "cmd" } else { "sh" };
+        let c = editor_cmd(&format!("{sh} --wait"), std::path::Path::new("p.md"));
+        assert!(std::path::Path::new(c.get_program()).is_absolute());
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--wait", "p.md"]);
     }
 
     #[cfg(unix)]
