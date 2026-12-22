@@ -2448,6 +2448,14 @@ impl App {
             self.projcmd(a0.trim());
             return;
         }
+        // noname's own setting, the same with every engine
+        if c0 == "clear-folder" {
+            match sweep::set_folder(a0) {
+                Ok(f) => self.toast(format!("move folder  {f}")),
+                Err(e) => self.fail(format!("move folder not changed: {e}")),
+            }
+            return;
+        }
         if (c0 == "model" || c0 == "effort") && a0.trim().is_empty() && self.en.is_none() {
             if c0 == "model" {
                 self.modelpicker()
@@ -7106,6 +7114,15 @@ mod key_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn the_move_folder_can_be_set_on_another_engine() {
+        let mut a = App::with_engine(engine::by_name("codex", vec![]).unwrap()).unwrap();
+        // without a folder nothing is saved, so other tests keep their setting
+        a.cmd("clear-folder");
+        assert!(matches!(a.bs.last(), Some(B::Err(m)) if m.starts_with("move folder not changed")));
+        assert!(a.cmds().iter().any(|c| c.0 == "clear-folder"));
+    }
 
     #[test]
     fn the_resume_line_names_claude_when_another_engine_is_the_default() {

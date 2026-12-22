@@ -3005,7 +3005,7 @@ impl App {
                 "folder that /clear moves session files to (see /noname)",
             ),
         ] {
-            if self.claude() || matches!(c, "model" | "project") {
+            if self.claude() || matches!(c, "model" | "project" | "clear-folder") {
                 v.retain(|x| x.0 != c);
                 v.push((c.into(), d.into()));
             }
@@ -3121,10 +3121,6 @@ impl App {
                     }
                 }
             }
-            "clear-folder" => match crate::sweep::set_folder(arg) {
-                Ok(f) => self.toast(format!("move folder  {f}")),
-                Err(e) => self.fail(format!("move folder not changed: {e}")),
-            },
             "model" if self.pickmodel(arg.trim()).is_some() => {
                 // switch right here, so the name on screen changes at once instead of at the next turn
                 let v = self.pickmodel(arg.trim()).unwrap_or_default();
