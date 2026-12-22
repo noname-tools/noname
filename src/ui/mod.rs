@@ -1,8 +1,13 @@
 //! The chat view of the `noname` binary, split by concern.
 
 mod body;
+mod chat;
+mod geo;
+mod input;
 mod links;
+mod logo;
 mod panel;
+mod status;
 mod tasks;
 mod text;
 mod view;
