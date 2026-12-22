@@ -64,6 +64,10 @@ pub(crate) trait Proto: 'static {
     fn pending(&mut self) -> Vec<Ev> {
         vec![]
     }
+    /// Why message `s` cannot be sent, as a note for the chat.
+    fn refuses(&self, _s: &str) -> Option<String> {
+        None
+    }
     /// Runs an engine specific slash command.
     fn command(&mut self, _c: &str, _arg: &str, _args: &mut Vec<String>) -> Reply {
         Reply::Unknown
@@ -125,7 +129,7 @@ pub(crate) fn keep_tail(buf: &mut String, l: &str) {
 }
 
 /// Sets the `-m` model flag in `args`.
-fn set_model(args: &mut Vec<String>, m: &str) {
+pub(crate) fn set_model(args: &mut Vec<String>, m: &str) {
     match args.iter().position(|a| a == "-m") {
         Some(i) if i + 1 < args.len() => args[i + 1] = m.to_string(),
         _ => args.extend(["-m".to_string(), m.to_string()]),
@@ -514,6 +518,10 @@ impl<P: Proto> Engine for Cli<P> {
     fn stop(&mut self) -> bool {
         self.kill();
         true
+    }
+
+    fn reply(&mut self, s: &str) -> Option<String> {
+        self.p.refuses(s)
     }
 
     fn reset(&mut self) {

@@ -56,7 +56,7 @@ impl Proto for Opencode {
             }
             "tool_use" => tool(p).into_iter().collect(),
             "step_finish" => {
-                self.tok += step_tokens(&p["tokens"]);
+                self.tok = self.tok.saturating_add(step_tokens(&p["tokens"]));
                 vec![]
             }
             "error" => {
@@ -114,6 +114,10 @@ impl Proto for Opencode {
             .filter(|id| !id.is_empty())
             .map(|id| Some(id.to_string()))
             .ok_or_else(|| "opencode did not name the rewound session".to_string())
+    }
+
+    fn refuses(&self, s: &str) -> Option<String> {
+        refusal(s, &own())
     }
 
     fn command(&mut self, c: &str, arg: &str, args: &mut Vec<String>) -> Reply {
@@ -201,11 +205,16 @@ fn step_tokens(t: &Value) -> u64 {
     match t["total"].as_u64() {
         Some(v) => v,
         None => {
-            n("input")
-                + n("output")
-                + n("reasoning")
-                + t["cache"]["read"].as_u64().unwrap_or(0)
-                + t["cache"]["write"].as_u64().unwrap_or(0)
+            let c = |k: &str| t["cache"][k].as_u64().unwrap_or(0);
+            [
+                n("input"),
+                n("output"),
+                n("reasoning"),
+                c("read"),
+                c("write"),
+            ]
+            .into_iter()
+            .fold(0, u64::saturating_add)
         }
     }
 }
@@ -255,9 +264,41 @@ enum How {
     /// `opencode run --command NAME`, which only opencode 1 has.
     Flag,
     /// Its template is the prompt.
-    Template(String),
+    Template(Tpl),
     /// The prompt asks the model to load the skill of this id.
     Skill(String),
+}
+
+/// A command of opencode 2 as noname runs it itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tpl {
+    text: String,
+    /// The agent the command asks for, empty for none.
+    agent: String,
+    /// The model the command asks for, empty for none.
+    model: String,
+}
+
+impl Own {
+    /// The template of the command that message `x` calls.
+    fn template(&self, x: &str) -> Option<&Tpl> {
+        let (n, _) = split_cmd(x)?;
+        match &self.cmds.iter().find(|c| c.name == n)?.how {
+            How::Template(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// Why message `x` is not sent: its command's template wants the output of a shell command,
+/// which opencode 2 only fills in for its own commands.
+fn refusal(x: &str, own: &Own) -> Option<String> {
+    let t = &own.template(x)?.text;
+    let shell = t.split_once("!`").is_some_and(|(_, r)| r.contains('`'));
+    shell.then(|| {
+        let n = split_cmd(x).map_or(x, |c| c.0);
+        format!("/{n} runs shell commands in its template (!`...`), which noname does not do  ·  run it in opencode itself")
+    })
 }
 
 /// One of opencode's own commands or skills.
@@ -351,7 +392,7 @@ fn json_at(t: &str, open: char) -> Option<Value> {
 /// commands built into opencode have no template and are left out.
 fn cmds2(config: &str, skills: &Value) -> Vec<Cmd> {
     let mut m = std::collections::BTreeMap::new();
-    let mut add = |name: String, desc: &str, t: String| {
+    let mut add = |name: String, desc: &str, t: Tpl| {
         let how = How::Template(t);
         let desc = one(desc, 80);
         m.insert(name.clone(), Cmd { name, desc, how });
@@ -364,7 +405,12 @@ fn cmds2(config: &str, skills: &Value) -> Vec<Cmd> {
         .flatten()
     {
         for (n, c) in d["info"]["commands"].as_object().into_iter().flatten() {
-            add(n.clone(), &sv(c, "description"), sv(c, "template"));
+            let t = Tpl {
+                text: sv(c, "template"),
+                agent: sv(c, "agent"),
+                model: sv(c, "model"),
+            };
+            add(n.clone(), &sv(c, "description"), t);
         }
         if d["type"] != "directory" {
             continue;
@@ -377,8 +423,8 @@ fn cmds2(config: &str, skills: &Value) -> Vec<Cmd> {
                     && let Some(n) = p.file_stem().and_then(|x| x.to_str())
                     && let Ok(src) = std::fs::read_to_string(&p)
                 {
-                    let (desc, body) = front(&src);
-                    add(n.to_string(), &desc, body);
+                    let (desc, t) = front(&src);
+                    add(n.to_string(), &desc, t);
                 }
             }
         }
@@ -398,20 +444,42 @@ fn cmds2(config: &str, skills: &Value) -> Vec<Cmd> {
 }
 
 /// The description and the template of a command file, a markdown file with front matter.
-fn front(src: &str) -> (String, String) {
+fn front(src: &str) -> (String, Tpl) {
     let src = src.replace("\r\n", "\n");
     let Some((head, body)) = src
         .strip_prefix("---\n")
         .and_then(|r| r.split_once("\n---"))
     else {
-        return (String::new(), src.trim().to_string());
+        let text = src.trim().to_string();
+        return (
+            String::new(),
+            Tpl {
+                text,
+                ..Tpl::default()
+            },
+        );
     };
-    let desc = head
-        .lines()
-        .find_map(|l| l.strip_prefix("description:"))
-        .map(|d| d.trim().trim_matches(['"', '\'']).to_string())
-        .unwrap_or_default();
-    (desc, body.trim().to_string())
+    let get = |k: &str| {
+        head.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
+            .map(|d| d.trim().trim_matches(['"', '\'']).to_string())
+            .unwrap_or_default()
+    };
+    // these two go to the command line, so a YAML comment behind them is cut off
+    let word = |k: &str| {
+        let v = head
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(':'))
+            .unwrap_or_default();
+        let v = v.split(" #").next().unwrap_or_default().trim();
+        v.trim_matches(['"', '\'']).to_string()
+    };
+    let t = Tpl {
+        text: body.trim().to_string(),
+        agent: word("agent"),
+        model: word("model"),
+    };
+    (get("description"), t)
 }
 
 /// Template `t` with the arguments `a` filled in like opencode does: `$ARGUMENTS` is all of
@@ -452,7 +520,7 @@ fn prompt<'a>(x: &'a str, own: &Own) -> (String, Option<&'a str>) {
         return (x.to_string(), None);
     };
     match own.cmds.iter().find(|c| c.name == n).map(|c| &c.how) {
-        Some(How::Template(t)) => (expand(t, a), None),
+        Some(How::Template(t)) => (expand(&t.text, a), None),
         Some(How::Skill(id)) => {
             let t = format!("Load the skill \"{id}\" and follow it.\n\n{a}");
             (t.trim().to_string(), None)
@@ -686,6 +754,13 @@ fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
     let x = r.p.text;
     let mut cmd = Command::new(crate::sys::bin("opencode"));
     cmd.args(["run", "--format", "json", "--thinking"]);
+    let tpl = own.template(r.p.text);
+    // plan mode keeps its read-only agent whatever the command asks for
+    if r.p.mode != 2
+        && let Some(a) = tpl.map(|t| &t.agent).filter(|a| !a.is_empty())
+    {
+        cmd.args(["--agent", a]);
+    }
     match r.p.mode {
         2 => {
             cmd.args(["--agent", "plan"]);
@@ -710,7 +785,17 @@ fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
     } else if r.last {
         cmd.arg("-c");
     }
-    cmd.args(r.args);
+    match tpl.map(|t| &t.model).filter(|m| !m.is_empty()) {
+        // the command's model stands in for the chosen one, for this message
+        Some(m) => {
+            let mut args = r.args.to_vec();
+            super::cli::set_model(&mut args, m);
+            cmd.args(args);
+        }
+        None => {
+            cmd.args(r.args);
+        }
+    }
     let (x, name) = prompt(x, own);
     if let Some(n) = name {
         cmd.args(["--command", n]);
@@ -924,6 +1009,57 @@ mod tests {
             prompt("/init x", &Own::default()),
             ("x".into(), Some("init"))
         );
+    }
+
+    #[test]
+    fn a_command_runs_with_its_agent_and_model_and_not_with_raw_shell_output() {
+        let cfg = serde_json::json!([{"type": "document", "info": {"commands": {
+            "look": {"template": "Look at $1", "agent": "reader", "model": "a/b"},
+            "diff": {"template": "Review !`git diff`"}
+        }}}]);
+        let own = Own {
+            v2: true,
+            cmds: cmds2(&cfg.to_string(), &Value::Null),
+        };
+        let c = Cli::new(Opencode { tok: 0 }, vec!["-m".into(), "x/y".into()]);
+        let args = |mode| {
+            let p = Prompt {
+                text: "/look src",
+                imgs: &[],
+                mode,
+                t: 0,
+                effort: "",
+            };
+            let r = super::super::cli::Req {
+                tid: None,
+                last: false,
+                args: &c.args,
+                p: &p,
+                imgs: &[],
+            };
+            let (cmd, _) = build(&r, &own);
+            cmd.get_args()
+                .map(|s| s.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let v = args(0);
+        assert!(v.ends_with("--agent reader -m a/b"), "{v}");
+        let v = args(2);
+        assert!(v.contains("--agent plan") && !v.contains("reader"), "{v}");
+        assert!(refusal("/diff", &own).is_some_and(|m| m.starts_with("/diff runs shell")));
+        assert_eq!(refusal("/look src", &own), None);
+        assert_eq!(refusal("see !`this`", &own), None);
+        let (_, t) = front("---\nagent: reader\nmodel: \"a/b\"\n---\nGo");
+        assert_eq!((t.agent.as_str(), t.model.as_str()), ("reader", "a/b"));
+    }
+
+    #[test]
+    fn a_comment_in_the_front_matter_is_not_part_of_the_model() {
+        let (_, t) = front("---\nagent: reader # reads only\nmodel: \"a/b\"  # fast\n---\nGo");
+        assert_eq!((t.agent.as_str(), t.model.as_str()), ("reader", "a/b"));
+        let (_, t) = front("---\nmodel: # the chosen one\n---\nGo");
+        assert_eq!(t.model, "");
     }
 
     #[test]

@@ -465,7 +465,11 @@ impl App {
             .and_then(|x| crate::bg::canon(&x))
             .filter(|k| crate::bg::exists(k));
         a.mode = crate::defmode().unwrap_or(0);
+        let resumed = e.session();
         a.en = Some(e);
+        if let Some(id) = resumed {
+            a.proj_of(&id);
+        }
         Ok(a)
     }
 
@@ -706,6 +710,7 @@ impl App {
                     n.bs = std::mem::take(&mut self.bs);
                     n.todo = std::mem::take(&mut self.todo);
                     n.proj = std::mem::take(&mut self.proj);
+                    n.noproj = self.noproj;
                     n.carry = carry_text(&kept);
                     self.adopt(n);
                     if !model.is_empty() {
@@ -760,6 +765,7 @@ impl App {
         for ev in evs {
             self.apply(ev);
         }
+        self.keep_proj();
     }
 
     /// Feeds one raw engine event through the engine and into the chat.
@@ -769,6 +775,7 @@ impl App {
         for ev in evs {
             self.apply(ev);
         }
+        self.keep_proj();
     }
 
     pub(crate) fn estop(&mut self) {
@@ -835,6 +842,7 @@ impl App {
                 if e.session().as_deref() == Some(id) {
                     self.mname = e.model();
                     self.eclear();
+                    self.proj_of(id);
                     self.toast("next message resumes that session");
                 }
             }
@@ -858,6 +866,7 @@ impl App {
         self.bs.clear();
         self.todo.clear();
         self.carry = None;
+        self.noproj = false;
         self.tc = self.t;
     }
 
@@ -1110,7 +1119,7 @@ impl App {
                 cached,
                 usd,
             } => {
-                if tok + cached > 0 {
+                if tok.saturating_add(cached) > 0 {
                     let dw = if self.w0 >= 0.0 {
                         self.d7 - self.w0
                     } else {
@@ -1124,7 +1133,9 @@ impl App {
                     self.bs.push(B::Rc(r, now));
                 }
             }
-            Ev::Retry { why, ms } => self.retry = Some((why, self.t + ms * 30 / 1000)),
+            Ev::Retry { why, ms } => {
+                self.retry = Some((why, self.t.saturating_add(ms.saturating_mul(30) / 1000)))
+            }
             Ev::Failed => {
                 for b in self.bs.iter_mut() {
                     if let B::Tl(t) = b
@@ -1252,6 +1263,49 @@ mod tests {
         a.ecmd("resume no-such-session");
         a.epump();
         assert!(matches!(&a.bs[..], [B::U(..), B::Sys(m)] if m.contains("no-such-session")));
+    }
+
+    #[test]
+    fn huge_numbers_from_codex_and_opencode_do_not_crash() {
+        let max = u64::MAX;
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.t = 10;
+        a.feed(
+            json!({"type": "turn.completed", "usage": {"input_tokens": max, "output_tokens": 2}}),
+        );
+        a.apply(Ev::Retry {
+            why: "busy".into(),
+            ms: max,
+        });
+        a.apply(Ev::Cost {
+            secs: 1.0,
+            tok: max,
+            cached: max,
+            usd: None,
+        });
+        let mut a = App::with_engine(by_name("opencode", vec![]).unwrap()).unwrap();
+        for tokens in [json!({"input": max, "output": 2}), json!({"total": max})] {
+            a.feed(json!({"type": "step_finish", "part": {"tokens": tokens}}));
+        }
+    }
+
+    #[test]
+    fn the_project_is_saved_and_restored_on_an_engine() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.setproj("orchard");
+        a.feed(json!({"type": "thread.started", "thread_id": "proj-thread-1"}));
+        assert_eq!(
+            crate::proj::of_session("proj-thread-1").as_deref(),
+            Some("orchard")
+        );
+        let args = vec!["-r".to_string(), "proj-thread-1".to_string()];
+        let a = App::with_engine(by_name("codex", args).unwrap()).unwrap();
+        assert_eq!(a.proj, "orchard");
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.ecmd("resume proj-thread-1");
+        assert_eq!(a.proj, "orchard");
+        a.ecmd("resume proj-thread-none");
+        assert_eq!(a.proj, "");
     }
 
     #[test]

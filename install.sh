@@ -46,7 +46,11 @@ fi
 
 tar -xzf "$tmp/noname.tar.gz" -C "$tmp"
 mkdir -p "$dir"
-install -m 755 "$tmp/noname" "$dir/noname"
+# copy next to the old binary and rename, so a failed write (full disk, ctrl+c) leaves the old one working
+new="$dir/.noname.new.$$"
+trap 'rm -rf "$tmp"; rm -f "$new"' EXIT
+install -m 755 "$tmp/noname" "$new"
+mv -f "$new" "$dir/noname"
 echo "installed to $dir/noname"
 
 case ":$PATH:" in

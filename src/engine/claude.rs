@@ -830,7 +830,8 @@ pub(crate) fn profiles() -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // a linked profile folder is one too
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| {
             e.file_name()
                 .to_str()
@@ -868,18 +869,28 @@ fn strip_env(c: &mut Command, names: &str) {
 /// Whether the keyring has a work token, so the work account can be switched to.
 static WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether [`look_for_work`] still waits for the keyring.
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Looks for the work token in the background: a locked keyring answers only once the user
 /// unlocks it. One look at a time.
 fn look_for_work() {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    static ASKING: AtomicBool = AtomicBool::new(false);
-    if ASKING.swap(true, Relaxed) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+    if ASKING.swap(true, AcqRel) {
         return;
     }
     thread::spawn(|| {
         WORK.store(work_token().is_some(), Relaxed);
-        ASKING.store(false, Relaxed);
+        ASKING.store(false, Release);
     });
+}
+
+/// Waits until `asking` ends, at most `max`.
+fn wait_for(asking: &std::sync::atomic::AtomicBool, max: std::time::Duration) {
+    let t0 = Instant::now();
+    while asking.load(std::sync::atomic::Ordering::Acquire) && t0.elapsed() < max {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn work_token() -> Option<String> {
@@ -925,13 +936,22 @@ fn tokenv(c: &mut Command) {
     if let Some(n) = profile() {
         c.env("CLAUDE_CONFIG_DIR", profdir(&n));
     }
-    match TOK.lock().ok().and_then(|t| t.clone()) {
-        Some(t) => {
-            c.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-        }
-        None => {
-            c.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-        }
+    let tok = TOK.lock().ok().and_then(|t| t.clone());
+    // whether a token from outside may stay is up to the keyring. The first claude asks right after noname
+    // did, and would run on another account than the ones after it
+    if tok.is_none() && std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
+        wait_for(&ASKING, std::time::Duration::from_secs(1));
+    }
+    account(c, tok, WORK.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Signs `c` in with `tok`. Without one a token from outside stays, except when `/switch` can go to a `work`
+/// account: then it may be the token of that one.
+fn account(c: &mut Command, tok: Option<String>, work: bool) {
+    if let Some(t) = tok {
+        c.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    } else if work {
+        c.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
     }
 }
 
@@ -1275,7 +1295,8 @@ fn with_mode(args: &[String], m: &str) -> Vec<String> {
     with_opt(&a, "--permission-mode", m)
 }
 
-fn fval(args: &[String], ns: &[&str]) -> Option<String> {
+/// The value of the last of the flags `ns` in `args`, given as `FLAG VALUE` or `FLAG=VALUE`.
+pub(crate) fn fval(args: &[String], ns: &[&str]) -> Option<String> {
     let mut r = None;
     for (i, x) in args.iter().enumerate() {
         for n in ns {
@@ -1292,6 +1313,15 @@ fn fval(args: &[String], ns: &[&str]) -> Option<String> {
         }
     }
     r
+}
+
+/// The permission mode the arguments of claude ask for, as an index into [`PM`].
+fn flag_mode(args: &[String]) -> Option<usize> {
+    if args.iter().any(|x| x == "--dangerously-skip-permissions") {
+        return PM.iter().position(|x| *x == "bypassPermissions");
+    }
+    let m = fval(args, &["--permission-mode"])?;
+    PM.iter().position(|x| *x == m)
 }
 
 fn cm_settings(on: bool, has_settings: bool) -> Vec<String> {
@@ -1408,6 +1438,13 @@ fn fork(cfg: &str, dir: &str, sid: &str, ls: &[&str]) -> io::Result<String> {
     Ok(id)
 }
 
+/// The text of the transcript at `p`. A crash or a full disk can cut the last line inside a letter,
+/// which must not hide the session.
+fn transcript_text(p: impl AsRef<std::path::Path>) -> io::Result<String> {
+    Ok(String::from_utf8(std::fs::read(p)?)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 /// Copies session `sid` up to the prompt `u` and returns the copy's id, or nothing when the session
 /// starts with that prompt. The copy is what makes the cut hold: whatever resumes it, be it Code Mode,
 /// a handoff or a restart, never sees the messages after it.
@@ -1422,7 +1459,7 @@ fn cut(sid: &str, u: &str) -> io::Result<String> {
         return Err(lost());
     }
     let dir = pdir(&std::env::current_dir()?.to_string_lossy());
-    let f = std::fs::read_to_string(format!("{dir}/{sid}.jsonl"))?;
+    let f = transcript_text(format!("{dir}/{sid}.jsonl"))?;
     let Some(n) = keeps(&f, u) else {
         return Err(lost());
     };
@@ -1439,9 +1476,7 @@ pub(crate) fn twin(sid: &str) -> io::Result<String> {
         return Err(io::Error::other("this session cannot be copied"));
     }
     let dir = pdir(&std::env::current_dir()?.to_string_lossy());
-    // a line that was cut off in the middle of a character stops nothing
-    let f = std::fs::read(format!("{dir}/{sid}.jsonl"))?;
-    let f = String::from_utf8_lossy(&f);
+    let f = transcript_text(format!("{dir}/{sid}.jsonl"))?;
     fork(&claude_dir(), &dir, sid, &f.lines().collect::<Vec<_>>())
 }
 
@@ -2217,7 +2252,9 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 },
                 Ev::Cost {
                     secs: e["duration_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0,
-                    tok: n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens"),
+                    tok: n("input_tokens")
+                        .saturating_add(n("cache_creation_input_tokens"))
+                        .saturating_add(n("output_tokens")),
                     cached: n("cache_read_input_tokens"),
                     usd,
                 },
@@ -2477,7 +2514,7 @@ fn past(
                 return None;
             }
             // lint-allow(swallowed-error): an unreadable session file is left out of the list
-            let (title, n, br) = summary(&std::fs::read_to_string(&p).ok()?)?;
+            let (title, n, br) = summary(&transcript_text(&p).ok()?)?;
             let age = super::age(now.duration_since(m).map_or(0, |d| d.as_secs()));
             let mut meta = format!("{age}  ·  {n} messages");
             if !br.is_empty() {
@@ -2787,9 +2824,9 @@ impl App {
             .filter(|k| crate::bg::exists(k));
         a.brq = Some(crate::job(crate::sys::branch));
         let mut args = args;
-        if !args
-            .iter()
-            .any(|x| x.starts_with("--permission-mode") || x == "--dangerously-skip-permissions")
+        if let Some(i) = flag_mode(&args) {
+            a.mode = i;
+        } else if !args.iter().any(|x| x.starts_with("--permission-mode"))
             && let Some(i) = crate::defmode().filter(|i| *i > 0)
         {
             args.extend(["--permission-mode".into(), PM[i].into()]);
@@ -2988,7 +3025,7 @@ impl App {
                 "folder that /clear moves session files to (see /noname)",
             ),
         ] {
-            if self.claude() || matches!(c, "model" | "project") {
+            if self.claude() || matches!(c, "model" | "project" | "clear-folder") {
                 v.retain(|x| x.0 != c);
                 v.push((c.into(), d.into()));
             }
@@ -3104,10 +3141,6 @@ impl App {
                     }
                 }
             }
-            "clear-folder" => match crate::sweep::set_folder(arg) {
-                Ok(f) => self.toast(format!("move folder  {f}")),
-                Err(e) => self.fail(format!("move folder not changed: {e}")),
-            },
             "model" if self.pickmodel(arg.trim()).is_some() => {
                 // switch right here, so the name on screen changes at once instead of at the next turn
                 let v = self.pickmodel(arg.trim()).unwrap_or_default();
@@ -5488,6 +5521,41 @@ mod model_tests {
 mod arg_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_profile_folder_is_listed() {
+        let h = std::path::PathBuf::from(crate::sys::home());
+        std::fs::create_dir_all(h.join("linked-profile-target")).unwrap();
+        let link = h.join(".claude-linked");
+        std::os::unix::fs::symlink(h.join("linked-profile-target"), &link).unwrap();
+        let v = profiles();
+        std::fs::remove_file(link).unwrap();
+        assert!(v.iter().any(|x| x == "linked"), "{v:?}");
+    }
+
+    #[test]
+    fn a_session_cut_inside_a_letter_stays_in_the_resume_list() {
+        let d = crate::scratch::Scratch::new("cut-letter");
+        let mut b = b"{\"type\":\"user\",\"message\":{\"content\":\"my long chat\"}}\n".to_vec();
+        b.extend_from_slice(b"{\"type\":\"assistant\",\"message\":{\"content\":\"\xc3");
+        std::fs::write(d.join("0123abcd.jsonl"), b).unwrap();
+        assert_eq!(past(d.path(), "").unwrap().count(), 1);
+        assert!(
+            transcript_text(d.join("0123abcd.jsonl"))
+                .unwrap()
+                .contains("my long chat")
+        );
+    }
+
+    #[test]
+    fn a_mode_flag_sets_the_mode_in_the_footer() {
+        let mode = |a: &[&str]| flag_mode(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(mode(&["--dangerously-skip-permissions"]), Some(4));
+        assert_eq!(mode(&["--permission-mode", "plan"]), Some(2));
+        assert_eq!(mode(&["--permission-mode=acceptEdits"]), Some(1));
+        assert_eq!(mode(&["--allow-dangerously-skip-permissions"]), None);
+    }
+
     #[test]
     fn code_mode_env_follows_the_setting() {
         assert!(cm_settings(false, false).is_empty());
@@ -5609,6 +5677,36 @@ mod arg_tests {
         let gone: Vec<_> = c.get_envs().filter(|e| e.1.is_none()).collect();
         assert_eq!(gone.len(), 2);
         assert!(c.get_envs().any(|e| e.0 == "KEEP" && e.1.is_some()));
+    }
+
+    #[test]
+    fn a_login_token_from_outside_stays_without_a_work_account() {
+        let to = |tok: Option<&str>, work| {
+            let mut c = Command::new("claude");
+            account(&mut c, tok.map(str::to_string), work);
+            let v: Vec<_> = c.get_envs().map(|e| e.1.map(|v| v.to_owned())).collect();
+            v
+        };
+        assert_eq!(to(None, false), []);
+        assert_eq!(to(None, true), [None]);
+        assert_eq!(to(Some("t"), true), [Some("t".into())]);
+    }
+
+    #[test]
+    fn a_locked_keyring_holds_up_claude_for_a_moment_only() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::Release};
+        let asking = AtomicBool::new(true);
+        wait_for(&asking, std::time::Duration::from_millis(20));
+        assert!(asking.load(Relaxed), "it did not wait for the answer");
+        let t0 = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(std::time::Duration::from_millis(20));
+                asking.store(false, Release);
+            });
+            wait_for(&asking, std::time::Duration::from_secs(60));
+        });
+        assert!(t0.elapsed().as_secs() < 50);
     }
 
     #[test]
@@ -5804,6 +5902,14 @@ mod queue_tests {
             .iter()
             .map(|i| l.uid.get(i).cloned().unwrap_or_default())
             .collect()
+    }
+
+    #[test]
+    fn huge_numbers_from_claude_do_not_crash() {
+        let (mut a, _child) = fake();
+        a.t = 10;
+        a.ev(json!({"type": "system", "subtype": "api_retry", "retry_delay_ms": u64::MAX}));
+        a.ev(json!({"type": "result", "subtype": "success", "usage": {"input_tokens": u64::MAX, "output_tokens": 2, "cache_read_input_tokens": u64::MAX}}));
     }
 
     #[test]

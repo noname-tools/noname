@@ -20,9 +20,9 @@ The tables below name the file for each row. You can edit these files by hand to
 
 | Row | What it does | Values | Default | File |
 |---|---|---|---|---|
-| updates | Which releases noname updates itself to. `stable` takes only stable releases, `nightly` takes every release, `off` never updates. `enter` steps stable, nightly, off. | `stable`, `nightly`, `off` | `stable` | `autoupdate` |
+| updates | Which releases noname updates itself to. `stable` takes only stable releases, `nightly` takes every release, `off` never updates. `enter` steps stable, nightly, off, `left` steps back. | `stable`, `nightly`, `off` | `stable` | `autoupdate` |
 
-If a package manager installed noname (Homebrew, Scoop, winget, npm, `cargo install`, or a system package), the row shows `via brew` or similar and cannot be changed. Update with that package manager instead. The environment variable `NONAME_NO_UPDATE` turns updates off whatever the file says. See [install.md](install.md).
+If a package manager installed noname (Homebrew, Scoop, winget, npm, `cargo install`, or a system package), the row shows `via brew` or similar and cannot be changed. Update with that package manager instead. The environment variable `NONAME_NO_UPDATE` turns updates off whatever the file says; while it is set the row shows `off` and leaves the file as it is. See [install.md](install.md).
 
 ## Engine, permission, effort
 

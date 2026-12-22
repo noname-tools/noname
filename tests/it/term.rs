@@ -36,6 +36,11 @@ fn size(rows: u16, cols: u16) -> libc::winsize {
 impl Term {
     /// Starts noname on 40 rows of 120 columns, resuming session `sid` with transcript `log`.
     fn new(sid: &str, log: &str) -> Term {
+        Term::with(sid, log, "exec cat >/dev/null")
+    }
+
+    /// As [`Term::new`], with `script` as the body of the stand-in for `claude`.
+    fn with(sid: &str, log: &str, script: &str) -> Term {
         // lint-allow(fixed-temp-path): the session id in it belongs to one test only, and drop removes it
         let dir = std::env::temp_dir().join(format!("nn-term-{sid}-{}", std::process::id()));
         for d in ["work", "bin", "cfg/noname"] {
@@ -54,7 +59,7 @@ impl Term {
         std::fs::write(proj.join(format!("{sid}.jsonl")), log).expect("there is room for it");
         std::fs::write(dir.join("cfg/noname/background"), "stars").expect("there is room for it");
         let fake = dir.join("bin/claude");
-        std::fs::write(&fake, "#!/bin/sh\nexec cat >/dev/null\n").expect("there is room for it");
+        std::fs::write(&fake, format!("#!/bin/sh\n{script}\n")).expect("there is room for it");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
             .expect("the file is ours");
         let (mut m, mut s) = (0, 0);
@@ -213,4 +218,51 @@ fn a_huge_session_loads_while_the_window_lives_on() {
     // stretches the load as much as the pauses: a window that stood still through it would pause for most of it
     let most = Duration::from_millis(700).max(load / 4);
     assert!(pause < most, "nothing came for {pause:?} of {load:?}");
+}
+
+#[test]
+fn a_signal_during_a_handed_off_command_gives_the_terminal_back() {
+    let sid = "0b0b0b0b-0000-4000-8000-000000000002";
+    let log = serde_json::json!({"type": "user", "uuid": "u-1", "message": {"content": "hello"}});
+    // the interactive claude takes over the terminal as the real one does, then stays
+    let script = r#"case "$*" in
+*/login) stty raw -echo; printf '\033[?1049h\033[?1000h\033[?1006hFAKE-CLAUDE'; exec sleep 60 ;;
+*) exec cat >/dev/null ;;
+esac"#;
+    let mut t = Term::with(sid, &format!("{log}\n"), script);
+    let trust = serde_json::json!({"projects": {
+        t.dir.join("work").to_string_lossy(): {"hasTrustDialogAccepted": true}
+    }});
+    std::fs::write(t.dir.join("claude/.claude.json"), trust.to_string()).expect("it is ours");
+    t.wait("the chat", |s| s.contains("hello"));
+    t.tty.write_all(b"/login").expect("it reads its keys");
+    t.wait("the typed command", |s| s.contains("/login"));
+    t.tty.write_all(b"\r").expect("it reads its keys");
+    t.wait("the question", |s| s.contains("open Claude Code"));
+    t.tty.write_all(b"\r").expect("it reads its keys");
+    t.wait("the handed off claude", |s| s.contains("FAKE-CLAUDE"));
+    let pid = i32::try_from(t.ch.id()).expect("a pid fits");
+    // SAFETY: the child is not reaped yet, so the pid is still its own
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let t0 = Instant::now();
+    while t.ch.try_wait().expect("it is our child").is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "noname did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // the reader may still be behind
+    std::thread::sleep(Duration::from_millis(300));
+    // SAFETY: tcgetattr fills the zeroed struct for an fd that is open
+    let mode = unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(t.tty.as_raw_fd(), &mut mode), 0);
+        mode
+    };
+    assert_ne!(mode.c_lflag & libc::ICANON, 0, "still raw");
+    assert_ne!(mode.c_lflag & libc::ECHO, 0, "no echo");
+    let s = t.seen.lock().expect("the reader does not panic");
+    assert!(!s.vt.screen().alternate_screen(), "alternate screen");
+    assert_eq!(
+        s.vt.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
+    );
 }

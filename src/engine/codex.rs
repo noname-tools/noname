@@ -61,7 +61,7 @@ impl Proto for Codex {
             "turn.completed" => {
                 // codex reports the whole session, and its input already holds the cached part
                 let n = |k: &str| e["usage"][k].as_u64().unwrap_or(0);
-                let all = n("input_tokens") + n("output_tokens");
+                let all = n("input_tokens").saturating_add(n("output_tokens"));
                 let tok = self.used.and_then(|u| all.checked_sub(u));
                 self.used = Some(all);
                 tok.map(|tok| Ev::Recap { tok, secs: None })

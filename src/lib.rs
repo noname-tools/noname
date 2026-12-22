@@ -489,6 +489,22 @@ const NOCLIP: &str = if cfg!(any(windows, target_os = "macos")) {
     "no wl-copy/xclip"
 };
 
+/// The answer to `noname --help`.
+const USAGE: &str = "\
+Usage: noname [NAME] [OPTIONS]
+       noname code [PATH]
+
+  NAME                  start in the environment NAME, like --env NAME
+  -c, --continue        continue the last chat in this folder
+  -r, --resume ID       resume a session, ENGINE:ID for another engine
+  --env NAME            start in the environment NAME
+  --profile NAME        use the Claude config folder ~/.claude-NAME
+  --codemode            turn Code Mode on for this run
+  -V, --version         print the version
+  -h, --help            print this help
+
+Everything else goes to the engine: `claude --help` lists what Claude Code takes.";
+
 /// noname's keys, the answer to `/help`.
 pub(crate) const HELP: &str = "enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]";
 
@@ -907,6 +923,12 @@ pub struct App {
     pub stitle: String,
     /// Project this chat works on (named in the first prompt or set with `/project`), shown in the window title.
     pub proj: String,
+    /// Set by `/project off`: the chat keeps having no project.
+    noproj: bool,
+    /// Set by `/project`: the user chose, which counts more than what was saved.
+    pown: bool,
+    /// The engine session the project was last saved for.
+    psid: String,
     /// Models offered by the engine.
     pub models: Vec<ModelEntry>,
     /// Clickable regions of the last frame as (row, first column, end column, target), where the target is a URL or a file path.
@@ -1257,6 +1279,9 @@ impl App {
             hooks: vec![],
             stitle: String::new(),
             proj: String::new(),
+            noproj: false,
+            pown: false,
+            psid: String::new(),
             models: MID_ALL
                 .iter()
                 .map(|(v, d)| {
@@ -1343,8 +1368,9 @@ impl App {
     /// noname window already works on it.
     pub fn setproj(&mut self, p: &str) {
         self.proj = p.to_string();
+        self.noproj = false;
         proj::announce(p);
-        proj::save_session(&self.session_id(), p);
+        proj::save_session(&self.proj_key(), p);
         let n = proj::others(p);
         if n > 0 {
             self.bs.push(B::Sys(format!(
@@ -1352,6 +1378,47 @@ impl App {
                 n,
                 if n == 1 { "" } else { "s" }
             )));
+        }
+    }
+
+    /// The session id the project is saved under, empty while there is none.
+    fn proj_key(&self) -> String {
+        match &self.en {
+            Some(e) if !self.claude() => e.session().unwrap_or_default(),
+            _ => self.session_id(),
+        }
+    }
+
+    /// Saves the project once an engine has named its session, which is after the first message.
+    pub(crate) fn keep_proj(&mut self) {
+        if self.claude() {
+            return;
+        }
+        let sid = self.proj_key();
+        if !sid.is_empty() && sid != self.psid {
+            // the first id of a continued chat (`-c`) may already have a project
+            let saved = (self.psid.is_empty() && !self.pown)
+                .then(|| proj::of_session(&sid))
+                .flatten();
+            self.psid = sid.clone();
+            if let Some(p) = saved {
+                self.setproj(&p);
+            } else if !self.proj.is_empty() {
+                proj::save_session(&sid, &self.proj);
+            }
+        }
+    }
+
+    /// Brings back the project saved for engine session `sid`, which is now the chat's.
+    pub(crate) fn proj_of(&mut self, sid: &str) {
+        self.psid = sid.to_string();
+        self.noproj = false;
+        match proj::of_session(sid) {
+            Some(p) => self.setproj(&p),
+            None => {
+                self.proj.clear();
+                proj::announce("");
+            }
         }
     }
 
@@ -1372,11 +1439,14 @@ impl App {
             )));
         } else if a == "off" || a == "-" {
             self.proj.clear();
+            self.noproj = true;
+            self.pown = true;
             proj::announce("");
-            proj::save_session(&self.session_id(), "");
+            proj::save_session(&self.proj_key(), "");
             self.toast("project  off");
         } else {
             let (p, new) = proj::learn(a);
+            self.pown = true;
             self.setproj(&p);
             self.toast(if new {
                 format!("project  {p}  (new, added to the list)")
@@ -1733,7 +1803,10 @@ impl App {
         self.hist.push(s.clone());
         self.hi = None;
         self.drf = None;
+        // only the first message of a chat names its project
         if self.proj.is_empty()
+            && !self.noproj
+            && !self.bs.iter().any(|b| matches!(b, B::U(..)))
             && !s.starts_with("/project")
             && let Some(p) = proj::find(&s).or_else(|| proj::find(&self.cwd))
         {
@@ -2027,21 +2100,8 @@ impl App {
         let mut a = App::new();
         a.solo = true;
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let p = p.map_or_else(|| cwd.clone(), |x| cwd.join(x));
+        let (p, root, file) = solo_at(&cwd, p);
         let missing = !p.exists();
-        let (root, file) = if p.is_file() && p.starts_with(&cwd) {
-            (cwd.clone(), Some(p.clone()))
-        } else if p.is_file() {
-            (
-                p.parent()
-                    .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf),
-                Some(p.clone()),
-            )
-        } else if p.is_dir() {
-            (p.clone(), None)
-        } else {
-            (cwd, None)
-        };
         let mut c = code::Code::new(&root, /* solo = */ true);
         c.restore();
         if let Some(f) = file {
@@ -2184,9 +2244,31 @@ impl App {
         }
     }
 
+    /// Steps the update track. With `NONAME_NO_UPDATE` (`held`) the row shows off and the saved
+    /// choice stays.
+    fn stepupd(&mut self, up: bool, held: bool) {
+        if upd::managed().is_some() {
+            return;
+        }
+        if held {
+            self.toast("updates are off while NONAME_NO_UPDATE is set");
+            return;
+        }
+        let t = upd::track();
+        let t = if up { t.next() } else { t.prev() };
+        match upd::set_track(t) {
+            Ok(()) => self.toast(format!("updates  {}", t.name())),
+            Err(e) => self.fail(format!(
+                "the update choice was not saved: {}  ·  check your config folder",
+                sys::why(&e)
+            )),
+        }
+    }
+
     /// Steps settings row `r` back one value (left arrow). Only rows with an ordered list of values react.
     fn nback(&mut self, r: Setting) {
         match r {
+            Setting::Updates => self.stepupd(/* up = */ false, upd::no_update_env()),
             Setting::DefaultEngine => {
                 engine::reg::set_default_pick(None);
                 self.toast("default engine  claude");
@@ -2205,17 +2287,7 @@ impl App {
     fn nrun(&mut self, r: Setting) {
         let on = |b: bool| if b { "on" } else { "off" };
         match r {
-            Setting::Updates if upd::managed().is_some() => {}
-            Setting::Updates => {
-                let t = upd::track().next();
-                match upd::set_track(t) {
-                    Ok(()) => self.toast(format!("updates  {}", t.name())),
-                    Err(e) => self.fail(format!(
-                        "the update choice was not saved: {}  ·  check your config folder",
-                        sys::why(&e)
-                    )),
-                }
-            }
+            Setting::Updates => self.stepupd(/* up = */ true, upd::no_update_env()),
             Setting::DefaultEngine => {
                 self.ns = None;
                 self.allmodels();
@@ -2404,6 +2476,14 @@ impl App {
         }
         if c0 == "project" {
             self.projcmd(a0.trim());
+            return;
+        }
+        // noname's own setting, the same with every engine
+        if c0 == "clear-folder" {
+            match sweep::set_folder(a0) {
+                Ok(f) => self.toast(format!("move folder  {f}")),
+                Err(e) => self.fail(format!("move folder not changed: {e}")),
+            }
             return;
         }
         if (c0 == "model" || c0 == "effort") && a0.trim().is_empty() && self.en.is_none() {
@@ -4560,6 +4640,10 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         println!("noname {} ({})", upd::VERSION, upd::short());
         return Ok(());
     }
+    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     if args.len() > 1 && args[1] == "--dump" {
         return dump(&mut v, &args[2..]);
     }
@@ -4607,7 +4691,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         }
         Ok(sid) => {
             if !sid.is_empty() {
-                println!("resume this session:  noname {sid}");
+                println!("{}", resume_line(&sid, engine::reg::default_pick()));
             }
             Ok(())
         }
@@ -4693,6 +4777,42 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
     Ok(o)
 }
 
+/// What `noname code [x]` opens from folder `cwd`: the path meant, the folder of the view and the
+/// file to open in it.
+fn solo_at(
+    cwd: &std::path::Path,
+    x: Option<&str>,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Option<std::path::PathBuf>,
+) {
+    let mut p = x.map_or_else(|| cwd.to_path_buf(), |x| cwd.join(x));
+    // a `..` is followed first, or `cwd/../x` would count as inside `cwd`; Windows drops it by the
+    // name, unix from where a link leads
+    if p.components().any(|c| c == std::path::Component::ParentDir) {
+        #[cfg(windows)]
+        let real = std::path::absolute(&p);
+        #[cfg(not(windows))]
+        let real = p.canonicalize();
+        // a path that does not resolve is missing, which the view says
+        if let Ok(r) = real {
+            p = r;
+        }
+    }
+    let (root, file) = if p.is_file() && p.starts_with(cwd) {
+        (cwd.to_path_buf(), Some(p.clone()))
+    } else if p.is_file() {
+        let dir = p.parent().unwrap_or(cwd).to_path_buf();
+        (dir, Some(p.clone()))
+    } else if p.is_dir() {
+        (p.clone(), None)
+    } else {
+        (cwd.to_path_buf(), None)
+    };
+    (p, root, file)
+}
+
 /// Runs the UI; returns the arguments that resume the session (empty when there is none) so they can be shown after exit.
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -4744,18 +4864,14 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         App::new()
     } else if let Some(n) = eng {
         let mut args = args;
-        if !emodel.is_empty() && !args.iter().any(|x| x == "-m" || x == "--model") {
-            args.extend(["-m".to_string(), emodel]);
-        }
+        saved_model(&mut args, emodel, /* claude = */ false);
         let mut e = engine::by_name(&n, args)
             .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
         e.set_env(envdir.into_iter().collect());
         App::with_engine(e)?
     } else {
         let mut args = args;
-        if !emodel.is_empty() && !args.iter().any(|x| x == "--model") {
-            args.extend(["--model".to_string(), emodel]);
-        }
+        saved_model(&mut args, emodel, /* claude = */ true);
         App::live(args)?
     };
     // a terminal that has no opacity keeps quiet about it unless the user asks for one
@@ -5194,9 +5310,47 @@ fn pkey(e: &Event) -> Option<Option<char>> {
 /// Session id for the exit message, also when noname is ended by a signal.
 static SID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// The line that says how to resume with `args`, such as `-r ID`. A Claude session is named as one
+/// when another engine is the saved default `pick`, which would otherwise get its id.
+fn resume_line(args: &str, pick: Option<String>) -> String {
+    let other = pick.is_some_and(|k| !k.starts_with("claude\t"));
+    // another engine's id already carries its name
+    let args = match args.strip_prefix("-r ") {
+        Some(id) if other && !id.contains(':') => format!("-r claude:{id}"),
+        _ => args.to_string(),
+    };
+    format!("resume this session:  noname {args}")
+}
+
+/// Set while another program has the terminal: it may leave its own modes on.
+static HANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when a signal ends noname, so the main loop does not take the terminal back.
+static DYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns off what a program that ran in the terminal turned on, when noname ends before it could.
+fn take_back() {
+    if let Err(e) = disable_raw_mode() {
+        warn(format_args!("noname: could not leave raw mode: {e}"));
+    }
+    // focus reports and keyboard flags, as tty::relay turns them off after Claude Code
+    if let Err(e) = execute!(
+        io::stdout(),
+        ratatui::crossterm::style::Print("\x1b[?1004l\x1b[<u"),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        ratatui::crossterm::event::DisableBracketedPaste,
+        ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        ratatui::crossterm::cursor::Show
+    ) {
+        warn(format_args!("noname: could not reset the terminal: {e}"));
+    }
+}
+
 /// Signal handler (ctrl+c as a real SIGINT, SIGTERM, terminal closed): restore the
 /// terminal first, otherwise mouse tracking stays on and the shell fills with mouse codes.
 fn bye() {
+    DYING.store(true, std::sync::atomic::Ordering::SeqCst);
     // the children go first and on their own thread: giving back a terminal that was just closed
     // can block in the write, and the two second exit timer would end noname before they are killed
     let k = std::thread::spawn(claude::killall);
@@ -5204,11 +5358,18 @@ fn bye() {
     let o = io::stdout();
     let _g = o.lock();
     restore_logged();
+    if HANDED.load(std::sync::atomic::Ordering::SeqCst) {
+        take_back();
+    }
     sys::opacity_back();
     if let Ok(s) = SID.lock()
         && !s.is_empty()
     {
-        let _ = writeln!(io::stdout(), "resume this session:  noname {s}");
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            resume_line(&s, engine::reg::default_pick())
+        );
     }
     if k.join().is_err() {
         warn(format_args!("noname: stopping the engines panicked"));
@@ -5838,6 +5999,28 @@ fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Adds the saved default model `emodel` to `args`, unless they already name a model. The other
+/// engines only know `--model NAME`, so `--model=NAME` is split for them.
+fn saved_model(args: &mut Vec<String>, emodel: String, claude: bool) {
+    if !claude {
+        *args = std::mem::take(args)
+            .into_iter()
+            .flat_map(|x| match x.strip_prefix("--model=") {
+                Some(m) => vec!["--model".to_string(), m.to_string()],
+                None => vec![x],
+            })
+            .collect();
+    }
+    let (flag, names): (_, &[&str]) = if claude {
+        ("--model", &["--model"])
+    } else {
+        ("-m", &["-m", "--model"])
+    };
+    if !emodel.is_empty() && claude::fval(args, names).is_none() {
+        args.extend([flag.to_string(), emodel]);
+    }
+}
+
 /// Splits a `-r` value that names its engine, as `codex:ID` or `acp:gemini:ID`.
 fn resumed_engine(v: &str) -> Option<(String, String)> {
     let (e, id) = v.rsplit_once(':')?;
@@ -5968,7 +6151,13 @@ fn edited(
 fn handoff<R>(f: impl FnOnce() -> R) -> R {
     sys::hold_int(/* on = */ true);
     restore_logged();
+    HANDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let r = f();
+    // the signal handler killed the program and gives the terminal back; it ends the process
+    while DYING.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::park();
+    }
+    HANDED.store(false, std::sync::atomic::Ordering::SeqCst);
     // a Ctrl+C pressed in the child belongs to the child, not to noname
     let _ = sys::ctrlc();
     let _ = enable_raw_mode();
@@ -6285,6 +6474,17 @@ mod ctrlc_tests {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn left_steps_the_updates_row_and_the_env_variable_keeps_the_saved_choice() {
+        let mut a = App::new();
+        a.nback(Setting::Updates);
+        assert!(a.toast.take().is_some_and(|t| t.0.starts_with("updates")));
+        a.stepupd(/* up = */ true, /* held = */ true);
+        assert!(a.toast.is_some_and(|t| t.0.contains("NONAME_NO_UPDATE")));
+        assert_eq!(upd::Track::Stable.prev(), upd::Track::Off);
+        assert_eq!(upd::Track::Nightly.prev(), upd::Track::Stable);
+    }
 
     #[test]
     fn menu_rows_keep_their_order_and_labels() {
@@ -7017,6 +7217,128 @@ mod key_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn the_move_folder_can_be_set_on_another_engine() {
+        let mut a = App::with_engine(engine::by_name("codex", vec![]).unwrap()).unwrap();
+        // without a folder nothing is saved, so other tests keep their setting
+        a.cmd("clear-folder");
+        assert!(matches!(a.bs.last(), Some(B::Err(m)) if m.starts_with("move folder not changed")));
+        assert!(a.cmds().iter().any(|c| c.0 == "clear-folder"));
+    }
+
+    #[test]
+    fn the_resume_line_names_claude_when_another_engine_is_the_default() {
+        let line = |args, pick: Option<&str>| {
+            let mut a: Vec<String> = resume_line(args, pick.map(String::from))
+                .split_whitespace()
+                .skip(4)
+                .map(String::from)
+                .collect();
+            let shown = a.join(" ");
+            (shown, engine_pick(&mut a).0)
+        };
+        let codex = Some("codex\t");
+        assert_eq!(line("-r abc", codex), ("-r claude:abc".into(), None));
+        assert_eq!(line("-r abc", None).0, "-r abc");
+        assert_eq!(line("-r abc", Some("claude\topus")).0, "-r abc");
+        assert_eq!(line("-r codex:abc", codex).0, "-r codex:abc");
+    }
+
+    #[test]
+    fn only_the_first_message_names_the_project_and_off_stays_off() {
+        // the current folder names no project here, the messages do
+        std::fs::create_dir_all(sys::cfgdir()).unwrap();
+        let (name, _) = proj::learn("Quince");
+        let mut a = App::new();
+        a.bs.clear();
+        let mut say = |s: &str| {
+            a.busy = false;
+            a.inp = s.into();
+            a.submit();
+            std::mem::take(&mut a.proj)
+        };
+        assert_eq!(say("hello there"), "");
+        assert_eq!(say("now about Quince"), "");
+        let mut a = App::new();
+        a.bs.clear();
+        a.inp = "/project off".into();
+        a.submit();
+        a.inp = "about Quince".into();
+        a.submit();
+        assert_eq!(a.proj, "");
+        let mut a = App::new();
+        a.bs.clear();
+        a.inp = "about Quince".into();
+        a.submit();
+        assert_eq!(a.proj, name);
+    }
+
+    #[test]
+    fn noname_code_roots_a_file_outside_the_folder_at_its_own() {
+        let s = crate::scratch::Scratch::new("solo");
+        std::fs::create_dir_all(s.join("cwd/sub")).unwrap();
+        std::fs::create_dir_all(s.join("other")).unwrap();
+        std::fs::write(s.join("other/x.rs"), "fn x() {}\n").unwrap();
+        std::fs::write(s.join("cwd/a.rs"), "fn a() {}\n").unwrap();
+        let cwd = s.join("cwd").canonicalize().unwrap();
+        let (_, root, file) = solo_at(&cwd, Some("../other/x.rs"));
+        assert_eq!(
+            root.canonicalize().unwrap(),
+            s.join("other").canonicalize().unwrap()
+        );
+        assert!(file.is_some_and(|f| f.ends_with("x.rs")));
+        let (_, root, file) = solo_at(&cwd, Some("sub/../a.rs"));
+        assert_eq!(root, cwd);
+        assert!(file.is_some_and(|f| f.ends_with("a.rs")));
+    }
+
+    #[test]
+    fn a_continued_engine_chat_gets_its_project_back() {
+        let codex = |args: &[&str]| {
+            let args = args.iter().map(|x| x.to_string()).collect();
+            App::with_engine(engine::by_name("codex", args).unwrap()).unwrap()
+        };
+        let go = |a: &mut App, id: &str| {
+            a.feed(serde_json::json!({"type": "thread.started", "thread_id": id}));
+        };
+        let mut a = codex(&[]);
+        a.setproj("cont-saved");
+        go(&mut a, "cont-thread");
+        // the first message of the continued chat finds no project, or another one by the folder
+        for found in ["", "cont-folder"] {
+            let mut a = codex(&["-c"]);
+            a.proj = found.to_string();
+            go(&mut a, "cont-thread");
+            assert_eq!(a.proj, "cont-saved", "found {found:?}");
+            assert_eq!(
+                proj::of_session("cont-thread").as_deref(),
+                Some("cont-saved")
+            );
+        }
+        // one the user set by hand counts more than the saved one
+        let mut a = codex(&["-c"]);
+        a.projcmd("conthand");
+        let name = a.proj.clone();
+        go(&mut a, "cont-thread");
+        assert_eq!(a.proj, name);
+        assert_eq!(proj::of_session("cont-thread"), Some(name));
+    }
+
+    #[test]
+    fn a_model_given_with_an_equals_sign_beats_the_saved_one() {
+        let run = |a: &[&str], claude| {
+            let mut a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+            saved_model(&mut a, "saved".into(), claude);
+            a.join(" ")
+        };
+        assert_eq!(run(&["--model=mine"], true), "--model=mine");
+        assert_eq!(run(&["--model", "mine"], true), "--model mine");
+        assert_eq!(run(&["-c"], true), "-c --model saved");
+        assert_eq!(run(&["--model=mine"], false), "--model mine");
+        assert_eq!(run(&["-m", "mine"], false), "-m mine");
+        assert_eq!(run(&[], false), "-m saved");
+    }
 
     #[test]
     fn true_colours_map_to_the_256_palette() {

@@ -149,6 +149,7 @@ noname --version          # print the version
 | Option | What it does |
 |---|---|
 | `--version`, `-V` | Prints `noname VERSION (LABEL)` and exits. It has to be the first argument. |
+| `--help`, `-h` | Prints these options and exits. It has to be the first argument. |
 | `code [PATH]` | Opens only the code editor. `PATH` can be a folder, which becomes the root, or a file, which opens. Without `PATH` the root is the current folder. See [editor.md](editor.md). |
 | `NAME` | When the first word names an environment, noname starts in it. Same as `--env NAME`. |
 | `--env NAME`, `--env=NAME` | Starts in environment `NAME`: the folder `envs/NAME` in the config folder, which must hold a `.claude` folder. Its skills in `.claude/skills` come along. Names use letters, digits, `-` and `_`. An environment called `code` needs `--env code`. Without this option, noname uses the `NONAME_ENV` environment variable if it is set. See [config.md](config.md). |
