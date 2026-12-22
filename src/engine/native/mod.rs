@@ -61,6 +61,8 @@ pub(crate) struct Native {
     fixed: bool,
     /// The agent profile in use.
     agent: Option<Agent>,
+    /// Folder with the session files.
+    dir: PathBuf,
 }
 
 /// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
@@ -414,7 +416,7 @@ impl Turn {
                     "**native:** no provider `{}`. Built in: {}. Add one as a file in {}",
                     p.name,
                     prov::names().join(", "),
-                    prov::dir()
+                    crate::engine::reg::dir()
                 )));
                 break;
             }
@@ -590,6 +592,7 @@ impl Native {
             always: Arc::new(Mutex::new(HashSet::new())),
             pend: Arc::new(Mutex::new(vec![])),
             skills: vec![],
+            dir: sdir(),
         };
         if let Some(a) = agent_name {
             n.use_agent(&a);
@@ -678,8 +681,8 @@ impl Native {
         if self.sid.is_empty() {
             return;
         }
-        let d = sdir();
-        if let Err(e) = std::fs::create_dir_all(&d) {
+        let d = &self.dir;
+        if let Err(e) = std::fs::create_dir_all(d) {
             self.note(Ev::Sys(format!("session not saved: {e}")));
             return;
         }
@@ -740,6 +743,14 @@ impl Native {
     }
 }
 
+impl Drop for Native {
+    fn drop(&mut self) {
+        if self.ctl.is_some() {
+            self.halt();
+        }
+    }
+}
+
 impl Engine for Native {
     fn name(&self) -> &str {
         "native"
@@ -763,6 +774,8 @@ impl Engine for Native {
             Value::Array(parts)
         };
         self.hist.push(json!({"role": "user", "content": content}));
+        // the resume hint names this session from now on, so it has to exist
+        self.save();
         let (tx, rx) = channel();
         let (atx, arx) = channel();
         let ctl = Ctl::new(self.hist.clone(), atx);
@@ -824,7 +837,7 @@ impl Engine for Native {
     }
 
     fn resume(&mut self, id: &str) {
-        match load(&sdir().join(format!("{id}.jsonl"))) {
+        match load(&self.dir.join(format!("{id}.jsonl"))) {
             Some((_, model, msgs)) => self.open(id, model, msgs),
             None => self.note(Ev::Sys(format!("no native session {id}"))),
         }
@@ -1147,7 +1160,33 @@ mod tests {
             skills: vec![],
             fixed: true,
             agent: None,
+            dir: PathBuf::new(),
         }
+    }
+
+    #[test]
+    fn a_session_can_be_resumed_when_noname_quits_during_its_first_turn() {
+        let d = crate::scratch::Scratch::new("quitturn");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = "no-such-provider/m".into();
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        n.send(&p).unwrap();
+        let f = d.join(format!("{}.jsonl", n.session().unwrap()));
+        assert_eq!(load(&f).unwrap().2.len(), 1);
+        if let Some(c) = &n.ctl
+            && let Ok(mut h) = c.hist.lock()
+        {
+            h.push(json!({"role": "assistant", "content": "half"}));
+        }
+        drop(n);
+        assert_eq!(load(&f).unwrap().2.len(), 2);
     }
 
     #[test]

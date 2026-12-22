@@ -154,20 +154,35 @@ pub(crate) fn get(name: &str) -> Option<Prov> {
     builtin(name)
 }
 
-/// Every provider name, built-in and from the `providers/` folder, sorted.
+/// Every provider name, built-in, from the engine files that describe an API and from the older
+/// `providers/` folder, sorted.
 pub(crate) fn names() -> Vec<String> {
+    names_in(&crate::engine::reg::dir(), &dir())
+}
+
+fn names_in(engines: &str, old: &str) -> Vec<String> {
+    let files = |d: &str| -> Vec<(String, std::path::PathBuf)> {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.path())))
+            .filter(|(n, _)| !n.starts_with('.'))
+            .collect()
+    };
+    let api = |(n, p): &(String, std::path::PathBuf)| {
+        std::fs::read_to_string(p).is_ok_and(|src| {
+            matches!(
+                crate::engine::reg::parse(n, &src),
+                Some(crate::engine::reg::Kind::Api(_))
+            )
+        })
+    };
     let mut v: Vec<String> = BUILTIN.iter().map(|b| b.0.to_string()).collect();
-    if let Ok(rd) = std::fs::read_dir(dir()) {
-        for e in rd.flatten() {
-            if let Some(n) = e.file_name().to_str()
-                && !n.starts_with('.')
-                && !v.iter().any(|x| x == n)
-            {
-                v.push(n.to_string());
-            }
-        }
-    }
+    v.extend(files(engines).into_iter().filter(api).map(|(n, _)| n));
+    v.extend(files(old).into_iter().map(|(n, _)| n));
     v.sort();
+    v.dedup();
     v
 }
 
@@ -322,6 +337,27 @@ mod tests {
             None,
         );
         assert_eq!((q.api, q.key.as_str()), (Api::Anthropic, "env:CORP"));
+    }
+
+    #[test]
+    fn engine_files_with_a_url_are_providers_too() {
+        let d = crate::scratch::Scratch::new("provnames");
+        let (e, o) = (d.join("engines"), d.join("providers"));
+        for (f, t) in [
+            (e.join("corp"), "url = https://x.test/v1"),
+            (e.join("mine"), "acp = my-agent --acp"),
+            (e.join("groq"), "model = m"),
+            (o.join("old"), "url = https://y.test/v1"),
+        ] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, t).unwrap();
+        }
+        let v = names_in(&e.to_string_lossy(), &o.to_string_lossy());
+        let has = |n: &str| v.iter().filter(|x| *x == n).count();
+        assert_eq!(
+            (has("corp"), has("old"), has("groq"), has("mine")),
+            (1, 1, 1, 0)
+        );
     }
 
     #[test]

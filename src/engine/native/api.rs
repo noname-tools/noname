@@ -23,6 +23,8 @@ pub(crate) struct Step {
     pub(crate) text: String,
     pub(crate) think: String,
     pub(crate) calls: Vec<Ask>,
+    /// The index the provider gave each of `calls`, for OpenAI's format.
+    slots: Vec<Option<u64>>,
     pub(crate) tok: u64,
     /// An error the provider sent instead of an answer.
     pub(crate) err: Option<String>,
@@ -203,16 +205,35 @@ impl Step {
         }
         let d = &v["choices"][0]["delta"];
         for c in d["tool_calls"].as_array().into_iter().flatten() {
-            let i = c["index"].as_u64().unwrap_or(self.calls.len() as u64) as usize;
-            while self.calls.len() <= i {
+            let set = |v: &Value| v.as_str().filter(|x| !x.is_empty()).map(String::from);
+            let (i, id, name) = (
+                c["index"].as_u64(),
+                set(&c["id"]),
+                set(&c["function"]["name"]),
+            );
+            let known = match i {
+                Some(_) => self.slots.iter().rposition(|x| *x == i),
+                None => None,
+            };
+            // some servers give every parallel call index 0: a new id with a name starts a new
+            // call, while an id that changes without a name belongs to the call already there
+            let known = known.filter(|&k| {
+                id.is_none()
+                    || name.is_none()
+                    || self.calls[k].id.is_empty()
+                    || id.as_ref() == Some(&self.calls[k].id)
+            });
+            let k = known.unwrap_or_else(|| {
                 self.calls.push(Ask::default());
+                self.slots.push(i);
+                self.calls.len() - 1
+            });
+            let a = &mut self.calls[k];
+            if let Some(id) = id.filter(|_| a.id.is_empty()) {
+                a.id = id;
             }
-            let a = &mut self.calls[i];
-            if let Some(id) = c["id"].as_str() {
-                a.id = id.into();
-            }
-            if let Some(n) = c["function"]["name"].as_str() {
-                a.name.push_str(n);
+            if let Some(n) = name {
+                a.name.push_str(&n);
             }
             if let Some(x) = c["function"]["arguments"].as_str() {
                 a.args.push_str(x);
@@ -359,6 +380,32 @@ mod tests {
         assert_eq!(
             s.message()["tool_calls"][0]["function"]["arguments"],
             r#"{"path":"a"}"#
+        );
+    }
+
+    #[test]
+    fn parallel_calls_that_share_an_index_stay_apart() {
+        let mut s = Step::default();
+        for l in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\":\"1\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"read","arguments":"{\"pa"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"chunk-2","function":{"arguments":"th\":\"2\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c","function":{"name":"glob","arguments":"{}"}}]}}]}"#,
+        ] {
+            s.line(Api::Openai, l);
+        }
+        let v: Vec<_> = s
+            .calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.args.as_str()))
+            .collect();
+        assert_eq!(
+            v,
+            [
+                ("a", "read", r#"{"path":"1"}"#),
+                ("b", "read", r#"{"path":"2"}"#),
+                ("c", "glob", "{}")
+            ]
         );
     }
 
