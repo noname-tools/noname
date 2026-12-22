@@ -111,11 +111,22 @@ fn word_fwd(b: &Buf, mut p: Pos) -> Pos {
     p
 }
 
-/// End of the current or next word (`e`).
-fn word_end(b: &Buf, mut p: Pos) -> Pos {
-    if let Some(n) = next(b, p) {
-        p = n;
+/// Where an operator over `n` words ends (`dw`): like `w`, but the last word does not take its line end along.
+fn word_span(b: &Buf, mut p: Pos, n: usize) -> Pos {
+    for _ in 1..n {
+        p = word_fwd(b, p);
     }
+    let q = word_fwd(b, p);
+    if q.0 == p.0 { q } else { (p.0, b.len(p.0)) }
+}
+
+/// End of the current or next word (`e`).
+fn word_end(b: &Buf, p: Pos) -> Pos {
+    word_last(b, next(b, p).unwrap_or(p))
+}
+
+/// Last character of the word at `p`, or of the next one when `p` is on a blank.
+fn word_last(b: &Buf, mut p: Pos) -> Pos {
     while cls(b, p) == 0 {
         match next(b, p) {
             Some(n) => p = n,
@@ -545,8 +556,17 @@ impl Vim {
             return Act::Done;
         }
         self.op = None;
-        let m = if op == 'c' && ch == 'w' { 'e' } else { ch };
-        let Some((q, line, incl)) = Vim::motion(b, m, n, b.cur) else {
+        if ch == 'w' {
+            // `cw` on a word leaves the blanks after it, and it can end on the character it starts on.
+            let keep = op == 'c' && cls(b, b.cur) != 0;
+            let q = if keep {
+                (1..n).fold(word_last(b, b.cur), |q, _| word_end(b, q))
+            } else {
+                word_span(b, b.cur, n)
+            };
+            return self.apply(b, op, b.cur, q, /* line = */ false, keep);
+        }
+        let Some((q, line, incl)) = Vim::motion(b, ch, n, b.cur) else {
             return Act::Done;
         };
         let q = if ch == 'G' && explicit {
@@ -570,6 +590,9 @@ impl Vim {
             z
         };
         if a == z {
+            if op == 'c' {
+                self.mode = Mode::Insert;
+            }
             return Act::Done;
         }
         let t = b.get(a, z);
@@ -831,6 +854,40 @@ mod tests {
         assert_eq!(b.l, ["    abc def"]);
         keys(&mut v, &mut b, "<<");
         assert_eq!(b.l, ["abc def"]);
+    }
+
+    /// Lines left after typing `ks` in normal mode; `\r` stands for enter.
+    fn after(t: &str, ks: &str) -> Vec<String> {
+        let (_s, mut b) = buf(t);
+        let mut v = Vim::new();
+        for k in ks.split_inclusive('\r') {
+            keys(&mut v, &mut b, k.trim_end_matches('\r'));
+            if k.ends_with('\r') {
+                v.key(&mut b, &Ke::new(K::Enter, M::NONE), 20);
+            }
+        }
+        b.l
+    }
+
+    #[test]
+    fn changing_a_word_stays_on_that_word() {
+        assert_eq!(after("a bb cc\n", "cwX"), ["X bb cc"]);
+        assert_eq!(after("foo bar\n", "llcwX"), ["foX bar"]);
+        assert_eq!(after("a bb cc\n", "2cwX"), ["X cc"]);
+        assert_eq!(after("a  bb\n", "lcwX"), ["aXbb"]);
+        assert_eq!(after("\nfoo\n", "cwX"), ["X", "foo"]);
+    }
+
+    #[test]
+    fn operators_over_words_stay_on_the_last_line() {
+        assert_eq!(after("foo\nbar\n", "dw"), ["", "bar"]);
+        assert_eq!(after("foo\n  bar\n", "dw"), ["", "  bar"]);
+        assert_eq!(after("a b\nc d\ne\n", "d4w"), ["", "e"]);
+        assert_eq!(after("a b\nc d\ne\n", "d3w"), ["d", "e"]);
+        assert_eq!(after("foo\nbar\n", ">w"), ["    foo", "bar"]);
+        let (_s, mut b) = buf("foo\nbar\n");
+        keys(&mut Vim::new(), &mut b, "w");
+        assert_eq!(b.cur, (1, 0));
     }
 
     #[test]
