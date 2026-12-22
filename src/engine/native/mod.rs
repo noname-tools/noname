@@ -834,15 +834,15 @@ impl Engine for Native {
         (!self.sid.is_empty()).then(|| self.sid.clone())
     }
 
-    fn rewind(&mut self, back: usize, _kept: &str) -> Result<(), String> {
+    fn rewind(&mut self, back: usize, _kept: &str) -> Result<Option<crate::engine::Cut>, String> {
         self.stop();
         if back == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let cut = cut(&self.hist, back)?;
         self.hist.truncate(cut);
         self.save();
-        Ok(())
+        Ok(None)
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {

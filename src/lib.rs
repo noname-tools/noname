@@ -26,6 +26,14 @@ mod voice;
 
 /// One entry of the model list: value, display name, description and effort levels.
 pub type ModelEntry = (String, String, String, Vec<String>);
+/// A rewind running in the background: user message, option, session before it, and the id of the cut session.
+type Rwq = (
+    usize,
+    usize,
+    Option<String>,
+    std::sync::mpsc::Receiver<Result<Option<String>, String>>,
+);
+
 /// One rewind choice as shown in the rewind picker.
 pub type RewindItem = (String, String, String);
 
@@ -677,6 +685,8 @@ pub struct App {
     pub wk: Option<()>,
     /// Rewind picker: selected user message and the chosen option (0 code and conversation, 1 conversation, 2 code), if open.
     pub rw: Option<(usize, Option<usize>)>,
+    /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
+    rwq: Option<Rwq>,
     /// Suggested next prompt, shown as ghost text in an empty input box.
     pub sug: Option<String>,
     /// Highlighted row of the `/` command menu or the `@` file menu.
@@ -1057,6 +1067,7 @@ impl App {
             ms: 0,
             rs: None,
             rsq: None,
+            rwq: None,
             rq: String::new(),
             bp: None,
             tp: None,
@@ -1234,6 +1245,7 @@ impl App {
         self.frpoll();
         self.clpoll();
         self.rspoll();
+        self.rwpoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {
@@ -1461,6 +1473,10 @@ impl App {
     /// Sends the input box: a background name, a `/` command or a prompt for the current engine.
     pub fn submit(&mut self) {
         if self.inp.trim().is_empty() {
+            return;
+        }
+        if self.rwq.is_some() {
+            self.toast("still rewinding, one moment");
             return;
         }
         let d = if self.hi.is_some() {
@@ -3083,17 +3099,52 @@ impl App {
             .filter(|b| matches!(b, B::U(..)))
             .count();
         let kept = kept_text(&self.bs[..i.min(self.bs.len())]);
-        let r = self.en.as_mut().map(|e| {
-            if mode == 2 {
-                Err(format!("{} cannot rewind files", e.name()))
-            } else {
-                e.rewind(back, &kept)
+        let was = self.en.as_ref().and_then(|e| e.session());
+        let r = match &mut self.en {
+            Some(e) if mode == 2 => Err(format!("{} cannot rewind files", e.name())),
+            Some(e) => e.rewind(back, &kept),
+            None => Ok(None),
+        };
+        match r {
+            Err(m) => self.toast(format!("rewind failed: {m}")),
+            Ok(None) => self.rwcut(i, mode),
+            Ok(Some(cut)) => {
+                // the engine stopped its turn, and nothing is sent until the session is cut
+                self.busy = false;
+                self.rwq = Some((i, mode, was, job(cut)));
+                self.toast("rewinding...");
             }
-        });
-        if let Some(Err(m)) = r {
-            self.toast(format!("rewind failed: {m}"));
-            return;
         }
+    }
+
+    /// Cuts the chat once the engine has cut its session in the background.
+    fn rwpoll(&mut self) {
+        let Some((i, mode, was, r)) = &self.rwq else {
+            return;
+        };
+        let got = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("it broke off".to_string()),
+            Ok(x) => x,
+        };
+        let (i, mode) = (*i, *mode);
+        // another session took over in the meantime, and it is not the one that was cut
+        let same = self.en.as_ref().and_then(|e| e.session()) == *was;
+        self.rwq = None;
+        match got {
+            _ if !same => {}
+            Ok(sid) => {
+                if let Some(e) = &mut self.en {
+                    e.rewound(sid);
+                }
+                self.rwcut(i, mode);
+            }
+            Err(m) => self.toast(format!("rewind failed: {m}")),
+        }
+    }
+
+    /// Drops the chat from user message `i` on and puts its text back into the input.
+    fn rwcut(&mut self, i: usize, mode: usize) {
         if mode != 2 {
             if let Some(B::U(t, _)) = self.bs.get(i) {
                 self.inp = t.clone();

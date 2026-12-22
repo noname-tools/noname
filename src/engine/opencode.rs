@@ -88,7 +88,7 @@ impl Proto for Opencode {
             .collect()
     }
 
-    fn rewind(&mut self, sid: &str, back: usize) -> Result<Option<String>, String> {
+    fn rewind(sid: &str, back: usize) -> Result<Option<String>, String> {
         let r = api(&[
             "GET",
             &format!(
@@ -146,10 +146,10 @@ impl Proto for Opencode {
         true
     }
 
-    fn sessions(&self, cwd: &str) -> Result<Vec<super::Sess>, String> {
+    fn sessions(cwd: &str) -> Result<Vec<super::Sess>, String> {
         let mut cmd = Command::new(crate::sys::bin("opencode"));
         cmd.args(["session", "list", "--format", "json", "-n", "1000"]);
-        // the resume picker waits for it, so a hanging opencode must not freeze the screen
+        // the resume picker waits for it, so a hanging opencode must not keep it empty forever
         let (ok, o, e) = output(cmd, "opencode session list", Duration::from_secs(10))?;
         if !ok {
             return Err(format!("opencode session list failed: {}", one(&e, 160)));
