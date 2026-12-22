@@ -56,7 +56,7 @@ impl Proto for Opencode {
             }
             "tool_use" => tool(p).into_iter().collect(),
             "step_finish" => {
-                self.tok += step_tokens(&p["tokens"]);
+                self.tok = self.tok.saturating_add(step_tokens(&p["tokens"]));
                 vec![]
             }
             "error" => {
@@ -201,11 +201,16 @@ fn step_tokens(t: &Value) -> u64 {
     match t["total"].as_u64() {
         Some(v) => v,
         None => {
-            n("input")
-                + n("output")
-                + n("reasoning")
-                + t["cache"]["read"].as_u64().unwrap_or(0)
-                + t["cache"]["write"].as_u64().unwrap_or(0)
+            let c = |k: &str| t["cache"][k].as_u64().unwrap_or(0);
+            [
+                n("input"),
+                n("output"),
+                n("reasoning"),
+                c("read"),
+                c("write"),
+            ]
+            .into_iter()
+            .fold(0, u64::saturating_add)
         }
     }
 }

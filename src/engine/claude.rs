@@ -2218,7 +2218,9 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                 },
                 Ev::Cost {
                     secs: e["duration_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0,
-                    tok: n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens"),
+                    tok: n("input_tokens")
+                        .saturating_add(n("cache_creation_input_tokens"))
+                        .saturating_add(n("output_tokens")),
                     cached: n("cache_read_input_tokens"),
                     usd,
                 },
@@ -5805,6 +5807,14 @@ mod queue_tests {
             .iter()
             .map(|i| l.uid.get(i).cloned().unwrap_or_default())
             .collect()
+    }
+
+    #[test]
+    fn huge_numbers_from_claude_do_not_crash() {
+        let (mut a, _child) = fake();
+        a.t = 10;
+        a.ev(json!({"type": "system", "subtype": "api_retry", "retry_delay_ms": u64::MAX}));
+        a.ev(json!({"type": "result", "subtype": "success", "usage": {"input_tokens": u64::MAX, "output_tokens": 2, "cache_read_input_tokens": u64::MAX}}));
     }
 
     #[test]

@@ -451,7 +451,7 @@ impl Turn {
     }
 
     fn run(self) {
-        let mut tok = 0;
+        let mut tok = 0u64;
         for n in 0.. {
             if self.stopped() {
                 break;
@@ -535,7 +535,7 @@ impl Turn {
                 )));
                 break;
             }
-            tok += st.tok;
+            tok = tok.saturating_add(st.tok);
             self.finish(&st);
             if st.calls.is_empty() {
                 if let Some(l) = st.cut {

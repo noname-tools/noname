@@ -295,13 +295,15 @@ impl Step {
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
                 let u = &v["message"]["usage"];
-                self.tok += u["input_tokens"].as_u64().unwrap_or(0)
-                    + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                let new = n("input_tokens").saturating_add(n("cache_read_input_tokens"));
+                self.tok = self.tok.saturating_add(new);
                 None
             }
             "message_delta" => {
                 self.cut = limit(&v["delta"]["stop_reason"]).or(self.cut);
-                self.tok += v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                let out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                self.tok = self.tok.saturating_add(out);
                 None
             }
             "content_block_start" => {
@@ -493,6 +495,18 @@ mod tests {
         assert_eq!((s.text.as_str(), s.tok), ("Ok", 15));
         assert_eq!(s.calls[0].name, "bash");
         assert_eq!(s.calls[0].args, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn huge_token_counts_do_not_crash() {
+        let mut s = Step::default();
+        let max = u64::MAX;
+        s.line(Api::Anthropic, &format!(r#"data: {{"type":"message_start","message":{{"usage":{{"input_tokens":{max},"cache_read_input_tokens":2}}}}}}"#));
+        s.line(
+            Api::Anthropic,
+            r#"data: {"type":"message_delta","usage":{"output_tokens":5}}"#,
+        );
+        assert_eq!(s.tok, max);
     }
 
     #[test]
