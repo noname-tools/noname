@@ -3,6 +3,11 @@
 use crate::*;
 use unicode_width::UnicodeWidthStr;
 
+thread_local! {
+    /// The body lines from..to that hold the command of the open permission question.
+    pub(crate) static ASKED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(crate) fn hid(a: &App, i: usize, b: &B) -> bool {
     match b {
         B::Th(s) => s.trim().is_empty() && a.streaming() != Some(i),
@@ -167,6 +172,7 @@ pub(crate) fn gline(a: &App, ix: &[usize], w: usize) -> Vec<Line<'static>> {
 
 pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
     LK.with(|l| l.borrow_mut().clear());
+    ASKED.set((0, 0));
     let m = mdt();
     let mut v: Vec<Line<'static>> = vec![];
     let mut pk = 0u8;
@@ -568,12 +574,12 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                         Line::from(x)
                     };
                     v.push(row(vec![]));
-                    let cs: Vec<char> = askline(&k.cmd).chars().collect();
-                    for ch in cs.chunks(iw.saturating_sub(4).max(8)).take(12) {
-                        v.push(row(vec![Span::styled(
-                            ch.iter().collect::<String>(),
-                            st(WH()).bold(),
-                        )]));
+                    let from = v.len();
+                    for l in chop(&askline(&k.cmd), iw.saturating_sub(4).max(8)) {
+                        v.push(row(vec![Span::styled(l, st(WH()).bold())]));
+                    }
+                    if a.ask == Some(i) {
+                        ASKED.set((from, v.len()));
                     }
                     v.push(row(vec![]));
                     v.push(row(vec![

@@ -87,6 +87,8 @@ Before the agent does something that changes your machine, like editing a file o
 | `n` | deny |
 | `a` | always allow: allow it and don't ask again for this kind of action |
 
+The box always holds the whole text. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
+
 These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
 
 ### Permission modes

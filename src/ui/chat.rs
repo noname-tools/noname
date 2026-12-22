@@ -68,6 +68,7 @@ impl V1 {
                 g.col(g.top + g.bh - 1, 1),
             );
         }
+        draw_unseen(f, g, &seen);
         if g.mid {
             draw_logo_behind(f, g);
         }
@@ -83,6 +84,27 @@ impl V1 {
             self.sf = tg;
         }
         self.sf.round() as usize
+    }
+}
+
+/// Says on the free rows around the conversation how much of an open permission question is
+/// scrolled out of view, because its keys work all the same.
+fn draw_unseen(f: &mut Frame, g: &Geo, seen: &Seen) {
+    let (from, to) = ASKED.get();
+    let above = seen.s0.clamp(from, to) - from;
+    let below = to - (seen.s0 + seen.n).clamp(from, to);
+    for (n, y, arrow, key) in [
+        (above, g.top - 1, "↑", "page up"),
+        (below, g.top + g.bh, "↓", "page down"),
+    ] {
+        if n > 0 {
+            let s = if n == 1 { "" } else { "s" };
+            let t = format!("{arrow} {n} more line{s} of this request  ·  {key}");
+            f.render_widget(
+                Paragraph::new(Line::from(vec![pad(2), Span::styled(t, st(PK()).bold())])),
+                g.col(y, 1),
+            );
+        }
     }
 }
 
@@ -138,6 +160,88 @@ fn mark_hits(buf: &mut Buffer, a: &App, g: &Geo, seen: &Seen) {
                     c.fg = PE();
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn view() -> V1 {
+        V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+        }
+    }
+
+    /// Draws `a` once every animation has ended and returns the rows of the screen.
+    fn screen(v: &mut V1, a: &mut App, w: u16, h: u16) -> Vec<String> {
+        a.t += 1000;
+        let mut t = Terminal::new(TestBackend::new(w, h)).expect("the test backend cannot fail");
+        t.draw(|f| v.draw(f, a))
+            .expect("the test backend cannot fail");
+        let b = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| b[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn asking(cmd: &str) -> App {
+        let mut a = App::new();
+        a.bs = vec![B::Ask(noname::Ask {
+            cmd: cmd.into(),
+            ans: None,
+        })];
+        a.ask = Some(0);
+        a
+    }
+
+    #[test]
+    fn a_long_request_says_what_is_out_of_view_and_scrolls_to_all_of_it() {
+        let words: Vec<String> = (100..500).map(|i| format!("word{i}")).collect();
+        let mut a = asking(&words.join("_"));
+        let mut v = view();
+        let s = screen(&mut v, &mut a, 80, 24).concat();
+        assert!(s.contains("word499") && s.contains("[y] allow"), "{s}");
+        assert!(!s.contains("word100"), "{s}");
+        assert!(s.contains("more lines of this request  ·  page up"), "{s}");
+        assert!(!s.contains("page down"), "{s}");
+        a.scr = a.smax.get();
+        let s = screen(&mut v, &mut a, 80, 24).concat();
+        assert!(s.contains("| word100"), "{s}");
+        assert!(
+            s.contains("more lines of this request  ·  page down"),
+            "{s}"
+        );
+        assert!(!s.contains("page up"), "{s}");
+        a.scr = 0;
+        let s = screen(&mut v, &mut a, 80, 80).concat();
+        assert!(s.contains("word100") && s.contains("word499"), "{s}");
+        assert!(!s.contains("of this request"), "{s}");
+    }
+
+    #[test]
+    fn the_request_box_holds_the_whole_text() {
+        let cmd = format!("echo {}; END", "a ".repeat(2000));
+        let text: String = body(&asking(&cmd), 80)
+            .iter()
+            .filter_map(|l| Some(l.spans.get(2)?.content.to_string()))
+            .collect();
+        assert!(text.contains(&cmd), "{text}");
+    }
+
+    #[test]
+    fn wide_characters_stay_inside_the_request_box() {
+        for w in [24, 40, 64, 120] {
+            let mut a = asking(&format!("echo {} ; END", "界".repeat(60)));
+            let s = screen(&mut view(), &mut a, w, 50).concat();
+            let s = s.replace([' ', '|'], "");
+            assert_eq!(s.matches('界').count(), 60, "{w}: {s}");
+            assert!(s.contains(";END"), "{w}: {s}");
         }
     }
 }
