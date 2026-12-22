@@ -1085,6 +1085,7 @@ impl Code {
                 let t = self.clip.clone();
                 vim::paste(b, &t, after);
             }
+            vim::Act::Over(top, end) => vim::over(b, &self.clip, top, end),
         }
         self.comp = None;
         self.follow();
@@ -2641,6 +2642,30 @@ mod tests {
         }
         assert_eq!(press(&mut c, K::Enter, M::NONE), Out::Quit);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\nthree\ntwo\n");
+    }
+
+    /// A view of `t` after `ks` typed with vim keys on.
+    fn vim_view(t: &str, ks: &str) -> (crate::scratch::Scratch, Code) {
+        let (s, mut c) = view(t);
+        press(&mut c, K::F(2), M::NONE);
+        for ch in ks.chars() {
+            press(&mut c, K::Char(ch), M::NONE);
+        }
+        (s, c)
+    }
+
+    #[test]
+    fn pasting_over_whole_lines_keeps_their_place() {
+        for (ks, want) in [
+            ("yyGVp", &["one", "two", "one"][..]),
+            ("yyjVp", &["one", "one", "three"]),
+            ("yyjVjp", &["one", "one"]),
+            ("yyVGp", &["one"]),
+            ("ylGVp", &["one", "two", "o"]),
+        ] {
+            let (_s, c) = vim_view("one\ntwo\nthree\n", ks);
+            assert_eq!(c.tabs[0].l, want, "{ks}");
+        }
     }
 
     #[test]

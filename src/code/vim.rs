@@ -33,6 +33,8 @@ pub enum Act {
     Yank(String),
     /// Put the clipboard after (`p`) or before (`P`) the cursor.
     Paste(bool),
+    /// Put the clipboard in place of these lines, first and last (`p` in visual line mode).
+    Over(usize, usize),
 }
 
 /// Vim state: mode, pending count, operator and prefix.
@@ -714,6 +716,10 @@ impl Vim {
                     b, op, anc, b.cur, /* line = */ false, /* incl = */ true,
                 )
             }
+            'p' | 'P' if self.mode == Mode::Line => {
+                self.leave_visual(b);
+                Act::Over(anc.0.min(b.cur.0), anc.0.max(b.cur.0))
+            }
             'p' | 'P' => {
                 let (a, z) = if anc <= b.cur {
                     (anc, b.cur)
@@ -723,12 +729,7 @@ impl Vim {
                 let z = next(b, z)
                     .filter(|x| x.0 == z.0)
                     .unwrap_or((z.0, b.len(z.0)));
-                let line = self.mode == Mode::Line;
                 self.leave_visual(b);
-                if line {
-                    drop_lines(b, a.0, z.0);
-                    return Act::Paste(false);
-                }
                 b.splice(a, z, "");
                 b.goto(a);
                 Act::Paste(false)
@@ -764,6 +765,16 @@ pub fn paste(b: &mut Buf, t: &str, after: bool) {
     b.splice((y, x), (y, x), t);
     let e = b.cur;
     b.goto(prev(b, e).unwrap_or(e));
+}
+
+/// Puts `t` in place of lines `a..=z`.
+pub fn over(b: &mut Buf, t: &str, a: usize, z: usize) {
+    if t.is_empty() {
+        return;
+    }
+    let e = b.len(z);
+    b.splice((a, 0), (z, e), t.strip_suffix('\n').unwrap_or(t));
+    b.goto((a, indent(b, a)));
 }
 
 #[cfg(test)]
