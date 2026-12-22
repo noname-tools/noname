@@ -337,31 +337,46 @@ impl Rec {
     }
 
     /// Stops and transcribes the recording with `m` in the background.
-    #[cfg_attr(windows, allow(unused_mut))]
-    pub(crate) fn finish(mut self, m: &'static Model) -> Receiver<Result<String, String>> {
+    pub(crate) fn finish(self, m: &'static Model) -> Receiver<Result<String, String>> {
         let w = wav();
+        // SIGINT lets the recorder write the WAV header before it exits
         #[cfg(unix)]
-        {
-            // SIGINT lets the recorder write the WAV header before it exits
-            // SAFETY: kill only sends a signal to the pid of our own child, which is not reaped yet.
-            unsafe { libc::kill(self.ch.id() as i32, libc::SIGINT) };
-            let _ = self.ch.wait();
-            crate::engine::claude::untrack_pid(self.ch.id() as i32);
-        }
+        // SAFETY: kill only sends a signal to the pid of our own child, which is not reaped yet.
+        unsafe {
+            libc::kill(self.ch.id() as i32, libc::SIGINT)
+        };
         #[cfg(windows)]
         {
             mci("stop nnrec");
             mci(&format!("save nnrec \"{}\"", w.display()));
             mci("close nnrec");
         }
+        // MCI devices belong to the thread that opened them
+        #[cfg(windows)]
         std::mem::drop(self);
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            #[cfg(unix)]
+            self.reap();
             let r = run(m, &w);
             rm(&w);
             let _ = tx.send(r);
         });
         rx
+    }
+}
+
+#[cfg(unix)]
+impl Rec {
+    /// Waits for the recorder to end after SIGINT. One that stays is killed by `drop`.
+    fn reap(mut self) {
+        for _ in 0..250 {
+            if !matches!(self.ch.try_wait(), Ok(None)) {
+                crate::engine::claude::untrack_pid(self.ch.id() as i32);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
@@ -557,6 +572,23 @@ impl crate::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_does_not_wait_for_a_slow_recorder() {
+        let ch = Command::new("sh")
+            .args(["-c", "trap '' INT; exec sleep 3"])
+            .spawn()
+            .unwrap();
+        let r = Rec {
+            t: Instant::now(),
+            ch,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let t = Instant::now();
+        drop(r.finish(&MODELS[0]));
+        assert!(t.elapsed().as_millis() < 2000, "{:?}", t.elapsed());
+    }
 
     #[test]
     fn cleans_transcripts() {

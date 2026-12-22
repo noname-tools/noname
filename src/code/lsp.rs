@@ -4,12 +4,13 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
 
 use super::buf::Pos;
+use crate::sys::Pipe;
 
 /// Severity of a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,7 +159,7 @@ pub fn charcol(s: &str, u: usize) -> usize {
 /// A running language server.
 pub struct Lsp {
     child: Child,
-    inp: ChildStdin,
+    inp: Pipe,
     rx: Receiver<Value>,
     id: i64,
     reqs: HashMap<i64, Req>,
@@ -283,6 +284,7 @@ impl Lsp {
         let inp = child
             .stdin
             .take()
+            .map(Pipe::new)
             .ok_or_else(|| std::io::Error::other("no stdin"))?;
         let out = child
             .stdout
@@ -481,7 +483,15 @@ impl Lsp {
                 ev.push(e);
             }
         }
-        if let Ok(Some(s)) = self.child.try_wait() {
+        if self.inp.stuck() {
+            // reaped at once, so that `dead` says so in the same tick
+            if let Err(e) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
+                ev.push(Event::Note(format!("language server: {e}")));
+            }
+            ev.push(Event::Note(
+                "language server stopped: it does not read any more".into(),
+            ));
+        } else if let Ok(Some(s)) = self.child.try_wait() {
             let why = self.err.lock().map(|g| g.clone()).unwrap_or_default();
             let why = if why.is_empty() { s.to_string() } else { why };
             ev.push(Event::Note(format!("language server stopped: {why}")));
@@ -616,8 +626,6 @@ impl Lsp {
 
 impl Drop for Lsp {
     fn drop(&mut self) {
-        // lint-allow(drop-call-result): the server is killed right after, so a failed goodbye changes nothing
-        let _ = self.write(&json!({"jsonrpc": "2.0", "id": 0, "method": "shutdown"}));
         let _ = self.child.kill();
         crate::engine::claude::untrack_pid(i32::try_from(self.child.id()).unwrap_or(0));
     }
@@ -692,7 +700,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .expect("the program is there");
-        let inp = child.stdin.take().expect("its input is piped");
+        let inp = Pipe::new(child.stdin.take().expect("its input is piped"));
         let l = Lsp {
             child,
             inp,
@@ -758,6 +766,32 @@ mod tests {
                 msg: "bad thing".into()
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_does_not_read_holds_nothing_up() {
+        let t = std::time::Instant::now();
+        let mut l = Lsp::start(&["sleep", "60"], Path::new("/")).unwrap();
+        l.ready = true;
+        let text = vec!["x".repeat(1 << 20)];
+        l.sync(Path::new("/x.rs"), "rust", &text).unwrap();
+        l.sync(Path::new("/x.rs"), "rust", &text).unwrap();
+        assert!(!l.dead());
+        drop(l);
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_stuck_server_is_ended_and_said_so() {
+        let (mut l, _tx, _x) = fake("x");
+        l.inp = Pipe::hung();
+        let ev = l.poll();
+        assert!(
+            matches!(&ev[..], [Event::Note(m)] if m.contains("does not read")),
+            "{ev:?}"
+        );
+        assert!(l.dead());
     }
 
     #[test]

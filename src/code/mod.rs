@@ -10,7 +10,7 @@ pub mod vim;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -19,6 +19,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 
 use crate::pal::{BASE, CY, FA, FG, GR, L2, LI, MU, PE, RD, WH};
+use crate::sys::Queue;
 use crate::{K, Ke, M, st};
 use buf::{Buf, Pos, col};
 use diff::Mark;
@@ -102,6 +103,7 @@ pub struct Code {
     msg: Option<(String, Instant)>,
     clip: String,
     files: Option<Vec<String>>,
+    frx: Option<Receiver<Vec<String>>>,
     git: HashMap<PathBuf, Git>,
     grx: Option<Receiver<Snap>>,
     branch: Option<String>,
@@ -129,7 +131,17 @@ pub struct Code {
     solo: bool,
     view: (usize, usize),
     hits: Hits,
-    hc: std::cell::RefCell<HashMap<PathBuf, (u64, Vec<Carry>)>>,
+    hc: std::cell::RefCell<HashMap<PathBuf, Vec<Carry>>>,
+    /// Writes the saved tabs, so that their fsync never holds up the window.
+    disk: Queue,
+    /// Why one of those writes failed.
+    errs: (Sender<std::io::Error>, Receiver<std::io::Error>),
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        self.disk.wait(Duration::from_secs(2));
+    }
 }
 
 /// Clears `r` and draws a framed panel titled `t`; returns the area inside the frame.
@@ -172,6 +184,7 @@ impl Code {
             msg: None,
             clip: String::new(),
             files: None,
+            frx: None,
             git: HashMap::new(),
             grx: None,
             branch: None,
@@ -200,6 +213,8 @@ impl Code {
             view: (1, 1),
             hits: Hits::default(),
             hc: std::cell::RefCell::new(HashMap::new()),
+            disk: Queue::new(),
+            errs: channel(),
         }
     }
 
@@ -277,6 +292,22 @@ impl Code {
                 *sel = 0;
             }
             self.srx = None;
+        }
+        if let Some(rx) = &self.frx
+            && let Ok(v) = rx.try_recv()
+        {
+            self.frx = None;
+            self.files = Some(v);
+            if matches!(self.prompt, Some(Prompt::Open { .. })) {
+                self.requery();
+            }
+        }
+        if self.tree.poll() {
+            // the selection may have moved, so the tree scrolls to it again
+            self.tsel = None;
+        }
+        if let Ok(e) = self.errs.1.try_recv() {
+            self.say(format!("tabs not saved: {e}"));
         }
         if self.grx.is_none() && self.gt.is_none_or(|t| t.elapsed() >= GPOLL) {
             self.gt = Some(Instant::now());
@@ -420,32 +451,14 @@ impl Code {
         }
         self.last = s;
         let f = self.sf.clone();
-        let old = match std::fs::read_to_string(&f) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                self.say(format!("tabs not saved: {e}"));
-                return;
+        let root = self.tree.root.to_string_lossy().into_owned();
+        let tx = self.errs.0.clone();
+        self.disk.run(move || {
+            if let Err(e) = write_state(&f, &root, &snap) {
+                // nobody receives once the view is gone, and then there is no status line either
+                let _ = tx.send(e);
             }
-        };
-        let mut all: serde_json::Value = serde_json::from_str(&old)
-            .ok()
-            .filter(serde_json::Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}));
-        all["vim"] = snap["vim"].clone();
-        if !all["roots"].is_object() {
-            all["roots"] = serde_json::json!({});
-        }
-        all["roots"][self.tree.root.to_string_lossy().as_ref()] = snap["view"].clone();
-        let dir = Path::new(&f)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let res =
-            crate::sys::private_dir(&dir).and_then(|()| crate::sys::save(&f, all.to_string()));
-        if let Err(e) = res {
-            self.say(format!("tabs not saved: {e}"));
-        }
+        });
     }
 
     /// Tells the view the size of the screen it gets, so scrolling keeps the cursor visible.
@@ -926,9 +939,10 @@ impl Code {
             return;
         }
         if let Some(Prompt::Open { q, hits, sel }) = &mut self.prompt {
-            let fs = self
-                .files
-                .get_or_insert_with(|| tree::files(&self.tree.root));
+            let Some(fs) = &self.files else {
+                hits.clear();
+                return;
+            };
             let mut v: Vec<(i64, &String)> = fs
                 .iter()
                 .filter_map(|f| tree::score(f, q).map(|s| (s, f)))
@@ -1026,7 +1040,8 @@ impl Code {
                     sel: 0,
                 });
                 self.files = None;
-                self.requery();
+                let root = self.tree.root.clone();
+                self.frx = Some(crate::job(move || tree::files(&root)));
             }
             K::Char('f') if ct && !self.tabs.is_empty() => {
                 self.prompt = Some(Prompt::Find(self.last_q.clone()));
@@ -1280,6 +1295,12 @@ impl Code {
                         (*sel + 1) % n
                     };
                 }
+                return;
+            }
+            // the file to open is not known yet
+            K::Enter
+                if matches!(self.prompt, Some(Prompt::Open { .. })) && self.files.is_none() =>
+            {
                 return;
             }
             K::Enter => {
@@ -1565,13 +1586,13 @@ impl Code {
         if b.dirty { format!("{n} ●") } else { n }
     }
 
-    fn carries(&self, b: &Buf, upto: usize) -> Vec<Carry> {
-        let mut hc = self.hc.borrow_mut();
-        let (rev, v) = hc.entry(b.path.clone()).or_default();
-        if *rev != b.rev {
-            *rev = b.rev;
-            v.clear();
-        }
+    /// How each line up to `upto` starts. Only the lines from the first changed one on are read again.
+    fn carries(&self, b: &Buf, upto: usize) -> std::cell::RefMut<'_, Vec<Carry>> {
+        let mut hc = std::cell::RefMut::map(self.hc.borrow_mut(), |h| {
+            h.entry(b.path.clone()).or_default()
+        });
+        let v = &mut *hc;
+        v.truncate(b.low.replace(usize::MAX).saturating_add(1));
         while v.len() <= upto.min(b.l.len()) {
             let i = v.len();
             let c = if i == 0 {
@@ -1581,7 +1602,7 @@ impl Code {
             };
             v.push(c);
         }
-        v[..=upto.min(b.l.len())].to_vec()
+        hc
     }
 
     /// Draws the view over the whole frame; `chat` is a short state of the chat behind it. Returns where the text cursor goes, if it is shown.
@@ -1679,7 +1700,11 @@ impl Code {
                 b.set_stringn(
                     r.x + 1,
                     r.y,
-                    "no matching files",
+                    if self.files.is_none() {
+                        "reading files..."
+                    } else {
+                        "no matching files"
+                    },
                     usize::from(r.width),
                     st(FA()),
                 );
@@ -1762,6 +1787,10 @@ impl Code {
         t.top = t.top.min(t.rows.len().saturating_sub(h));
         let open: Vec<&PathBuf> = self.tabs.iter().map(|b| &b.path).collect();
         let b = f.buffer_mut();
+        if t.rows.is_empty() && t.loading() {
+            let w = usize::from(r.width.saturating_sub(1));
+            b.set_stringn(r.x, r.y, " reading files...", w, st(FA()));
+        }
         for (i, row) in self
             .tree
             .rows
@@ -2254,6 +2283,29 @@ impl Code {
     }
 }
 
+/// Puts the view `snap` of the folder `root` into the file `f`, which keeps those of other folders.
+fn write_state(f: &str, root: &str, snap: &serde_json::Value) -> std::io::Result<()> {
+    let old = match std::fs::read_to_string(f) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut all: serde_json::Value = serde_json::from_str(&old)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    all["vim"] = snap["vim"].clone();
+    if !all["roots"].is_object() {
+        all["roots"] = serde_json::json!({});
+    }
+    all["roots"][root] = snap["view"].clone();
+    let dir = Path::new(f)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    crate::sys::private_dir(&dir).and_then(|()| crate::sys::save(f, all.to_string()))
+}
+
 /// File that keeps the open tabs of each folder and whether vim keys are on.
 fn state_file() -> String {
     crate::sys::cfgfile("code.json")
@@ -2531,9 +2583,73 @@ mod tests {
         for ch in "eng".chars() {
             press(&mut c, K::Char(ch), M::NONE);
         }
+        let t0 = Instant::now();
+        while c.frx.is_some() && t0.elapsed() < Duration::from_secs(30) {
+            c.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         press(&mut c, K::Enter, M::NONE);
         assert_eq!(c.tabs.len(), 1);
         assert!(c.tabs[0].path.ends_with("src/engine.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_open_does_not_wait_for_git() {
+        let s = crate::scratch::Scratch::new("code-slow-git");
+        std::fs::write(s.join("engine.rs"), "x").unwrap();
+        let run = |c: &str, a: &[&str]| {
+            let o = std::process::Command::new(c)
+                .args(a)
+                .current_dir(s.path())
+                .output();
+            assert!(o.unwrap().status.success(), "{c} {a:?}");
+        };
+        run("git", &["init", "-q"]);
+        std::fs::create_dir_all(s.join(".git/info")).unwrap();
+        // git waits here until somebody writes: a listing that takes 1.5 s
+        let x = s.join(".git/info/exclude");
+        if x.exists() {
+            std::fs::remove_file(&x).unwrap();
+        }
+        run("mkfifo", &[&x.to_string_lossy()]);
+        let w = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(std::fs::File::options().write(true).open(&x).unwrap());
+            std::fs::remove_file(&x).unwrap();
+        });
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        c.ls = false;
+        let t0 = Instant::now();
+        press(&mut c, K::Char('p'), M::CONTROL);
+        press(&mut c, K::Char('e'), M::NONE);
+        press(&mut c, K::Enter, M::NONE);
+        let took = t0.elapsed();
+        assert!(matches!(c.prompt, Some(Prompt::Open { .. })));
+        w.join().unwrap();
+        let hit = |c: &Code| matches!(&c.prompt, Some(Prompt::Open { hits, .. }) if hits.iter().any(|h| h == "engine.rs"));
+        let t0 = Instant::now();
+        while !hit(&c) && t0.elapsed() < Duration::from_secs(30) {
+            c.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hit(&c), "the file never shows up");
+        assert!(took < Duration::from_millis(1000), "the keys took {took:?}");
+    }
+
+    #[test]
+    fn typing_at_the_end_of_a_long_file_keeps_the_colouring() {
+        let (_s, mut c) = view(&"let a = 1; // note\n".repeat(100));
+        c.tabs[0].lang = hl::Lang::of(Path::new("a.rs"));
+        drop(c.carries(&c.tabs[0], 100));
+        // a mark that survives only while the lines above the edit are not read again
+        c.hc.borrow_mut().get_mut(&c.tabs[0].path).unwrap()[10] = Carry::Block;
+        press(&mut c, K::End, M::CONTROL);
+        press(&mut c, K::Char('a'), M::NONE);
+        assert_eq!(c.carries(&c.tabs[0], 100)[10], Carry::Block);
+        c.tabs[0].goto((0, 0));
+        press(&mut c, K::Char('a'), M::NONE);
+        assert_eq!(c.carries(&c.tabs[0], 100)[10], Carry::None);
     }
 
     #[test]
@@ -2739,6 +2855,7 @@ mod tests {
         c.tabs[0].goto((2, 1));
         press(&mut c, K::F(2), M::NONE);
         c.persist();
+        c.disk.wait(Duration::from_secs(30));
         let mut d = Code::new(s.path(), /* solo = */ false);
         d.sf = sf;
         d.restore();
