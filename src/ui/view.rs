@@ -342,7 +342,11 @@ fn beside(a: &App, w: usize) -> Vec<Line<'static>> {
             Span::styled("btw  ", st(L2()).bold()),
             Span::styled(b.q.clone(), st(MU())),
         ]));
-        for l in md(&b.a, w - 9, &mdt()) {
+        let m = Md {
+            live: !b.done(),
+            ..mdt()
+        };
+        for l in md(&b.a, w - 9, &m) {
             let mut sp = vec![pad(7)];
             sp.extend(l.spans);
             v.push(Line::from(sp));

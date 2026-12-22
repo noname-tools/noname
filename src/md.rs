@@ -30,6 +30,8 @@ pub struct Md {
     pub fpre: &'static str,
     /// Style of the code block prefix and of table cells after the first column.
     pub fps: Style,
+    /// The text is still coming in, so a `**` on its last line that has no end yet is bold.
+    pub live: bool,
 }
 
 /// A markdown link `[label](target)` that starts at cs[i]: (label, target, index after it).
@@ -91,16 +93,44 @@ pub fn link_target(label: &str) -> Option<String> {
     LINKS.lock().ok()?.get(&lkey(label)).cloned()
 }
 
-fn inl(s: &str, base: Style, m: &Md) -> Vec<(String, Style)> {
+/// Where the bold text that the `**` at cs[i] opens ends: the index of the closing `**`, or the
+/// end of the line when it is `live`. As in CommonMark the stars have to touch the text they
+/// enclose, so `**kwargs` keeps them. A power like `2**10` opens nothing either.
+fn bold_end(cs: &[char], i: usize, live: bool) -> Option<usize> {
+    let space = |c: Option<&char>| c.is_none_or(|c| c.is_whitespace());
+    let punct = |c: Option<&char>| c.is_some_and(char::is_ascii_punctuation);
+    let word = |c: Option<&char>| c.is_some_and(char::is_ascii_alphanumeric);
+    let touches = |inner: Option<&char>, outer: Option<&char>| {
+        !space(inner) && (!punct(inner) || space(outer) || punct(outer))
+    };
+    let (inner, outer) = (cs.get(i + 2), cs[..i].last());
+    if !touches(inner, outer) || (word(inner) && word(outer)) {
+        return None;
+    }
+    let mut code = false;
+    for k in i + 3..cs.len() {
+        if cs[k - 1] == '`' {
+            code = !code;
+        }
+        if !code && cs[k..].starts_with(&['*', '*']) && touches(cs.get(k - 1), cs.get(k + 2)) {
+            return Some(k);
+        }
+    }
+    live.then_some(cs.len())
+}
+
+fn inl(s: &str, base: Style, m: &Md, live: bool) -> Vec<(String, Style)> {
     let mut v = vec![];
     let mut cur = String::new();
-    let (mut code, mut bold) = (false, false);
+    let mut code = false;
+    // where the open bold text ends
+    let mut bold: Option<usize> = None;
     let cs: Vec<char> = s.chars().collect();
     let mut i = 0;
-    let sty = |c: bool, b: bool| {
+    let sty = |c: bool, b: Option<usize>| {
         if c {
             m.c
-        } else if b {
+        } else if b.is_some() {
             m.b
         } else {
             base
@@ -123,11 +153,18 @@ fn inl(s: &str, base: Style, m: &Md) -> Vec<(String, Style)> {
             i = e;
             continue;
         }
-        if !code && cs[i] == '*' && i + 1 < cs.len() && cs[i + 1] == '*' {
-            v.push((std::mem::take(&mut cur), sty(code, bold)));
-            bold = !bold;
-            i += 2;
-            continue;
+        if !code && cs[i..].starts_with(&['*', '*']) {
+            let next = match bold {
+                Some(e) if i >= e => Some(None),
+                Some(_) => None,
+                None => bold_end(&cs, i, live).map(Some),
+            };
+            if let Some(b) = next {
+                v.push((std::mem::take(&mut cur), sty(code, bold)));
+                bold = b;
+                i += 2;
+                continue;
+            }
         }
         cur.push(cs[i]);
         i += 1;
@@ -290,6 +327,7 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
                             m.fps
                         },
                         m,
+                        /* live = */ false,
                     )
                 })
                 .collect()
@@ -473,7 +511,8 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
     let mut o = vec![];
     let mut inf = false;
     let mut tb: Vec<&str> = vec![];
-    for raw in s.lines() {
+    let mut it = s.lines().peekable();
+    while let Some(raw) = it.next() {
         if !inf && raw.trim_start().starts_with('|') {
             tb.push(raw);
             continue;
@@ -501,7 +540,8 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
         }
         let pw = pre.width();
         let ind = " ".repeat(pw);
-        for (i, l) in wsegs(&inl(body, m.t, m), w.saturating_sub(pw))
+        let live = m.live && it.peek().is_none();
+        for (i, l) in wsegs(&inl(body, m.t, m, live), w.saturating_sub(pw))
             .into_iter()
             .enumerate()
         {
@@ -555,7 +595,29 @@ mod tests {
             bs: s,
             fpre: "  | ",
             fps: s,
+            live: false,
         }
+    }
+
+    /// The text of `s` with every bold part in `<>`.
+    fn bolds(s: &str, live: bool) -> String {
+        let m = Md {
+            b: Style::new().bold(),
+            live,
+            ..mdt()
+        };
+        md(s, 80, &m)
+            .iter()
+            .flat_map(|l| &l.spans)
+            .map(|x| {
+                if x.style == m.b {
+                    format!("<{}>", x.content)
+                } else {
+                    x.content.to_string()
+                }
+            })
+            .collect::<String>()
+            .replace("><", "")
     }
 
     fn text(l: &Line) -> String {
@@ -601,6 +663,40 @@ mod tests {
             .map(|l| l.iter().map(|x| x.content.as_ref()).collect())
             .collect();
         assert_eq!(t, ["aaaa bbbb", "cccc"]);
+    }
+
+    #[test]
+    fn only_stars_around_a_text_make_it_bold() {
+        for s in [
+            "2**10 is 1024, pass **kwargs on",
+            "x**2 + y**2",
+            "f(**a), g(**b)",
+            "a ** b ** c",
+            "**not closed",
+            "`**a**`",
+        ] {
+            assert_eq!(bolds(s, false), s.replace('`', ""));
+        }
+        for (s, want) in [
+            ("a **b c** d", "a <b c> d"),
+            ("**a**, (**b**)", "<a>, (<b>)"),
+            ("**Note:** x **\"q\"**", "<Note:> x <\"q\">"),
+            ("**PR**s", "<PR>s"),
+            (
+                "\u{91cd}**\u{70b9}\u{ff1a}**\u{5185}",
+                "\u{91cd}<\u{70b9}\u{ff1a}>\u{5185}",
+            ),
+            ("**a `**` b**", "<a >**< b>"),
+            ("- **a** b", "- <a> b"),
+        ] {
+            assert_eq!(bolds(s, false), want);
+        }
+    }
+
+    #[test]
+    fn bold_text_that_is_still_coming_in_shows_without_stars() {
+        assert_eq!(bolds("**a** and **b c", true), "<a> and <b c>");
+        assert_eq!(bolds("**a\n2**10", true), "**a2**10");
     }
 
     #[test]

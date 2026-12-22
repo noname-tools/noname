@@ -174,6 +174,10 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
     LK.with(|l| l.borrow_mut().clear());
     ASKED.set((0, 0));
     let m = mdt();
+    let live = Md {
+        live: true,
+        ..mdt()
+    };
     let mut v: Vec<Line<'static>> = vec![];
     let mut pk = 0u8;
     let mut tl0 = 0usize;
@@ -279,12 +283,13 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
             }
             B::T(s) => {
-                for l in md(s, w - 2, &m) {
+                let on = a.streaming() == Some(i);
+                for l in md(s, w - 2, if on { &live } else { &m }) {
                     let mut sp = vec![pad(2)];
                     sp.extend(l.spans);
                     v.push(Line::from(sp));
                 }
-                if a.streaming() == Some(i) {
+                if on {
                     tail_nz(&mut v, a, i as u64);
                 }
             }
