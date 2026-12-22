@@ -32,7 +32,7 @@ impl Proto for Agy {
         build(r)
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, _fresh: bool) {
         *self = Agy::default();
     }
 
