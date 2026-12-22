@@ -3,7 +3,7 @@
         "A mutex is a locking mechanism that ensures only one thread or process can access a shared resource at a time. Any other thread that tries to acquire it must wait until the current holder releases it.\n\n- It prevents race conditions by serializing access to critical sections.\n- It is typically acquired before using the shared resource and released afterward.",
     ),
     Rc(
-        "1.3s  ·  8.1k new  ·  13.5k cached  ·  $0.00  ·  +69% week",
+        "1.3s  ·  8.1k new  ·  13.5k cached  ·  $0.00  ·  +65% week",
         1,
     ),
 ]

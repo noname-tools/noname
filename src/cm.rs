@@ -510,6 +510,8 @@ impl Run {
 }
 
 pub(crate) enum Se {
+    /// A turn started that noname did not ask for, like after a message from another session.
+    Begin,
     Ev(Value),
     /// A prompt arrived in the transcript: its uuid and text.
     Said(String, String),
@@ -549,6 +551,14 @@ pub(crate) struct Sess {
     bad: Option<Instant>,
     /// Whether the first message was interrupted before Claude Code was ready for input.
     cold: bool,
+    /// Messages typed during a turn that the transcript does not have yet.
+    wait: Vec<String>,
+    /// Whether the prompt of the next turn came while the end of this one is still settling.
+    more: bool,
+    /// Since when a turn should run that Claude Code starts by itself, until its first answer.
+    next: Option<Instant>,
+    /// When the last turn was interrupted; what still gets written after that starts no turn.
+    cut: Option<Instant>,
 }
 
 fn tagged(s: &str, t: &str) -> Option<String> {
@@ -564,6 +574,82 @@ fn idle(sc: &str) -> bool {
             .lines()
             .any(|l| l.trim_start().starts_with('❯') && !l.contains(". "))
         && sc.contains("shift+tab")
+}
+
+/// The text on the screen `ps`.
+#[cfg(unix)]
+fn shown(ps: &std::sync::Mutex<vt100::Parser>) -> String {
+    ps.lock().map(|p| p.screen().contents()).unwrap_or_default()
+}
+
+/// Whether the prompt box on screen `sc` holds text: the `❯` line right below a border.
+fn typed(sc: &str) -> bool {
+    let v: Vec<&str> = sc
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    v.windows(2)
+        .rev()
+        .find_map(|w| w[1].strip_prefix('❯').filter(|_| w[0].starts_with('─')))
+        .is_some_and(|t| !t.trim().is_empty())
+}
+
+/// How the note starts that Claude Code writes when the user interrupts a turn.
+const CUT: &str = "[Request interrupted";
+
+/// Whether `t` is at least `HOLD` ago.
+fn over(t: Option<Instant>) -> Option<bool> {
+    t.map(|t| t.elapsed() >= HOLD)
+}
+
+/// Whether transcript line `v` belongs to a new turn when none runs: an answer, or a prompt. Claude Code
+/// writes its own notes in the user's name too; only those with an origin, like a message from another
+/// session or a finished background task, start a turn.
+fn starts(v: &Value) -> bool {
+    if v["isSidechain"] == true {
+        return false;
+    }
+    match v["type"].as_str() {
+        Some("assistant") => true,
+        Some("user") => {
+            let t = crate::engine::claude::rtext(&v["message"]);
+            let note = ["<command-", "<local-command-", "<bash-", CUT];
+            !t.is_empty()
+                && v["isCompactSummary"] != true
+                && (v["isMeta"] != true || v["origin"].is_object())
+                && !note.iter().any(|n| t.starts_with(n))
+        }
+        _ => false,
+    }
+}
+
+/// The permission dialog on screen `sc`: from the border above its question on. A dialog taller than
+/// the screen has no border left and gives all of it, with a note that its start is missing.
+fn question(sc: &str) -> String {
+    let v: Vec<&str> = sc
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let q = v
+        .iter()
+        .rposition(|l| l.contains("Do you want to"))
+        .unwrap_or(v.len());
+    let top = v[..q].iter().rposition(|l| {
+        let l = l.trim();
+        l.starts_with('╭') || (l.chars().count() > 20 && l.chars().all(|c| c == '─'))
+    });
+    match top {
+        // the dashed lines around the command only cost room
+        Some(i) => v[i + 1..]
+            .iter()
+            .filter(|l| !l.trim().chars().all(|c| c == '╌'))
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => format!("(the start does not fit the screen)\n{}", v.join("\n")),
+    }
 }
 
 /// Whether the prompt waits for input and no turn runs.
@@ -676,6 +762,10 @@ impl Sess {
             tok: 0,
             bad: None,
             cold: false,
+            wait: vec![],
+            more: false,
+            next: None,
+            cut: None,
         })
     }
 
@@ -685,6 +775,14 @@ impl Sess {
     }
 
     pub(crate) fn send(&mut self, t: &str, imgs: &[(&str, &[u8])]) {
+        if self.busy && self.pend.is_none() {
+            // Claude Code takes it in during the turn or runs it after the turn
+            self.wait.push(t.to_string());
+            // lint-allow(result-to-default): when the images cannot be saved the text is still sent
+            let fs = save(&self.dir, &mut self.nimg, imgs).unwrap_or_default();
+            self.typein(&fs, t, /* clear = */ false);
+            return;
+        }
         // lint-allow(drop-call-result): the stop file is usually absent, and a stale one is removed by poll
         let _ = std::fs::remove_file(&self.sig);
         self.sd = None;
@@ -693,6 +791,8 @@ impl Sess {
         self.t0 = Instant::now();
         self.us.clear();
         self.bad = None;
+        self.more = false;
+        self.next = None;
         self.sl = slash(t);
         // lint-allow(result-to-default): when the images cannot be saved the text is still sent
         let fs = save(&self.dir, &mut self.nimg, imgs).unwrap_or_default();
@@ -704,11 +804,13 @@ impl Sess {
         } else if std::mem::take(&mut self.cold) {
             self.pend = Some((fs, t.to_string()));
         } else {
-            self.typein(&fs, t);
+            self.typein(&fs, t, self.cut.is_some());
         }
     }
 
-    fn typein(&mut self, fs: &[PathBuf], t: &str) {
+    /// Types `t` and the images `fs` into Claude Code and sends them. With `clear` the prompt box is
+    /// emptied first: Claude Code puts an interrupted message back into it.
+    fn typein(&mut self, fs: &[PathBuf], t: &str, clear: bool) {
         let mut b = vec![];
         for f in fs {
             b.push(format!("\x1b[200~{}\x1b[201~", clean(&f.to_string_lossy())));
@@ -724,7 +826,16 @@ impl Sess {
             return;
         };
         let gap = if fs.is_empty() { 0 } else { 300 };
+        let ps = clear.then(|| std::sync::Arc::clone(&self.ps));
         std::thread::spawn(move || {
+            if let Some(ps) = ps {
+                std::thread::sleep(Duration::from_millis(300));
+                if typed(&shown(&ps)) {
+                    // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
+                    let _ = feed(&mut w, b"\x03");
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
             for p in b {
                 // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
                 let _ = feed(&mut w, p.as_bytes());
@@ -755,25 +866,43 @@ impl Sess {
         self.bad = None;
         self.busy = false;
         self.ask = false;
+        self.wait.clear();
+        self.more = false;
+        self.next = None;
+        self.cut = Some(Instant::now());
     }
 
     fn screen(&self) -> String {
-        self.ps
-            .lock()
-            .map(|p| p.screen().contents())
-            .unwrap_or_default()
+        shown(&self.ps)
     }
 
     fn end(&mut self, out: &mut Vec<Se>) {
         self.sd = None;
         self.sl = None;
         self.bad = None;
-        self.busy = false;
+        self.next = (self.more || !self.wait.is_empty()).then(Instant::now);
+        self.more = false;
+        self.busy = self.next.is_some();
+        self.act = false;
+        self.wait.clear();
         self.ask = false;
         self.turns += 1;
         let ms = self.t0.elapsed().as_millis() as u64;
         out.push(Se::Done(json!({"usage": sum(&self.us), "duration_ms": ms})));
         self.us.clear();
+        self.t0 = Instant::now();
+    }
+
+    /// Takes the messages that prompt `t` in the transcript holds off the waiting ones.
+    fn took(&mut self, t: &str) {
+        let t = crate::engine::claude::bare(t);
+        self.wait
+            .retain(|w| !t.contains(&crate::engine::claude::bare(w)));
+    }
+
+    /// The permission dialog on the screen, from its top border on, or the whole screen without one.
+    fn question(&self) -> String {
+        question(&self.screen())
     }
 
     fn tail(&self, n: usize) -> String {
@@ -808,15 +937,30 @@ impl Sess {
             let Ok(mut v) = serde_json::from_str::<Value>(&l) else {
                 continue;
             };
+            // a prompt after an answer is that of the next turn, one sent during a turn comes as an attachment
+            self.more |= self.busy && self.act && v["type"] == "user" && starts(&v);
+            let own = !self.busy && over(self.cut).unwrap_or(true) && starts(&v);
+            if own {
+                self.busy = true;
+                self.act = false;
+                self.sl = None;
+                self.us.clear();
+                self.t0 = Instant::now();
+                self.next = Some(self.t0);
+                out.push(Se::Begin);
+            }
             if v["isSidechain"] == true || v["isMeta"] == true {
                 continue;
             }
             if let Some((u, t)) = crate::engine::claude::queued(&v) {
+                self.took(&t);
                 out.push(Se::Said(u, t));
             }
             match v["type"].as_str().unwrap_or("") {
                 "assistant" => {
                     self.act = true;
+                    // the line that started the turn may be a late one of the turn before
+                    self.next = self.next.filter(|_| own);
                     let bad = v["isApiErrorMessage"] == true;
                     self.bad = bad.then(Instant::now);
                     let u = &v["message"]["usage"];
@@ -862,6 +1006,15 @@ impl Sess {
                         && let Some(u) = v["uuid"].as_str()
                     {
                         let t = crate::engine::claude::rtext(&v["message"]);
+                        if t.starts_with(CUT) {
+                            // an answer of no ends the turn, and Claude Code runs no stop hook for that
+                            if self.busy && over(self.cut).unwrap_or(true) {
+                                self.wait.clear();
+                                self.more = false;
+                                self.end(out);
+                            }
+                            continue;
+                        }
                         out.push(Se::Said(u.to_string(), t));
                     }
                 }
@@ -896,7 +1049,7 @@ impl Sess {
             if let Some((fs, t)) = self.pend.take() {
                 self.t0 = Instant::now();
                 self.sl = slash(&t);
-                self.typein(&fs, &t);
+                self.typein(&fs, &t, /* clear = */ false);
             }
             return out;
         }
@@ -919,7 +1072,10 @@ impl Sess {
             }
         }
         let sc = self.screen();
-        if self.busy && self.bad.is_some_and(|t| t.elapsed() >= HOLD) && quiet(&sc) {
+        let held = [self.bad, self.next]
+            .into_iter()
+            .any(|t| over(t) == Some(true));
+        if self.busy && held && quiet(&sc) {
             self.end(&mut out);
             return out;
         }
@@ -945,7 +1101,7 @@ impl Sess {
             ),
             Some(_) if held && !self.ask => {
                 self.ask = true;
-                out.push(Se::Ask(self.tail(14)));
+                out.push(Se::Ask(self.question()));
                 None
             }
             _ if crate::engine::claude::exited(&mut self.ch) => {
@@ -981,7 +1137,7 @@ impl Drop for Run {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1057,7 +1213,10 @@ mod tests {
 
     /// A session on a terminal of its own that shows `screen`, with `sleep` in place of Claude Code.
     #[cfg(unix)]
-    fn fake(pend: Option<(Vec<PathBuf>, String)>, screen: &str) -> (Sess, std::os::fd::OwnedFd) {
+    pub(crate) fn fake(
+        pend: Option<(Vec<PathBuf>, String)>,
+        screen: &str,
+    ) -> (Sess, std::os::fd::OwnedFd) {
         use std::os::fd::{FromRawFd, OwnedFd};
         let (mut m, mut s) = (0, 0);
         // SAFETY: both pointers are valid for the call, the others may be null
@@ -1106,6 +1265,10 @@ mod tests {
             tok: 7,
             bad: None,
             cold: false,
+            wait: vec![],
+            more: false,
+            next: None,
+            cut: None,
         };
         (x, s)
     }
@@ -1138,6 +1301,173 @@ mod tests {
         s.send("second", &[("image/png", b"x")]);
         let p = s.pend.as_ref().unwrap();
         assert_eq!((p.0.len(), p.1.as_str()), (2, "first\nsecond"));
+    }
+
+    /// Writes `v` to the end of the transcript of `s`.
+    #[cfg(unix)]
+    fn append(s: &Sess, v: &Value) {
+        use io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&s.tr)
+            .expect("the transcript opens");
+        writeln!(f, "{v}").expect("the transcript takes a line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_no_to_a_permission_ends_the_turn() {
+        let cut = json!({"type": "user", "uuid": "u", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}});
+        let (mut s, _tty) = fake(None, READY);
+        append(&s, &cut);
+        let mut evs = vec![];
+        s.read(&mut evs);
+        assert!(!s.busy && matches!(&evs[..], [Se::Done(_)]));
+        // the note of an interrupt can come after the next message is out
+        let (mut s, _tty) = fake(None, READY);
+        s.int();
+        s.send("go on", &[]);
+        append(&s, &cut);
+        s.read(&mut evs);
+        assert!(s.busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_message_keeps_the_session_busy_until_it_ran() {
+        let (mut s, _tty) = fake(None, READY);
+        s.send("then  this", &[]);
+        let mut evs = vec![];
+        s.end(&mut evs);
+        assert!(s.busy && s.next.is_some());
+        s.act = true;
+        s.next = None;
+        s.end(&mut evs);
+        assert!(!s.busy && matches!(&evs[..], [Se::Done(_), Se::Done(_)]));
+        // its prompt can be there before the end of the turn before it has settled
+        for (id, text) in [("u1", "first"), ("u2", "second")] {
+            s.busy = true;
+            append(
+                &s,
+                &json!({"type": "user", "uuid": id, "message": {"content": text}}),
+            );
+            s.read(&mut evs);
+            assert_eq!(s.more, id == "u2");
+            append(
+                &s,
+                &json!({"type": "assistant", "message": {"id": id, "content": []}}),
+            );
+            s.read(&mut evs);
+        }
+        s.end(&mut evs);
+        assert!(s.busy && s.next.is_some());
+        s.end(&mut evs);
+        assert!(!s.busy);
+        // taken in while the turn still ran, so its end is the end of both
+        s.busy = true;
+        s.send("and that", &[]);
+        s.took("and that");
+        s.end(&mut evs);
+        assert!(!s.busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_that_starts_by_itself_is_a_turn() {
+        let peer = json!({"type": "user", "uuid": "u", "isMeta": true, "origin": {"kind": "peer"}, "message": {"content": "<cross-session-message>hi"}});
+        let answer = json!({"type": "assistant", "message": {"id": "m", "usage": {"input_tokens": 1}, "content": [{"type": "text", "text": "ok"}]}});
+        for v in [&peer, &answer] {
+            let (mut s, _tty) = fake(None, "Working… (esc to interrupt)");
+            s.busy = false;
+            append(&s, v);
+            s.read(&mut vec![]);
+            assert!(s.busy, "{v}");
+        }
+        for v in [
+            json!({"type": "user", "uuid": "u", "isMeta": true, "message": {"content": "a caveat"}}),
+            json!({"type": "user", "uuid": "u", "message": {"content": "<command-name>/x</command-name>"}}),
+            json!({"type": "user", "uuid": "u", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}),
+        ] {
+            let (mut s, _tty) = fake(None, READY);
+            s.busy = false;
+            append(&s, &v);
+            s.read(&mut vec![]);
+            assert!(!s.busy, "{v}");
+        }
+        // what is still written after an interrupt starts nothing
+        let (mut s, _tty) = fake(None, READY);
+        s.int();
+        append(&s, &answer);
+        s.read(&mut vec![]);
+        assert!(!s.busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_queued_message_that_never_runs_does_not_hang() {
+        let (mut s, _tty) = fake(None, READY);
+        s.send("lost", &[]);
+        let mut evs = vec![];
+        s.end(&mut evs);
+        let t = Instant::now();
+        while s.busy && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(160));
+            evs.extend(s.poll());
+        }
+        assert!(!s.busy);
+    }
+
+    #[test]
+    fn text_in_the_prompt_box_is_seen() {
+        let r = "─".repeat(40);
+        let sc = |t: &str| format!("❯ said before\n● ok\n{r}\n❯ {t}\n{r}\n  shift+tab to cycle");
+        assert!(typed(&sc("put back")));
+        assert!(typed(&sc("two\n  lines")));
+        assert!(!typed(&sc("")));
+        assert!(!typed("❯ said before\n● ok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_message_does_not_go_along_with_the_next() {
+        use std::io::Read;
+        let r = "─".repeat(40);
+        let (mut s, tty) = fake(None, &format!("{r}\r\n❯ delete it\r\n{r}\r\n"));
+        // SAFETY: `t` is a zeroed plain struct and the descriptor is open for both calls
+        unsafe {
+            use std::os::fd::AsRawFd;
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0);
+            libc::cfmakeraw(&mut t);
+            assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &t), 0);
+        }
+        s.int();
+        s.send("hi", &[]);
+        let mut f = std::fs::File::from(tty);
+        let (mut got, mut b) = (vec![], [0; 64]);
+        while !got.ends_with(b"\r") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        assert_eq!(got, b"\x1b\x03\x1b[200~hi\x1b[201~\r");
+    }
+
+    #[test]
+    fn a_permission_dialog_is_shown_from_its_border_on() {
+        let line = "─".repeat(80);
+        let cmd: String = (0..30).map(|i| format!("  step {i}\n")).collect();
+        let sc = format!(
+            "● old answer\n{line}\n Bash command\n\n{cmd} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        );
+        let q = question(&sc);
+        assert!(q.starts_with(" Bash command\n  step 0\n"), "{q}");
+        assert!(q.ends_with("   2. No"), "{q}");
+        let q = question("  step 7\n Do you want to proceed?\n ❯ 1. Yes");
+        assert!(
+            q.starts_with("(the start does not fit the screen)\n  step 7"),
+            "{q}"
+        );
     }
 
     #[cfg(unix)]

@@ -87,7 +87,7 @@ Before the agent does something that changes your machine, like editing a file o
 | `n` | deny |
 | `a` | always allow: allow it and don't ask again for this kind of action |
 
-The box always holds the whole text. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
+On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
 
 These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
 
@@ -143,7 +143,7 @@ When you can pick several answers, they show as `[ ]` boxes. Tick the ones you w
 
 To give your own answer, move down to **other**, type your answer in the input and press `enter`. In a question with several answers, the ticked ones are sent along with your text.
 
-Like permission boxes, the panel ignores keys for a short moment after it appears.
+Like permission boxes, the panel ignores keys for a short moment after it appears. If a picker or menu is open at that time, it keeps the keys until you close it.
 
 ## Reading the chat
 

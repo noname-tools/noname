@@ -9,6 +9,9 @@
             ans: Some(
                 'y',
             ),
+            grant: [
+                "only this one, Claude has no rule for it",
+            ],
         },
     ),
     Ask(
@@ -17,6 +20,9 @@
             ans: Some(
                 'a',
             ),
+            grant: [
+                "mode accept edits  ·  for this session",
+            ],
         },
     ),
     Qa(
@@ -36,6 +42,9 @@
             ans: Some(
                 'n',
             ),
+            grant: [
+                "only this one, Claude has no rule for it",
+            ],
         },
     ),
     Ask(
@@ -44,6 +53,9 @@
             ans: Some(
                 'n',
             ),
+            grant: [
+                "only this one, Claude has no rule for it",
+            ],
         },
     ),
     Sys(

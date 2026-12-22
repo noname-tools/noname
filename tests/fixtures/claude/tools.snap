@@ -59,13 +59,16 @@
         Ask {
             cmd: "edit  /tmp/nn-play/notes.txt",
             ans: None,
+            grant: [
+                "mode accept edits  ·  for this session",
+            ],
         },
     ),
     T(
         "Done. `notes.txt` had 3 lines (`alpha`, `beta`, `gamma`), and I added `delta` after `gamma`.",
     ),
     Rc(
-        "3.7s  ·  9.2k new  ·  56.6k cached  ·  $0.00  ·  +69% week  ·  1 edit",
+        "3.7s  ·  9.2k new  ·  56.6k cached  ·  $0.00  ·  +65% week  ·  1 edit",
         1,
     ),
 ]

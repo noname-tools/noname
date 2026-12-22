@@ -22,7 +22,7 @@
         "I can't make the plan with TodoWrite, because that tool isn't available in this session. A search for it returned no match, and it isn't in my tool list. I haven't renamed anything.\n\nHere is the plan as text instead:\n\n1. ~~Check that `main.rs` exists in `/tmp/nn-play` and confirm nothing else references it.~~ (done)\n2. Rename `main.rs` to `app.rs` (for example with `git mv` or `mv`).\n3. Update any references to `main.rs`, such as `Cargo.toml` entries or `mod` declarations, to point to `app.rs`.\n\nItem 1 is marked done, as you asked. I stopped there without renaming anything. Also, `/tmp/nn-play` is not a git repository, so I'd use plain `mv` for step 2.",
     ),
     Rc(
-        "3.2s  ·  8.8k new  ·  34.9k cached  ·  $0.00  ·  +69% week",
+        "3.2s  ·  8.8k new  ·  34.9k cached  ·  $0.00  ·  +65% week",
         1,
     ),
 ]

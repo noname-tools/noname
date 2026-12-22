@@ -599,6 +599,11 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                         Span::styled("[a]", st(LI()).bold()),
                         Span::styled(" always allow", st(FG())),
                     ]));
+                    for g in &k.grant {
+                        for l in chop(&askline(g), iw.saturating_sub(8).max(8)) {
+                            v.push(row(vec![pad(4), Span::styled(l, st(MU()))]));
+                        }
+                    }
                     v.push(Line::from(vec![
                         pad(2),
                         Span::styled(format!("+{}+", "-".repeat(iw)), st(pc)),

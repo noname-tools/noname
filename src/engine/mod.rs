@@ -25,6 +25,9 @@ pub(crate) type Fill = Box<dyn FnOnce(&mut Tool, u64) + Send>;
 /// A change to a background task, applied at the given tick.
 pub(crate) type TaskFill = Box<dyn FnOnce(&mut crate::Task, u64) + Send>;
 
+/// Pasted images as (mime type, bytes).
+pub(crate) type Pics = Vec<(&'static str, Vec<u8>)>;
+
 /// One prompt handed to an engine.
 pub(crate) struct Prompt<'a> {
     /// The prompt text with `@` mentions expanded.
@@ -497,6 +500,26 @@ impl App {
         self.en.as_ref().is_none_or(|e| e.limits())
     }
 
+    /// A turn started; when nothing ran it is one the engine began by itself.
+    pub(crate) fn begin(&mut self) {
+        if !self.busy {
+            self.busy = true;
+            self.t0 = self.t;
+            self.tb = self.bs.len();
+            self.w0 = self.d7;
+            self.tq = None;
+        }
+    }
+
+    /// The images that the tokens in `s` stand for.
+    pub(crate) fn pics(&self, s: &str) -> Pics {
+        self.content(s)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(m, b)| (m, b.to_vec()))
+            .collect()
+    }
+
     pub(crate) fn esubmit(&mut self, s: String) {
         let Some(e) = &mut self.en else { return };
         if let Some(m) = e.reply(&s) {
@@ -528,12 +551,7 @@ impl App {
         self.busy = true;
         self.sb = None;
         self.retry = None;
-        let imgs: Vec<(&'static str, Vec<u8>)> = self
-            .content(&s)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(m, b)| (m, b.to_vec()))
-            .collect();
+        let imgs = self.pics(&s);
         let mut text = self.expand(&s);
         let carry = if s.starts_with('/') {
             None
@@ -766,6 +784,11 @@ impl App {
         }
         self.sb = None;
         self.bs.push(B::Sys("interrupted".into()));
+        if claude::clr(&self.en).is_some_and(|l| l.holds()) {
+            self.bs.push(B::Sys(
+                "the message that waited goes along with your next one".into(),
+            ));
+        }
     }
 
     pub(crate) fn ecmd(&mut self, r: &str) {
@@ -838,6 +861,11 @@ impl App {
         if let Some(B::Ask(a)) = self.bs.get_mut(i) {
             a.ans = Some(c);
         }
+        if c == 'a'
+            && let Some(m) = claude::cl(&mut self.en).and_then(|l| l.granted())
+        {
+            self.mode = m;
+        }
         let evs = self.en.as_mut().map(|e| e.answer(c)).unwrap_or_default();
         for ev in evs {
             self.apply(ev);
@@ -863,7 +891,10 @@ impl App {
             Ev::Model(m) => self.mname = m,
             Ev::User(t) => self.bs.push(B::U(t, String::new())),
             Ev::Ask(cmd) => {
-                self.bs.push(B::Ask(crate::Ask { cmd, ans: None }));
+                self.bs.push(B::Ask(crate::Ask {
+                    cmd,
+                    ..Default::default()
+                }));
                 self.ask = Some(self.bs.len() - 1);
             }
             Ev::Msg { key, think, text } => {
@@ -944,7 +975,7 @@ impl App {
             Ev::Stream { start } => {
                 self.retry = None;
                 if start {
-                    self.busy = true;
+                    self.begin();
                 }
             }
             Ev::Open { key, think } => {

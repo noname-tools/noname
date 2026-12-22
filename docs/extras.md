@@ -162,6 +162,8 @@ Turn it on in one of these ways:
 | `/codemode` | toggles it for this session; `/codemode on` and `/codemode off` set it |
 | `/noname` → **code mode at start** | on every time noname starts |
 
+A permission mode or model you switch to during a turn counts from the next turn on. Messages you send in the meantime wait for it.
+
 While it is on, the footer shows `code mode` next to the model. When you turn it off in a session that already used it, noname resumes the same session in the normal way.
 
 Before the first use, Claude Code needs your confirmation once. Run this in a terminal and choose "Yes, turn on Code Mode":

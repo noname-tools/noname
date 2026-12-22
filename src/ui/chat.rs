@@ -214,7 +214,7 @@ mod tests {
         let mut a = App::new();
         a.bs = vec![B::Ask(noname::Ask {
             cmd: cmd.into(),
-            ans: None,
+            ..Default::default()
         })];
         a.ask = Some(0);
         a
