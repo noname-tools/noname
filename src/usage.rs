@@ -777,29 +777,28 @@ pub(crate) fn counted(
     today: i64,
     tz: i64,
 ) -> Value {
-    let kept = std::fs::read_to_string(keep)
+    let last = |s: &Value| s["lastComputedDate"].as_str().and_then(day);
+    let file = std::fs::read_to_string(keep)
         // lint-allow(swallowed-error): no kept count, or an unreadable one, is counted again from the cache and the logs
         .ok()
         .and_then(|x| serde_json::from_str::<Value>(&x).ok())
-        .filter(|v| v["v"] == KEEP_V)
-        .map(|v| v["st"].clone())
-        .filter(|s| s["lastComputedDate"].as_str().and_then(day).is_some());
+        .filter(|v| v["v"] == KEEP_V && last(&v["st"]).is_some());
+    // the local date can go back (a flight west, a corrected clock): a count that is ahead of it gives
+    // way to the one before, or the day that comes again would be added to itself
+    let kept = file.as_ref().map(|v| {
+        [&v["st"], &v["prev"]]
+            .into_iter()
+            .find(|s| last(s).is_some_and(|d| d < today))
+            .cloned()
+            .unwrap_or_else(|| trim(&v["st"], today - 1))
+    });
     let (base, after) = match &kept {
-        Some(s) => (
-            s.clone(),
-            s["lastComputedDate"]
-                .as_str()
-                .and_then(day)
-                .unwrap_or(today - 1),
-        ),
+        Some(s) => (s.clone(), last(s).unwrap_or(today - 1)),
         None => {
             // lint-allow(result-to-default): without moved logs the folder name, the UTC day of the move, is the cut; two days back covers every time zone
             let cut = start(moved, tz).map_or(first - 2, |s| s - 1);
             let b = trim(st, cut);
-            let after = b["lastComputedDate"]
-                .as_str()
-                .and_then(day)
-                .map_or(cut, |d| d.min(cut));
+            let after = last(&b).map_or(cut, |d| d.min(cut));
             (b, after)
         }
     };
@@ -811,13 +810,16 @@ pub(crate) fn counted(
     };
     let mut sv = merge(&base, &past, today - 1);
     sv["lastComputedDate"] = ymd(today - 1).into();
-    if kept.as_ref() != Some(&sv) {
+    if file.as_ref().map(|v| &v["st"]) != Some(&sv) {
         if let Some(d) = keep.parent() {
             // lint-allow(drop-call-result): best effort, without the folder the next opening counts again
             let _ = std::fs::create_dir_all(d);
         }
         // lint-allow(drop-call-result): best effort, a failed save only means the next opening counts again
-        let _ = std::fs::write(keep, json!({"v": KEEP_V, "st": sv}).to_string());
+        let _ = std::fs::write(
+            keep,
+            json!({"v": KEEP_V, "st": sv, "prev": base}).to_string(),
+        );
     }
     let now = live(roots, today - 1, today, tz);
     merge(&sv, &now, today)
@@ -1590,6 +1592,58 @@ mod tests {
         assert_eq!(b["totalMessages"], 3, "{b}");
         let k: Value = serde_json::from_str(&std::fs::read_to_string(&keep).unwrap()).unwrap();
         assert_eq!(k["st"]["lastComputedDate"], "2026-11-24");
+    }
+
+    #[test]
+    fn a_day_that_comes_again_is_counted_once() {
+        let dir = crate::scratch::Scratch::new("day-again");
+        let line = |id: &str, t: &str| {
+            format!(
+                "{}\n",
+                json!({"type": "assistant", "uuid": id, "timestamp": t,
+                    "message": {"model": "m", "usage": {"input_tokens": 100}}})
+            )
+        };
+        let logs = dir.join("projects");
+        std::fs::create_dir(&logs).unwrap();
+        // the first session goes on into the second day
+        std::fs::write(
+            logs.join("a.jsonl"),
+            line("a1", "2026-11-23T23:00:00.000Z") + &line("a2", "2026-11-24T01:00:00.000Z"),
+        )
+        .unwrap();
+        let keep = dir.join("keep.json");
+        let d = day("2026-11-24").unwrap();
+        let run = |today| {
+            counted(
+                &Value::Null,
+                std::slice::from_ref(&logs),
+                &[],
+                d,
+                &keep,
+                today,
+                0,
+            )
+        };
+        run(d);
+        let a = run(d + 1);
+        assert_eq!(a["totalMessages"], 2, "{a}");
+        assert_eq!(run(d)["totalMessages"], 2);
+        assert_eq!(run(d + 1), a);
+        // what happens on the repeated day is counted too
+        run(d);
+        std::fs::write(logs.join("b.jsonl"), line("b1", "2026-11-24T02:00:00.000Z")).unwrap();
+        let b = run(d + 1);
+        assert_eq!(
+            (&b["totalMessages"], &b["totalSessions"]),
+            (&json!(3), &json!(2))
+        );
+        assert_eq!(b["modelUsage"]["m"]["inputTokens"], 300);
+        // a clock that was far ahead: neither kept count is old enough, the days ahead are cut off
+        run(d + 9);
+        run(d + 10);
+        assert_eq!(run(d)["modelUsage"]["m"]["inputTokens"], 300);
+        assert_eq!(run(d + 1)["modelUsage"]["m"]["inputTokens"], 300);
     }
 
     #[test]
