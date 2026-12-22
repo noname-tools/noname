@@ -1275,7 +1275,8 @@ fn with_mode(args: &[String], m: &str) -> Vec<String> {
     with_opt(&a, "--permission-mode", m)
 }
 
-fn fval(args: &[String], ns: &[&str]) -> Option<String> {
+/// The value of the last of the flags `ns` in `args`, given as `FLAG VALUE` or `FLAG=VALUE`.
+pub(crate) fn fval(args: &[String], ns: &[&str]) -> Option<String> {
     let mut r = None;
     for (i, x) in args.iter().enumerate() {
         for n in ns {

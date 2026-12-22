@@ -4675,18 +4675,14 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         App::new()
     } else if let Some(n) = eng {
         let mut args = args;
-        if !emodel.is_empty() && !args.iter().any(|x| x == "-m" || x == "--model") {
-            args.extend(["-m".to_string(), emodel]);
-        }
+        saved_model(&mut args, emodel, /* claude = */ false);
         let mut e = engine::by_name(&n, args)
             .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
         e.set_env(envdir.into_iter().collect());
         App::with_engine(e)?
     } else {
         let mut args = args;
-        if !emodel.is_empty() && !args.iter().any(|x| x == "--model") {
-            args.extend(["--model".to_string(), emodel]);
-        }
+        saved_model(&mut args, emodel, /* claude = */ true);
         App::live(args)?
     };
     // a terminal that has no opacity keeps quiet about it unless the user asks for one
@@ -5764,6 +5760,28 @@ fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
     args.into_iter()
         .filter(|x| !matches!(x.as_str(), "--codemode" | "--code-mode"))
         .collect()
+}
+
+/// Adds the saved default model `emodel` to `args`, unless they already name a model. The other
+/// engines only know `--model NAME`, so `--model=NAME` is split for them.
+fn saved_model(args: &mut Vec<String>, emodel: String, claude: bool) {
+    if !claude {
+        *args = std::mem::take(args)
+            .into_iter()
+            .flat_map(|x| match x.strip_prefix("--model=") {
+                Some(m) => vec!["--model".to_string(), m.to_string()],
+                None => vec![x],
+            })
+            .collect();
+    }
+    let (flag, names): (_, &[&str]) = if claude {
+        ("--model", &["--model"])
+    } else {
+        ("-m", &["-m", "--model"])
+    };
+    if !emodel.is_empty() && claude::fval(args, names).is_none() {
+        args.extend([flag.to_string(), emodel]);
+    }
 }
 
 /// Splits a `-r` value that names its engine, as `codex:ID` or `acp:gemini:ID`.
@@ -6945,6 +6963,21 @@ mod key_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn a_model_given_with_an_equals_sign_beats_the_saved_one() {
+        let run = |a: &[&str], claude| {
+            let mut a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+            saved_model(&mut a, "saved".into(), claude);
+            a.join(" ")
+        };
+        assert_eq!(run(&["--model=mine"], true), "--model=mine");
+        assert_eq!(run(&["--model", "mine"], true), "--model mine");
+        assert_eq!(run(&["-c"], true), "-c --model saved");
+        assert_eq!(run(&["--model=mine"], false), "--model mine");
+        assert_eq!(run(&["-m", "mine"], false), "-m mine");
+        assert_eq!(run(&[], false), "-m saved");
+    }
 
     #[test]
     fn true_colours_map_to_the_256_palette() {
