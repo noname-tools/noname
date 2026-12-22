@@ -410,4 +410,20 @@ mod tests {
         screen(&mut v, &mut a, 60, 30);
         assert_eq!(a.scr.get(), 20);
     }
+
+    #[test]
+    fn a_deeply_indented_code_line_stays_on_screen() {
+        let mut a = App::new();
+        a.bs = vec![B::T(format!(
+            "```py\n{}result = compute(value)\n```",
+            "\t".repeat(8)
+        ))];
+        let v = screen(&mut view(), &mut a, 40, 30);
+        let flat: String = v
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '|')
+            .collect();
+        assert!(flat.contains("compute(value)"), "{v:?}");
+    }
 }

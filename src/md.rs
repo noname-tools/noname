@@ -429,7 +429,8 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>, us: &mut Vec
 /// One code line, word-wrapped to `w` behind the code prefix; wrapped parts keep the indent plus two spaces.
 fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     let body = raw.trim_start_matches(' ');
-    let ind = " ".repeat(raw.len() - body.len());
+    // a very deep indent would push the whole line out of a narrow window
+    let ind = " ".repeat((raw.len() - body.len()).min(w / 2));
     let segs: Vec<(String, Style)> = hl(body, m)
         .into_iter()
         .map(|x| (x.content.into_owned(), x.style))
