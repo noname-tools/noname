@@ -32,8 +32,12 @@
             k: Bash,
             nm: "bash",
             a: "bash -c 'wc -l notes.txt'",
-            sum: "ok",
-            body: [],
+            sum: "3 notes.txt",
+            body: [
+                P(
+                    "3 notes.txt",
+                ),
+            ],
             st: Ok,
             t0: 1,
             t1: 1,
@@ -109,8 +113,12 @@
             k: Bash,
             nm: "bash",
             a: "bash -c 'wc -l notes.txt'",
-            sum: "ok",
-            body: [],
+            sum: "4 notes.txt",
+            body: [
+                P(
+                    "4 notes.txt",
+                ),
+            ],
             st: Ok,
             t0: 1,
             t1: 1,
