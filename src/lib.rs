@@ -2027,21 +2027,8 @@ impl App {
         let mut a = App::new();
         a.solo = true;
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let p = p.map_or_else(|| cwd.clone(), |x| cwd.join(x));
+        let (p, root, file) = solo_at(&cwd, p);
         let missing = !p.exists();
-        let (root, file) = if p.is_file() && p.starts_with(&cwd) {
-            (cwd.clone(), Some(p.clone()))
-        } else if p.is_file() {
-            (
-                p.parent()
-                    .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf),
-                Some(p.clone()),
-            )
-        } else if p.is_dir() {
-            (p.clone(), None)
-        } else {
-            (cwd, None)
-        };
         let mut c = code::Code::new(&root, /* solo = */ true);
         c.restore();
         if let Some(f) = file {
@@ -4624,6 +4611,42 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
     Ok(o)
 }
 
+/// What `noname code [x]` opens from folder `cwd`: the path meant, the folder of the view and the
+/// file to open in it.
+fn solo_at(
+    cwd: &std::path::Path,
+    x: Option<&str>,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Option<std::path::PathBuf>,
+) {
+    let mut p = x.map_or_else(|| cwd.to_path_buf(), |x| cwd.join(x));
+    // a `..` is followed first, or `cwd/../x` would count as inside `cwd`; Windows drops it by the
+    // name, unix from where a link leads
+    if p.components().any(|c| c == std::path::Component::ParentDir) {
+        #[cfg(windows)]
+        let real = std::path::absolute(&p);
+        #[cfg(not(windows))]
+        let real = p.canonicalize();
+        // a path that does not resolve is missing, which the view says
+        if let Ok(r) = real {
+            p = r;
+        }
+    }
+    let (root, file) = if p.is_file() && p.starts_with(cwd) {
+        (cwd.to_path_buf(), Some(p.clone()))
+    } else if p.is_file() {
+        let dir = p.parent().unwrap_or(cwd).to_path_buf();
+        (dir, Some(p.clone()))
+    } else if p.is_dir() {
+        (p.clone(), None)
+    } else {
+        (cwd.to_path_buf(), None)
+    };
+    (p, root, file)
+}
+
 /// Runs the UI; returns the arguments that resume the session (empty when there is none) so they can be shown after exit.
 fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -6963,6 +6986,25 @@ mod key_tests {
 #[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn noname_code_roots_a_file_outside_the_folder_at_its_own() {
+        let s = crate::scratch::Scratch::new("solo");
+        std::fs::create_dir_all(s.join("cwd/sub")).unwrap();
+        std::fs::create_dir_all(s.join("other")).unwrap();
+        std::fs::write(s.join("other/x.rs"), "fn x() {}\n").unwrap();
+        std::fs::write(s.join("cwd/a.rs"), "fn a() {}\n").unwrap();
+        let cwd = s.join("cwd").canonicalize().unwrap();
+        let (_, root, file) = solo_at(&cwd, Some("../other/x.rs"));
+        assert_eq!(
+            root.canonicalize().unwrap(),
+            s.join("other").canonicalize().unwrap()
+        );
+        assert!(file.is_some_and(|f| f.ends_with("x.rs")));
+        let (_, root, file) = solo_at(&cwd, Some("sub/../a.rs"));
+        assert_eq!(root, cwd);
+        assert!(file.is_some_and(|f| f.ends_with("a.rs")));
+    }
 
     #[test]
     fn a_model_given_with_an_equals_sign_beats_the_saved_one() {
