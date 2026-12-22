@@ -96,10 +96,10 @@ pub(crate) fn canon(name: &str) -> String {
     }
 }
 
-/// The text of every engine file, as (name, text), sorted by name.
-fn files() -> Vec<(String, String)> {
+/// The text of every engine file in `d`, as (name, text), sorted by name.
+fn files(d: &str) -> Vec<(String, String)> {
     let mut v = vec![];
-    let Ok(rd) = std::fs::read_dir(dir()) else {
+    let Ok(rd) = std::fs::read_dir(d) else {
         return v;
     };
     for e in rd.flatten() {
@@ -121,9 +121,16 @@ fn files() -> Vec<(String, String)> {
 
 /// The engine `name`, the user's file winning over the built-in one it extends.
 pub(crate) fn get(name: &str) -> Option<Eng> {
-    let kind = match std::fs::read_to_string(std::path::Path::new(&dir()).join(name)) {
-        Ok(src) => parse(name, &src)?,
-        Err(_) => builtin(name)?,
+    get_in(&dir(), &prov::dir(), name)
+}
+
+/// Like [`get`], from the folders `engines` and `old`, the older one that only holds APIs.
+fn get_in(engines: &str, old: &str, name: &str) -> Option<Eng> {
+    let text = |d: &str| std::fs::read_to_string(std::path::Path::new(d).join(name));
+    let kind = match (text(engines), text(old)) {
+        (Ok(src), _) => parse(name, &src)?,
+        (_, Ok(src)) => api_of(name, Some(&src)).or_else(|| builtin(name))?,
+        _ => builtin(name)?,
     };
     Some(Eng {
         name: name.to_string(),
@@ -142,7 +149,11 @@ fn tag(k: &Kind) -> u8 {
 /// Every engine there is: the CLIs first, then the HTTP APIs and the ACP agents by name. One
 /// name can be both an API and an ACP agent, as `gemini` is, and then it is two engines.
 pub(crate) fn all() -> Vec<Eng> {
-    let fs = files();
+    all_in(&dir(), &prov::dir())
+}
+
+fn all_in(engines: &str, old: &str) -> Vec<Eng> {
+    let (fs, os) = (files(engines), files(old));
     let mut v: Vec<Eng> = vec![];
     let mut add = |name: String, kind: Option<Kind>| {
         if let Some(kind) = kind
@@ -153,7 +164,8 @@ pub(crate) fn all() -> Vec<Eng> {
             v.push(Eng { name, kind });
         }
     };
-    let file = |n: &str| fs.iter().find(|(f, _)| f == n).map(|(_, s)| s.clone());
+    let text = |v: &[(String, String)], n: &str| v.iter().find(|f| f.0 == n).map(|f| f.1.clone());
+    let file = |n: &str| text(&fs, n);
     for c in CLIS {
         add(
             c.to_string(),
@@ -163,8 +175,8 @@ pub(crate) fn all() -> Vec<Eng> {
             },
         );
     }
-    for n in prov::names() {
-        let k = api_of(&n, file(&n).as_deref());
+    for n in prov::names_in(engines, old) {
+        let k = api_of(&n, file(&n).or_else(|| text(&os, &n)).as_deref());
         add(n, k);
     }
     for (n, c) in ACPS {
@@ -348,6 +360,47 @@ mod tests {
         };
         assert_eq!(p.model, "m");
         assert!(api_of("mine", Some("acp = a --acp\n")).is_none());
+    }
+
+    #[test]
+    fn an_api_in_the_older_folder_is_an_engine_too() {
+        let s = crate::scratch::Scratch::new("reg-old");
+        for (f, t) in [
+            ("old/corp", "url = https://corp.test/v1\n"),
+            ("old/groq", "model = m9\n"),
+            ("old/both", "url = https://old.test/v1\n"),
+            ("new/both", "url = https://new.test/v1\n"),
+            ("old/codex", "model = m\n"),
+        ] {
+            let p = s.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        }
+        let d = |n: &str| s.join(n).to_string_lossy().into_owned();
+        let (new, old) = (d("new"), d("old"));
+        let v = all_in(&new, &old);
+        for (n, url, model) in [
+            ("corp", "corp.test", ""),
+            ("groq", "groq.com", "m9"),
+            ("both", "new.test", ""),
+        ] {
+            let tabs: Vec<Kind> = v
+                .iter()
+                .filter(|e| e.name == n)
+                .map(|e| e.kind.clone())
+                .collect();
+            let by_name = get_in(&new, &old, n).unwrap().kind;
+            for k in [&tabs[..], &[by_name]] {
+                assert!(
+                    matches!(k, [Kind::Api(p)] if p.url.contains(url) && p.model == model),
+                    "{n}: {k:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            get_in(&new, &old, "codex").unwrap().kind,
+            Kind::Cli(_)
+        ));
     }
 
     #[test]

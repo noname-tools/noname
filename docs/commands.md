@@ -97,7 +97,7 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 
 | Command | What it does |
 |---|---|
-| `/model` | shows the current model |
+| `/model` | opens the model picker |
 | `/model PROVIDER/MODEL` | switches the model and saves it for next time |
 | `/models`, `/models PROVIDER` | lists the models, of one provider if you name it |
 | `/providers` | lists the configured providers and whether their key is set |

@@ -238,11 +238,20 @@ pub(crate) trait Engine {
     fn sessions(&self) -> Result<List, String> {
         Err(format!("{} cannot list its sessions", self.name()))
     }
+    /// Takes over the chat `c` of the engine used before, to send it ahead of the next message
+    /// until a session has it. An engine that has a session as soon as it takes a message hands
+    /// it back, then the caller puts it in front of the message.
+    fn carry(&mut self, c: String) -> Option<String> {
+        Some(c)
+    }
     /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always; returns events
     /// to show right away, such as questions that waited for this one.
     fn answer(&mut self, _c: char) -> Vec<Ev> {
         vec![]
     }
+    /// The permission mode changed to `m`, an index into `MODES`; a turn that runs uses it from now
+    /// on. Engines that read it with each prompt only have nothing to do.
+    fn set_mode(&mut self, _m: usize) {}
     /// Whether the engine takes a new prompt while a turn runs; such an engine may still fill
     /// blocks of earlier prompts, so their keys stay.
     fn queues(&self) -> bool {
@@ -473,7 +482,10 @@ impl App {
             Some(e) if !self.claude() => (format!("{}:", e.id()), e.session().unwrap_or_default()),
             _ => (String::new(), self.session_id()),
         };
-        if sid.is_empty() {
+        // the engine picked the id and it goes to the terminal as it is; one with other characters
+        // could not be typed back either
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        if sid.is_empty() || !sid.chars().all(plain) {
             String::new()
         } else {
             format!("-r {eng}{sid}")
@@ -528,6 +540,10 @@ impl App {
         } else {
             self.carry.take()
         };
+        let carry = match (&mut self.en, carry) {
+            (Some(e), Some(c)) => e.carry(c),
+            (_, c) => c,
+        };
         if let Some(c) = &carry {
             text = format!("{c}\n\n---\n\n{text}");
         }
@@ -570,13 +586,7 @@ impl App {
             })
             .unwrap_or(0);
         let items = groups.get(tab).map(|g| g.1.clone()).unwrap_or_default();
-        let sel = items
-            .iter()
-            .position(|r| {
-                let m = r.2.split('\t').nth(1).unwrap_or("");
-                !m.is_empty() && (m == name || name.ends_with(m) || m.ends_with(&name))
-            })
-            .unwrap_or(0);
+        let sel = self.mrow(&items);
         self.mver = models::version();
         self.pk = Some(crate::Pk {
             kind: 7,
@@ -587,6 +597,23 @@ impl App {
             groups,
             ..Default::default()
         });
+    }
+
+    /// The row of `items` with the model that runs now, or the first one.
+    pub(crate) fn mrow(&self, items: &[(String, String, String)]) -> usize {
+        let name = &self.mname;
+        // Claude shows a name, its rows carry ids
+        let id = self.claude().then(|| self.pickmodel(name)).flatten();
+        items
+            .iter()
+            .position(|r| {
+                let m = r.2.split('\t').nth(1).unwrap_or("");
+                match &id {
+                    Some(id) => m == id,
+                    None => !m.is_empty() && (name.ends_with(m) || m.ends_with(name)),
+                }
+            })
+            .unwrap_or(0)
     }
 
     fn mgroups(&self) -> Vec<models::Tab> {
@@ -683,6 +710,7 @@ impl App {
         }
         self.lgone("stopped: switched to another engine");
         self.wtq = None;
+        self.effs = String::new();
         self.en = Some(e);
         self.keys.clear();
         self.ask = None;
@@ -753,22 +781,19 @@ impl App {
                     e.stop();
                     e.reset();
                 }
-                self.ask = None;
-                self.keys.clear();
-                self.busy = false;
-                self.sb = None;
-                self.bs.clear();
-                self.todo.clear();
-                self.carry = None;
-                self.tc = self.t;
+                self.eclear();
             }
             ("resume" | "continue", _) if arg.trim().is_empty() => self.eresume(),
             ("resume", _) if !arg.trim().is_empty() => {
-                if let Some(e) = &mut self.en {
-                    e.resume(arg.trim());
+                let id = arg.trim();
+                let Some(e) = &mut self.en else { return };
+                e.resume(id);
+                // an engine that finds no such session says so and stays in its own
+                if e.session().as_deref() == Some(id) {
                     self.mname = e.model();
+                    self.eclear();
+                    self.toast("next message resumes that session");
                 }
-                self.toast("next message resumes that session");
             }
             ("quit" | "exit", _) => self.leave(),
             (_, Reply::Toast(t)) => self.toast(t),
@@ -779,6 +804,18 @@ impl App {
             }
             (_, Reply::Unknown) => self.toast(format!("/{c} is not available with {}", self.eng())),
         }
+    }
+
+    /// Empties the chat for another session, which ends the turn that ran in the old one.
+    fn eclear(&mut self) {
+        self.ask = None;
+        self.keys.clear();
+        self.busy = false;
+        self.sb = None;
+        self.bs.clear();
+        self.todo.clear();
+        self.carry = None;
+        self.tc = self.t;
     }
 
     /// Opens the resume picker with the engine's past sessions.
@@ -1033,6 +1070,10 @@ impl App {
                         t.sum = "failed".into();
                     }
                 }
+                // nobody is left to take the answer to an open question
+                if let Some(B::Ask(a)) = self.ask.take().and_then(|i| self.bs.get_mut(i)) {
+                    a.ans = Some('n');
+                }
             }
             Ev::Done => {
                 self.busy = false;
@@ -1134,6 +1175,29 @@ mod tests {
     }
 
     #[test]
+    fn resuming_another_session_leaves_the_old_chat_behind() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        a.apply(Ev::User("hi".into()));
+        a.carry = Some("User: hi".into());
+        a.ecmd("resume abc");
+        assert!(a.bs.is_empty() && a.carry.is_none());
+        // the native engine has no session of that name, so everything stays
+        let mut a = App::with_engine(by_name("native", vec![]).unwrap()).unwrap();
+        a.apply(Ev::User("hi".into()));
+        a.ecmd("resume no-such-session");
+        a.epump();
+        assert!(matches!(&a.bs[..], [B::U(..), B::Sys(m)] if m.contains("no-such-session")));
+    }
+
+    #[test]
+    fn switching_engines_drops_the_effort_of_the_old_one() {
+        let mut a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
+        a.effs = "max".into();
+        a.switch("codex\t");
+        assert_eq!(a.effs, "");
+    }
+
+    #[test]
     fn a_resume_value_can_name_its_engine() {
         let f = |v: &str| crate::resumed_engine(v);
         assert_eq!(f("abc"), None);
@@ -1228,9 +1292,10 @@ mod tests {
 
     #[test]
     fn a_message_that_fails_to_start_keeps_the_chat_for_the_next() {
+        let seen = std::rc::Rc::default();
         let fake = Fake {
             runs: false,
-            seen: Default::default(),
+            seen: std::rc::Rc::clone(&seen),
         };
         let mut a = App::with_engine(Box::new(cli::Cli::new(fake, vec![]))).unwrap();
         a.carry = Some("User: hi".into());
@@ -1240,7 +1305,9 @@ mod tests {
             a.bs.iter()
                 .any(|b| matches!(b, B::Sys(m) if m.contains("not found")))
         );
-        assert_eq!(a.carry.as_deref(), Some("User: hi"));
+        a.inp = "again".into();
+        a.submit();
+        assert!(seen.borrow()[1].starts_with("User: hi") && seen.borrow()[1].ends_with("again"));
     }
 
     #[test]

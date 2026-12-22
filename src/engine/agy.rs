@@ -6,15 +6,17 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::cli::{Proto, Req};
+use super::cli::{Proto, Req, keep_tail};
 use super::{Call, Ev, Reply, base, one, sv, tail};
 use crate::{Ln, St, Tk};
 
 /// agy as a [`Proto`].
 #[derive(Default)]
 pub(crate) struct Agy {
-    /// stderr of the current run
+    /// the end of the current run's stderr
     err: String,
+    /// the first stderr line about a refused tool
+    denied: Option<String>,
     /// whether the result event came
     fin: bool,
     /// whether reply text already streamed, so the result's copy is not shown again
@@ -51,21 +53,26 @@ impl Proto for Agy {
     }
 
     fn stderr(&mut self, l: &str) {
-        if self.err.len() < 4000 {
-            self.err.push_str(l);
-            self.err.push('\n');
+        keep_tail(&mut self.err, l);
+        let x = l.to_lowercase();
+        if self.denied.is_none()
+            && ["permission", "denied", "not allowed"]
+                .iter()
+                .any(|w| x.contains(w))
+        {
+            self.denied = Some(one(l, 160));
         }
     }
 
     fn finish(&mut self) -> Vec<Ev> {
-        let ls: Vec<&str> = self
-            .err
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
         if !self.fin {
             // the run ended with no result event: sign-in, unknown model, crash
+            let ls: Vec<&str> = self
+                .err
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
             let why = if ls.is_empty() {
                 "agy ended without an answer (is it installed and signed in? run `agy` once)"
                     .to_string()
@@ -81,14 +88,11 @@ impl Proto for Agy {
             return vec![Ev::Reply(format!("**agy:** {why}"))];
         }
         // a denied tool is a soft failure: the run still ends well, so say it
-        ls.iter()
-            .find(|l| {
-                let l = l.to_lowercase();
-                l.contains("permission") || l.contains("denied") || l.contains("not allowed")
-            })
-            .map(|l| Ev::Sys(one(l, 160)))
-            .into_iter()
-            .collect()
+        self.denied.take().map(Ev::Sys).into_iter().collect()
+    }
+
+    fn reopens(&self) -> bool {
+        true
     }
 
     fn replays(&self) -> bool {
@@ -153,7 +157,7 @@ pub(crate) fn cfg_model() -> String {
 /// One `agy -p` per message, like the Codex engine runs one `codex exec`.
 /// Slash commands and skills need no special case: print mode expands them itself.
 fn build(r: &Req) -> (Command, Option<String>) {
-    let (imgs, t, x) = (r.p.imgs, r.p.t, r.p.text);
+    let x = r.p.text;
     let mut cmd = Command::new(crate::sys::bin("agy"));
     cmd.args(["--output-format", "stream-json"]);
     match r.p.mode {
@@ -182,17 +186,10 @@ fn build(r: &Req) -> (Command, Option<String>) {
     );
     // print mode takes text only: an image goes in as a file path the agent can open
     let mut p = x.to_string();
-    for (k, (m, b)) in imgs.iter().enumerate() {
-        let n = format!(
-            "noname-{}-{t}-{k}.{}",
-            std::process::id(),
-            crate::img::ext(m)
-        );
-        if let Some(f) = crate::sys::tmp_write(&n, b) {
-            p.push_str(&format!("\n\n(attached image: {})", f.display()));
-        }
+    for f in r.imgs {
+        p.push_str(&format!("\n\n(attached image: {})", f.display()));
     }
-    if imgs.is_empty() && x.starts_with('/') && x.len() < 2000 && !x.contains(['\r', '\n']) {
+    if r.p.imgs.is_empty() && x.starts_with('/') && x.len() < 2000 && !x.contains(['\r', '\n']) {
         cmd.arg("-p").arg(p);
         return (cmd, None);
     }
@@ -381,13 +378,14 @@ mod tests {
     use crate::{App, B};
 
     fn run(c: &Cli<Agy>, mode: usize, x: &str) -> (Command, Option<String>) {
-        c.build(&Prompt {
+        let p = Prompt {
             text: x,
             imgs: &[],
             mode,
             t: 0,
             effort: "",
-        })
+        };
+        c.build(&p, &[])
     }
 
     fn args(c: &Cli<Agy>, mode: usize, x: &str) -> Vec<String> {
@@ -694,5 +692,45 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, B::Sys(s) if s.contains("progress")))
         );
+    }
+
+    #[test]
+    fn the_reason_at_the_end_of_a_long_stderr_is_shown() {
+        let mut a = app();
+        a.busy = true;
+        let mut err = |t: String| a.feed(json!({"event": "_stderr", "text": t}));
+        for i in 0..1000 {
+            err(format!("debug: loading plugin {i}"));
+        }
+        err("Error: sign in again".into());
+        a.feed(json!({"type": "_eof"}));
+        assert!(texts(&a).iter().any(|t| t.contains("sign in again")));
+    }
+
+    #[test]
+    fn a_refused_tool_is_named_after_a_long_stderr_too() {
+        let mut a = Agy::default();
+        a.stderr("permission needed: rm");
+        for i in 0..1000 {
+            a.stderr(&format!("debug: loading plugin {i}"));
+        }
+        a.fin = true;
+        assert!(matches!(&a.finish()[..], [Ev::Sys(t)] if t == "permission needed: rm"));
+    }
+
+    #[test]
+    fn images_go_in_by_path_and_stay_for_the_session() {
+        let c = cli(vec![]);
+        let img = [("image/png", b"pixels".to_vec())];
+        let p = Prompt {
+            text: "look",
+            imgs: &img,
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        let (_, i) = c.build(&p, &["/tmp/a.png".into()]);
+        assert!(i.unwrap().contains("(attached image: /tmp/a.png)"));
+        assert!(c.p.reopens());
     }
 }

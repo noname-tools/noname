@@ -147,7 +147,7 @@ pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, Str
     finish(&mut ch)?;
     let (b, status) = split_status(&s);
     if status >= 400 {
-        return Err(format!("HTTP {status}: {}", super::super::one(b, 200)));
+        return Err(format!("HTTP {status}: {}", super::api::failure(b)));
     }
     Ok(b.to_string())
 }
@@ -227,6 +227,7 @@ mod tests {
         let r = stream(&url, &[], &body, &run, &stop, |l| ls.push(l.to_string()));
         assert_eq!(r, Ok(200));
         assert_eq!(ls[0], "fine");
-        assert!(got.recv().unwrap() == body.to_string());
+        let sent: Value = serde_json::from_str(&got.recv().unwrap()).unwrap();
+        assert!(sent == body);
     }
 }

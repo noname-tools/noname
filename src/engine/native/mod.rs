@@ -9,7 +9,7 @@ mod tools;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +24,8 @@ use tools::Need;
 /// stopped turn that is still finishing a tool can never pick up a later turn's state.
 struct Ctl {
     stop: AtomicBool,
+    /// Permission mode, an index into `MODES`; a change counts from the next tool call on.
+    mode: AtomicUsize,
     run: http::Running,
     /// Answers to permission questions.
     ans: Mutex<Option<Sender<char>>>,
@@ -32,9 +34,10 @@ struct Ctl {
 }
 
 impl Ctl {
-    fn new(hist: Vec<Value>, ans: Sender<char>) -> Arc<Ctl> {
+    fn new(hist: Vec<Value>, ans: Sender<char>, mode: usize) -> Arc<Ctl> {
         Arc::new(Ctl {
             stop: AtomicBool::new(false),
+            mode: AtomicUsize::new(mode),
             run: Arc::new(Mutex::new(None)),
             ans: Mutex::new(Some(ans)),
             hist: Mutex::new(hist),
@@ -51,7 +54,7 @@ pub(crate) struct Native {
     rx: Option<Receiver<Ev>>,
     /// The running turn, if any.
     ctl: Option<Arc<Ctl>>,
-    /// Commands and tool kinds the user allowed for the whole session.
+    /// What the user allowed for the whole session, see [`always_key`].
     always: Arc<Mutex<HashSet<String>>>,
     /// Events produced outside a turn (resumed history, command output).
     pend: Arc<Mutex<Vec<Ev>>>,
@@ -358,19 +361,27 @@ fn allowed(mode: usize, n: Need) -> Result<bool, &'static str> {
     }
 }
 
-/// What "always" remembers for a call: every edit, or this exact command.
+/// What "always" remembers for a call: every edit in the project, every edit of this one file
+/// outside of it, or this exact command.
 fn always_key(name: &str, a: &Value) -> String {
-    match tools::need(name) {
+    match tools::need(name, a) {
         Need::Shell => format!("bash:{}", super::sv(a, "command")),
+        Need::Guarded => format!("edit:{}", target(a)),
         _ => "edit".into(),
     }
+}
+
+/// The file an edit with arguments `a` changes, for the question: where it really is when that
+/// is not in the project.
+fn target(a: &Value) -> String {
+    let p = super::sv(a, "path");
+    tools::guarded(&p).unwrap_or(p)
 }
 
 struct Turn {
     spec: String,
     tools: Value,
     sys: String,
-    mode: usize,
     ctl: Arc<Ctl>,
     always: Arc<Mutex<HashSet<String>>>,
     tx: Sender<Ev>,
@@ -401,6 +412,32 @@ impl Turn {
     fn push(&self, m: Value) {
         if let Ok(mut h) = self.ctl.hist.lock() {
             h.push(m);
+        }
+    }
+
+    /// Adds the piece `t` that ends the streamed text `all` to the history, so a stop or a broken
+    /// connection keeps what the chat already shows.
+    fn grow(&self, t: &str, all: &str) {
+        // providers refuse a blank message
+        if all.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut h) = self.ctl.hist.lock() {
+            if all[..all.len() - t.len()].trim().is_empty() {
+                h.push(json!({"role": "assistant", "content": all}));
+            } else if let Some(Value::String(s)) = h.last_mut().map(|m| &mut m["content"]) {
+                s.push_str(t);
+            }
+        }
+    }
+
+    /// Puts the whole answer `st` in the place of what [`Turn::grow`] kept of it.
+    fn finish(&self, st: &api::Step) {
+        if let Ok(mut h) = self.ctl.hist.lock() {
+            if !st.text.trim().is_empty() {
+                h.pop();
+            }
+            h.push(st.message());
         }
     }
 
@@ -448,11 +485,14 @@ impl Turn {
                 &self.ctl.run,
                 &self.ctl.stop,
                 |l| match st.line(p.api, l) {
-                    Some(api::Piece::Text(t)) => self.ev(Ev::Delta {
-                        key: tk.clone(),
-                        text: t,
-                        done: false,
-                    }),
+                    Some(api::Piece::Text(t)) => {
+                        self.grow(&t, &st.text);
+                        self.ev(Ev::Delta {
+                            key: tk.clone(),
+                            text: t,
+                            done: false,
+                        })
+                    }
                     Some(api::Piece::Think(_)) => self.ev(Ev::Msg {
                         key: hk.clone(),
                         think: true,
@@ -477,12 +517,18 @@ impl Turn {
                 break;
             }
             tok += st.tok;
-            self.push(st.message());
+            self.finish(&st);
             if st.calls.is_empty() {
+                if let Some(l) = st.cut {
+                    self.ev(Ev::Reply(format!(
+                        "**{}:** stopped early, it reached {l}",
+                        p.name
+                    )));
+                }
                 break;
             }
-            for c in &st.calls {
-                let out = self.call(c);
+            for (i, c) in st.calls.iter().enumerate() {
+                let out = self.call(&format!("c{n}.{i}"), c);
                 self.push(
                     json!({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out}),
                 );
@@ -494,9 +540,9 @@ impl Turn {
         self.ev(Ev::Done);
     }
 
-    /// Runs one tool call and returns the text for the model.
-    fn call(&self, c: &api::Ask) -> String {
-        let key = format!("c{}", c.id);
+    /// Runs one tool call, shown as the chat block `key`, and returns the text for the model. The
+    /// call's own id is no key, some providers use one again in the next step.
+    fn call(&self, key: &str, c: &api::Ask) -> String {
         let a: Value = match serde_json::from_str(if c.args.is_empty() { "{}" } else { &c.args }) {
             Ok(a) => a,
             Err(e) => return format!("error: the arguments are not JSON: {e}"),
@@ -510,7 +556,7 @@ impl Turn {
             .any(|t| t["function"]["name"] == c.name.as_str());
         let show = |st: St, sum: String, body| {
             self.ev(Ev::Call {
-                key: key.clone(),
+                key: key.to_string(),
                 call: Call {
                     k,
                     nm: c.name.clone(),
@@ -532,15 +578,16 @@ impl Turn {
         }
         let ak = always_key(&c.name, &a);
         let known = self.always.lock().is_ok_and(|s| s.contains(&ak));
-        match allowed(self.mode, tools::need(&c.name)) {
+        let need = tools::need(&c.name, &a);
+        match allowed(self.ctl.mode.load(Ordering::Relaxed), need) {
             Err(why) => {
                 show(St::Err, why.into(), vec![]);
                 return format!("error: not allowed: {why}");
             }
             Ok(false) if !known => {
-                let what = match tools::need(&c.name) {
+                let what = match need {
                     Need::Shell => super::sv(&a, "command"),
-                    _ => format!("{} {}", c.name, super::sv(&a, "path")),
+                    _ => format!("{} {}", c.name, target(&a)),
                 };
                 match self.ask(what) {
                     Some('a') => {
@@ -649,10 +696,12 @@ impl Native {
 
     /// Makes session `id` with `model` and messages `msgs` the current one.
     fn open(&mut self, id: &str, model: String, mut msgs: Vec<Value>) {
-        // a turn still running belongs to the old session; its history must not end up in this one
+        // a turn still running belongs to the old session; neither its history nor its events
+        // must end up in this one
         if self.ctl.is_some() {
-            self.halt();
+            self.stop();
         }
+        self.always = Arc::default();
         if !self.fixed && !model.is_empty() {
             self.spec = model;
         }
@@ -778,13 +827,12 @@ impl Engine for Native {
         self.save();
         let (tx, rx) = channel();
         let (atx, arx) = channel();
-        let ctl = Ctl::new(self.hist.clone(), atx);
+        let ctl = Ctl::new(self.hist.clone(), atx, p.mode);
         self.ctl = Some(ctl.clone());
         let t = Turn {
             spec: self.spec.clone(),
             tools: defs_for(self.agent.as_ref()),
             sys: system(&skills(&self.skills), self.agent.as_ref()),
-            mode: p.mode,
             ctl,
             always: self.always.clone(),
             tx,
@@ -834,6 +882,7 @@ impl Engine for Native {
         self.stop();
         self.hist.clear();
         self.sid.clear();
+        self.always = Arc::default();
     }
 
     fn resume(&mut self, id: &str) {
@@ -856,6 +905,12 @@ impl Engine for Native {
         self.hist.truncate(cut);
         self.save();
         Ok(None)
+    }
+
+    fn set_mode(&mut self, m: usize) {
+        if let Some(c) = &self.ctl {
+            c.mode.store(m, Ordering::Relaxed);
+        }
     }
 
     fn answer(&mut self, c: char) -> Vec<Ev> {
@@ -1043,6 +1098,9 @@ mod tests {
         assert_eq!(allowed(0, Need::Edit), Ok(false));
         assert_eq!(allowed(1, Need::Edit), Ok(true));
         assert_eq!(allowed(1, Need::Shell), Ok(false));
+        assert_eq!(allowed(0, Need::Guarded), Ok(false));
+        assert_eq!(allowed(1, Need::Guarded), Ok(false));
+        assert_eq!(allowed(3, Need::Guarded), Ok(true));
         assert!(allowed(2, Need::Edit).is_err());
         assert_eq!(allowed(2, Need::Read), Ok(true));
         assert_eq!(allowed(3, Need::Shell), Ok(true));
@@ -1199,6 +1257,7 @@ mod tests {
                 json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
             ],
             atx,
+            0,
         );
         n.ctl = Some(ctl);
         assert!(n.stop());
@@ -1211,7 +1270,7 @@ mod tests {
         let mut n = engine();
         let (tx, rx) = channel();
         let (atx, _arx) = channel();
-        let ctl = Ctl::new(vec![json!({"role": "user", "content": "from a"})], atx);
+        let ctl = Ctl::new(vec![json!({"role": "user", "content": "from a"})], atx, 0);
         n.ctl = Some(ctl.clone());
         n.rx = Some(rx);
         let b = vec![json!({"role": "user", "content": "from b"})];
@@ -1221,17 +1280,204 @@ mod tests {
         if let Ok(mut h) = ctl.hist.lock() {
             h.push(json!({"role": "assistant", "content": "late"}));
         }
-        tx.send(Ev::Done).unwrap();
-        let evs = n.poll();
-        assert!(evs.iter().any(|e| matches!(e, Ev::Done)));
+        assert!(tx.send(Ev::Reply("late".into())).is_err());
+        assert!(matches!(&n.poll()[..], [Ev::User(t)] if t == "from b"));
         assert_eq!(n.hist, b);
         assert_eq!(n.sid, "b");
+    }
+
+    /// A turn of `n` in permission mode `mode` that does not talk to a model, with what it reports
+    /// and where it takes answers from.
+    fn turn(n: &mut Native, mode: usize) -> (Turn, Receiver<Ev>, Sender<char>) {
+        let (tx, rx) = channel();
+        let (atx, ans) = channel();
+        let ctl = Ctl::new(vec![], atx.clone(), mode);
+        n.ctl = Some(ctl.clone());
+        let t = Turn {
+            spec: n.spec.clone(),
+            tools: tools::defs(),
+            sys: String::new(),
+            ctl,
+            always: n.always.clone(),
+            tx,
+            ans,
+        };
+        (t, rx, atx)
+    }
+
+    fn write_call(p: &std::path::Path) -> api::Ask {
+        api::Ask {
+            id: "c".into(),
+            name: "write".into(),
+            args: json!({"path": p, "content": "x"}).to_string(),
+            extra: Value::Null,
+        }
+    }
+
+    fn asked(rx: &Receiver<Ev>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Ev::Ask(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_mode_set_during_a_turn_counts_for_its_next_action() {
+        let d = crate::scratch::Scratch::new("midmode");
+        let f = d.join("x");
+        let mut n = engine();
+        let (t, _rx, _atx) = turn(&mut n, 4);
+        n.set_mode(2);
+        assert!(t.call("a", &write_call(&f)).contains("not allowed"));
+        assert!(!f.exists());
+        n.set_mode(4);
+        t.call("b", &write_call(&f));
+        assert!(f.exists());
+    }
+
+    #[test]
+    fn shift_tab_reaches_a_running_turn() {
+        let mut n = engine();
+        let (t, _rx, _atx) = turn(&mut n, 4);
+        let mut a = crate::App::with_engine(Box::new(n)).unwrap();
+        a.mode = 4;
+        a.key(crate::Ke::new(crate::K::BackTab, crate::M::NONE));
+        assert_eq!((a.mode, t.ctl.mode.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn accept_edits_asks_for_files_outside_the_project() {
+        let d = crate::scratch::Scratch::new("outside");
+        let (f, g) = (d.join("x"), d.join("y"));
+        let mut n = engine();
+        let (t, rx, atx) = turn(&mut n, 1);
+        atx.send('n').unwrap();
+        assert!(t.call("a", &write_call(&f)).contains("denied"));
+        assert!(!f.exists());
+        let q = asked(&rx);
+        assert!(q.len() == 1 && q[0].starts_with("write ") && q[0].ends_with('x'));
+        // "always" is for this one file
+        atx.send('a').unwrap();
+        t.call("b", &write_call(&f));
+        t.call("c", &write_call(&f));
+        assert_eq!(asked(&rx).len(), 1);
+        atx.send('n').unwrap();
+        t.call("d", &write_call(&g));
+        assert!(f.exists() && !g.exists());
+    }
+
+    #[test]
+    fn always_ends_with_the_session() {
+        let mut n = engine();
+        let allow = |n: &Native| n.always.lock().unwrap().insert("edit".into());
+        assert!(allow(&n));
+        n.reset();
+        assert!(allow(&n), "still allowed after /clear");
+        n.open("b", String::new(), vec![]);
+        assert!(allow(&n), "still allowed after /resume");
+    }
+
+    /// The data line of a streamed answer with `delta` and finish reason `fin`.
+    fn data(delta: Value, fin: &str) -> String {
+        let v = json!({"choices": [{"delta": delta, "finish_reason": fin}]});
+        format!("data: {v}\n\n")
+    }
+
+    /// An engine that talks to a test server with these `answers`, already sent a message.
+    fn talk(
+        d: &crate::scratch::Scratch,
+        answers: Vec<(String, bool)>,
+    ) -> (Native, Receiver<String>) {
+        let (port, got) = http::serve(answers);
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        (n, got)
+    }
+
+    /// Everything `n` reports until an event `last` picks.
+    fn until(n: &mut Native, last: impl Fn(&Ev) -> bool) -> Vec<Ev> {
+        let t0 = std::time::Instant::now();
+        let mut v = vec![];
+        while !v.iter().any(&last) {
+            assert!(t0.elapsed().as_secs() < 30, "the turn hangs");
+            v.extend(n.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v
+    }
+
+    #[test]
+    fn a_stop_keeps_the_answer_as_far_as_it_came() {
+        let d = crate::scratch::Scratch::new("partial");
+        let text = data(json!({"content": "\n"}), "")
+            + &data(json!({"content": "Step 1,"}), "")
+            + &data(json!({"content": " step 2"}), "");
+        let (mut n, _got) = talk(&d, vec![(text, true)]);
+        until(
+            &mut n,
+            |e| matches!(e, Ev::Delta { text, .. } if text == " step 2"),
+        );
+        n.stop();
+        let f = d.join(format!("{}.jsonl", n.session().unwrap()));
+        let last = load(&f).unwrap().2.pop().unwrap();
+        assert_eq!(
+            last,
+            json!({"role": "assistant", "content": "\nStep 1, step 2"})
+        );
+    }
+
+    #[test]
+    fn an_answer_cut_at_the_token_limit_says_so_and_stays_once() {
+        let d = crate::scratch::Scratch::new("cut");
+        let text = data(json!({"content": "The first"}), "") + &data(json!({}), "length");
+        let (mut n, _got) = talk(&d, vec![(text, false)]);
+        let v = until(&mut n, |e| matches!(e, Ev::Done));
+        assert!(
+            v.iter()
+                .any(|e| matches!(e, Ev::Reply(t) if t.contains("token limit")))
+        );
+        assert_eq!(n.hist.len(), 2);
+        assert_eq!(n.hist[1]["content"], "The first");
+    }
+
+    #[test]
+    fn a_call_id_used_twice_makes_two_blocks() {
+        let d = crate::scratch::Scratch::new("twice");
+        let glob = |p: &str| {
+            let a = json!({"pattern": p}).to_string();
+            let c =
+                json!({"index": 0, "id": "call_0", "function": {"name": "glob", "arguments": a}});
+            (data(json!({"tool_calls": [c]}), "tool_calls"), false)
+        };
+        let end = (data(json!({"content": "done"}), "stop"), false);
+        let (mut n, _got) = talk(&d, vec![glob("a.none"), glob("b.none"), end]);
+        let keys: HashSet<String> = until(&mut n, |e| matches!(e, Ev::Done))
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::Call { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), 2);
     }
 
     #[test]
     fn always_remembers_edits_and_exact_commands() {
         assert_eq!(always_key("edit", &json!({"path": "a"})), "edit");
         assert_eq!(always_key("write", &json!({"path": "b"})), "edit");
+        let k = always_key("write", &json!({"path": "../b"}));
+        assert!(k.starts_with("edit:") && !k.contains(".."), "{k}");
         assert_eq!(
             always_key("bash", &json!({"command": "ls -l"})),
             "bash:ls -l"

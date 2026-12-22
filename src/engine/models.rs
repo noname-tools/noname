@@ -131,7 +131,8 @@ fn api_rows(name: &str, p: &prov::Prov, known: bool) -> Vec<(String, String, Str
         fetch(name, move || list(&q));
     }
     let mut ms = listed(&tab);
-    if !p.model.is_empty() && !ms.contains(&p.model) {
+    if !p.model.is_empty() {
+        ms.retain(|m| *m != p.model);
         ms.insert(0, p.model.clone());
     }
     ms.iter()
@@ -182,5 +183,18 @@ mod tests {
             )
         );
         assert_eq!(row("acp:gemini", "", "default", "").2, "acp:gemini\t");
+    }
+
+    #[test]
+    fn an_api_tab_starts_with_its_default_model() {
+        let p = super::super::native::prov::builtin("deepseek").unwrap();
+        let ms = ["a", "deepseek-chat", "z"].map(String::from);
+        LISTS
+            .lock()
+            .unwrap()
+            .insert("first-test".into(), ms.to_vec());
+        let v = api_rows("first-test", &p, /* known = */ false);
+        let v: Vec<(&str, &str)> = v.iter().map(|r| (&*r.0, &*r.1)).collect();
+        assert_eq!(v, [("deepseek-chat", "default"), ("a", ""), ("z", "")]);
     }
 }

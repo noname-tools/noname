@@ -392,7 +392,6 @@ fn cfg_model() -> String {
 }
 
 fn build(r: &Req) -> (Command, Option<String>) {
-    let (imgs, t) = (r.p.imgs, r.p.t);
     let mut cmd = Command::new(crate::sys::bin("codex"));
     cmd.args(["exec", "--json", "--skip-git-repo-check"]);
     match r.p.mode {
@@ -411,15 +410,8 @@ fn build(r: &Req) -> (Command, Option<String>) {
     if r.tid.is_some() || r.last {
         cmd.arg("resume");
     }
-    for (k, (m, b)) in imgs.iter().enumerate() {
-        let n = format!(
-            "noname-{}-{t}-{k}.{}",
-            std::process::id(),
-            crate::img::ext(m)
-        );
-        if let Some(f) = crate::sys::tmp_write(&n, b) {
-            cmd.arg("-i").arg(f);
-        }
+    for f in r.imgs {
+        cmd.arg("-i").arg(f);
     }
     if r.tid.is_none() && r.last {
         cmd.arg("--last");
@@ -476,7 +468,7 @@ mod tests {
             t: 0,
             effort: "",
         };
-        let (cmd, i) = c.build(&p);
+        let (cmd, i) = c.build(&p, &[]);
         let v = cmd
             .get_args()
             .map(|s| s.to_string_lossy().to_string())
