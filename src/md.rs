@@ -286,12 +286,16 @@ fn cells(r: &str) -> Vec<String> {
     v
 }
 
+/// Whether `r` is the line between the header of a table and its rows.
+fn issep(r: &str) -> bool {
+    let r = r.trim();
+    r.starts_with('|') && r.contains('-') && r.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// Draws the table `rows`; the second one is the separator.
 fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>, us: &mut Vec<String>) {
-    let issep =
-        |r: &str| r.trim().chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && r.contains('-');
     let al: Vec<bool> = rows
-        .iter()
-        .find(|r| issep(r))
+        .get(1)
         .map(|r| {
             r.trim()
                 .trim_matches('|')
@@ -303,7 +307,13 @@ fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>, us: &mut Vec
                 .collect()
         })
         .unwrap_or_default();
-    let rows: Vec<&str> = rows.iter().copied().filter(|r| !issep(r)).collect();
+    // further down, a row of dashes is content
+    let rows: Vec<&str> = rows
+        .iter()
+        .take(1)
+        .chain(rows.iter().skip(2))
+        .copied()
+        .collect();
     let rows = &rows[..];
     let rs: Vec<Vec<Vec<(String, Style)>>> = rows
         .iter()
@@ -526,7 +536,8 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
     let mut it = s.lines().peekable();
     while let Some(raw) = it.next() {
         let t = raw.trim_start();
-        if inf == 0 && t.starts_with('|') {
+        if inf == 0 && t.starts_with('|') && (!tb.is_empty() || it.peek().is_some_and(|n| issep(n)))
+        {
             tb.push(raw);
             continue;
         }
@@ -535,8 +546,9 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
             tb.clear();
         }
         let n = t.len() - t.trim_start_matches('`').len();
-        // a shorter fence is part of the code
-        if n >= 3 && n >= inf {
+        // a shorter fence is part of the code, and a backtick after an opening one makes it
+        // inline code
+        if n >= 3 && n >= inf && (inf > 0 || !t[n..].contains('`')) {
             inf = if inf == 0 { n } else { 0 };
             continue;
         }
@@ -847,5 +859,28 @@ mod tests {
             c.iter().flat_map(|g| g.values()).map(|e| e.0.len()).sum()
         });
         assert!(kept < 2000, "lines kept in the cache: {kept}");
+    }
+
+    #[test]
+    fn inline_code_in_three_backticks_opens_no_fence() {
+        let v = plain("```ls -la``` lists all files.\n\nThen **run** it.");
+        assert!(v[0].contains("lists all files"), "{v:?}");
+        assert_eq!(v.last().map(String::as_str), Some("Then run it."), "{v:?}");
+    }
+
+    #[test]
+    fn table_rows_of_dashes_stay() {
+        let v = plain("| opt | default |\n|---|---|\n| - | - |\n| - | - |\nend");
+        assert_eq!(v.len(), 5, "{v:?}");
+    }
+
+    #[test]
+    fn a_line_with_bars_is_no_table() {
+        let s = "|x| is the absolute value of x";
+        assert_eq!(plain(s), [s]);
+    }
+
+    fn plain(s: &str) -> Vec<String> {
+        md(s, 60, &mdt()).iter().map(text).collect()
     }
 }
