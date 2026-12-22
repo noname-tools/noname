@@ -51,7 +51,8 @@ pub(crate) struct Sheet {
 fn look(a: &App, w: usize) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     (w, a.open, mdt()).hash(&mut h);
-    [MU(), CY(), GR(), RD(), PE(), PK(), LI(), L2(), BASE()].hash(&mut h);
+    [FG(), WH(), FA(), BASE()].hash(&mut h);
+    [MU(), CY(), GR(), RD(), PE(), PK(), LI(), L2()].hash(&mut h);
     h.finish()
 }
 
@@ -271,7 +272,8 @@ impl Sheet {
         }
         let changed = now.iter().zip(&self.parts).filter(|(s, p)| s.0 != p.sum);
         let last = self.parts.back().map(|p| p.r.end);
-        if changed.count() > CHANGED || last.is_none_or(|l| n > l + LOADED) {
+        let other = changed.count() > CHANGED || last.is_none_or(|l| n > l + LOADED);
+        if look != self.look || other {
             self.clear(a);
             now.clear();
             (self.look, self.w) = (look, w);
@@ -419,9 +421,12 @@ mod tests {
             a.open = seed % 5 == 4;
             a.bs = (0..200).map(|i| block(hsh(seed, i))).collect();
             let mut s = Sheet::default();
-            for step in 0..8 {
-                assert_eq!(all(&mut s, &a, 60), body(&a, 60), "seed {seed} step {step}");
-                let text: Vec<String> = body(&a, 60).iter().map(plain).collect();
+            for step in 0..12 {
+                // from time to time the window changes, or the details open and close
+                let w = [60, 60, 60, 41, 41, 90][step as usize % 6];
+                a.open ^= step % 5 == 4;
+                assert_eq!(all(&mut s, &a, w), body(&a, w), "seed {seed} step {step}");
+                let text: Vec<String> = body(&a, w).iter().map(plain).collect();
                 assert!(a.btx.borrow().iter().eq(&text), "seed {seed} step {step}");
                 a.t += 1;
                 let n = hsh(seed, 1000 + step);
