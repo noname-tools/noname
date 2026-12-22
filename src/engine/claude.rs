@@ -3923,13 +3923,22 @@ impl App {
         if back.is_empty() {
             return;
         }
+        // a command is no message in the chat, so its own text goes back
+        let cmds: Vec<String> = back.iter().filter(|t| l.iscmd(t)).cloned().collect();
         l.held
             .splice(0..0, back.into_iter().map(|t| (t, Default::default())));
-        if self.unheld() {
-            self.bs.push(B::Sys(
-                "the message that waited is back in the input".into(),
-            ));
+        let found = self.unheld();
+        if !found && cmds.is_empty() {
+            return;
         }
+        if !cmds.is_empty() {
+            let own = std::mem::take(&mut self.inp);
+            let all: Vec<String> = cmds.into_iter().chain(Some(own)).collect();
+            self.setinp(all.join("\n").trim_end().to_string());
+        }
+        self.bs.push(B::Sys(
+            "the message that waited is back in the input".into(),
+        ));
     }
 
     #[cfg(unix)]
@@ -4007,6 +4016,11 @@ impl App {
                 "code mode is asking for permission, answer with the option number or n:\n{t}"
             ))),
             crate::cm::Se::Gone => self.cgone(),
+            crate::cm::Se::Back => {
+                self.busy = false;
+                self.sb = None;
+                self.takeback();
+            }
             crate::cm::Se::Fail(m) => {
                 self.cgone();
                 if let Some(l) = cl(&mut self.en) {
@@ -5169,7 +5183,8 @@ impl App {
     /// on request. The next message starts Code Mode again.
     #[cfg(unix)]
     fn uncode(&mut self) -> io::Result<()> {
-        if cl(&mut self.en).and_then(|l| l.cs.take()).is_none() {
+        // a code session that ended by itself left turns behind too
+        if cl(&mut self.en).and_then(Lv::endcode).is_none() {
             return Ok(());
         }
         self.busy = false;
@@ -7368,8 +7383,18 @@ mod queue_tests {
         );
         a.estop();
         assert!(!a.busy);
+        assert_eq!(a.inp, "", "not before claude's box is seen to hold it");
+        let back = |a: &mut App, t: &[&str]| {
+            let c = cl(&mut a.en).and_then(|l| l.cs.as_mut()).expect("runs");
+            c.back = t.iter().map(|t| t.to_string()).collect();
+            a.csev(crate::cm::Se::Back);
+        };
+        back(&mut a, &["next"]);
         assert_eq!(a.inp, "next");
         assert!(!a.bs.iter().any(|b| matches!(b, B::U(..))));
+        a.inp.clear();
+        back(&mut a, &["/context"]);
+        assert_eq!(a.inp, "/context");
     }
 
     #[cfg(unix)]

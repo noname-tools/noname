@@ -806,8 +806,6 @@ impl App {
         }
         self.sb = None;
         self.bs.push(B::Sys("interrupted".into()));
-        #[cfg(unix)]
-        self.takeback();
         self.waits();
     }
 

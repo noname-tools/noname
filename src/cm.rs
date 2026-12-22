@@ -776,6 +776,8 @@ pub(crate) enum Se {
     Raw(String),
     /// The question that waited is gone without an answer from here.
     Gone,
+    /// Claude Code put messages back into its prompt box, they are in [`Sess::back`].
+    Back,
     Fail(String),
 }
 
@@ -817,7 +819,14 @@ pub(crate) struct Sess {
     /// The waiting messages that run as a turn of their own, until it prints something, and whether the
     /// transcript is past the turn before.
     goes: Option<(Vec<String>, bool)>,
-    /// The messages an esc took out of such a turn, for the input.
+    /// The messages an esc may put back into the prompt box, whether that esc is sent, and since when
+    /// the box is looked at for them.
+    look: Option<(
+        Vec<String>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        Option<Instant>,
+    )>,
+    /// The messages an esc did put back there, for the input.
     pub(crate) back: Vec<String>,
     /// Whether the prompt of the next turn came while the end of this one is still settling.
     more: bool,
@@ -855,8 +864,8 @@ fn shown(ps: &std::sync::Mutex<vt100::Parser>) -> String {
     ps.lock().map(|p| p.screen().contents()).unwrap_or_default()
 }
 
-/// Whether the prompt box on screen `sc` holds text: the `❯` line right below a border.
-fn typed(sc: &str) -> bool {
+/// The first line in the prompt box on screen `sc`: the `❯` line right below a border.
+fn boxed(sc: &str) -> Option<&str> {
     let v: Vec<&str> = sc
         .lines()
         .map(str::trim)
@@ -865,8 +874,31 @@ fn typed(sc: &str) -> bool {
     v.windows(2)
         .rev()
         .find_map(|w| w[1].strip_prefix('❯').filter(|_| w[0].starts_with('─')))
-        .is_some_and(|t| !t.trim().is_empty())
+        .map(str::trim)
 }
+
+/// Whether the prompt box on screen `sc` holds text.
+fn typed(sc: &str) -> bool {
+    boxed(sc).is_some_and(|t| !t.is_empty())
+}
+
+/// Whether the prompt box on screen `sc` holds one of `texts`, as Claude Code shows them. Its own hints
+/// stand in the box too, so any text is not enough.
+fn holds(sc: &str, texts: &[String]) -> bool {
+    boxed(sc).is_some_and(|b| {
+        b.starts_with("[Pasted text")
+            || b.starts_with("[Image")
+            || texts.iter().any(|t| {
+                let t = clean(t);
+                let line = t.trim_start().lines().next().unwrap_or_default();
+                let head: String = line.chars().take(30).collect();
+                !head.is_empty() && b.starts_with(head.trim_end())
+            })
+    })
+}
+
+/// How long Claude Code may take after esc to put a message back into its prompt box.
+const LOOK: Duration = Duration::from_millis(1500);
 
 /// How the note starts that Claude Code writes when the user interrupts a turn.
 const CUT: &str = "[Request interrupted";
@@ -1044,6 +1076,7 @@ impl Sess {
             cold: false,
             wait: vec![],
             goes: None,
+            look: None,
             back: vec![],
             more: false,
             next: None,
@@ -1070,6 +1103,8 @@ impl Sess {
     }
 
     pub(crate) fn send(&mut self, t: &str, imgs: &[(&str, &[u8])]) -> Result<(), String> {
+        // a message that came back is noticed before this one is typed behind it
+        self.looked();
         if self.busy && self.pend.is_none() {
             // Claude Code takes it in during the turn or runs it after the turn
             self.wait.push(t.to_string());
@@ -1199,15 +1234,19 @@ impl Sess {
 
     /// Ends the turn. Claude Code runs what waits as the next one, so that stays busy.
     pub(crate) fn int(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         if !self.wait.is_empty()
             && self.pend.is_none()
             && let Ok(mut w) = self.w.try_clone()
         {
+            let sent = std::sync::Arc::new(AtomicBool::new(false));
+            let done = std::sync::Arc::clone(&sent);
             // behind the messages still being typed, so that they all wait when it arrives
             self.keys.run(move || {
                 std::thread::sleep(Duration::from_millis(300));
                 // lint-allow(drop-call-result): a dead terminal is noticed through the child exiting, not here
                 let _ = feed(&mut w, b"\x1b");
+                done.store(true, SeqCst);
             });
             // lint-allow(drop-call-result): the stop file is usually absent, and a stale one would end the next turn
             let _ = std::fs::remove_file(&self.sig);
@@ -1215,16 +1254,21 @@ impl Sess {
             self.sl = None;
             self.bad = None;
             self.told();
-            self.goes = Some((std::mem::take(&mut self.wait), false));
+            let texts = std::mem::take(&mut self.wait);
+            // the turn may have ended by itself just now: this esc then hits the waiting messages
+            self.look = Some((texts.clone(), sent, None));
+            self.goes = Some((texts, false));
             self.act = false;
             self.more = false;
             self.next = Some(Instant::now());
             self.cut = None;
             return;
         }
-        // Claude Code puts a prompt without an answer back into its box, which is emptied later
-        self.back = self.goes.take().map(|g| g.0).unwrap_or_default();
-        self.esc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Claude Code puts a prompt without an answer back into its box, its screen tells whether it did
+        if let Some((texts, _)) = self.goes.take() {
+            self.look = Some((texts, std::sync::Arc::new(AtomicBool::new(true)), None));
+        }
+        self.esc.fetch_add(1, SeqCst);
         self.put(b"\x1b");
         self.cold |= self.pend.take().is_some();
         self.sl = None;
@@ -1239,6 +1283,32 @@ impl Sess {
 
     fn screen(&self) -> String {
         shown(&self.ps)
+    }
+
+    /// Takes the messages an esc put back into the prompt box; the turn they were for does not run.
+    fn looked(&mut self) {
+        let sc = self.screen();
+        let Some((texts, sent, since)) = &mut self.look else {
+            return;
+        };
+        if !sent.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if !holds(&sc, texts) {
+            if since.get_or_insert_with(Instant::now).elapsed() >= LOOK {
+                self.look = None;
+            }
+            return;
+        }
+        self.back = std::mem::take(texts);
+        self.look = None;
+        self.goes = None;
+        self.next = None;
+        self.more = false;
+        self.sd = None;
+        self.busy = false;
+        // the box is emptied before the next message is typed
+        self.cut = Some(Instant::now());
     }
 
     fn end(&mut self, out: &mut Vec<Se>) {
@@ -1264,8 +1334,13 @@ impl Sess {
     /// Takes the messages that prompt `t` in the transcript holds off the waiting ones.
     fn took(&mut self, t: &str) {
         let t = crate::engine::claude::bare(t);
-        self.wait
-            .retain(|w| !t.contains(&crate::engine::claude::bare(w)));
+        let waits = |w: &String| !t.contains(&crate::engine::claude::bare(w));
+        self.wait.retain(waits);
+        // one the turn took in while esc was on its way does not run after it
+        if let Some(g) = &mut self.goes {
+            g.0.retain(waits);
+            self.goes.take_if(|g| g.0.is_empty());
+        }
     }
 
     /// Passes on the question on screen `sc`, unless it is the one that was asked or just answered.
@@ -1429,6 +1504,10 @@ impl Sess {
         self.lp = Instant::now();
         let stop = self.sig.exists();
         self.read(&mut out);
+        self.looked();
+        if !self.back.is_empty() {
+            out.push(Se::Back);
+        }
         if stop && !self.busy {
             // lint-allow(drop-call-result): a stop file that stays is seen and removed on the next poll
             let _ = std::fs::remove_file(&self.sig);
@@ -1884,6 +1963,7 @@ pub(crate) mod tests {
             cold: false,
             wait: vec![],
             goes: None,
+            look: None,
             back: vec![],
             more: false,
             next: None,
@@ -2151,7 +2231,7 @@ pub(crate) mod tests {
     #[test]
     fn a_message_that_waits_at_esc_goes_next_and_comes_back_at_a_second_one() {
         use std::io::Read;
-        for answered in [false, true] {
+        for returns in [false, true] {
             let (mut s, tty) = fake(None, "Working… (esc to interrupt)");
             raw(&tty);
             s.send("NEXT", &[]).expect("sent");
@@ -2165,11 +2245,7 @@ pub(crate) mod tests {
             }
 
             let user = |t: &str| json!({"type": "user", "uuid": "u", "message": {"content": t}});
-            let mut lines = format!("{}\n{}\n", user(CUT), user("NEXT"));
-            if answered {
-                let a = json!({"type": "assistant", "message": {"content": []}});
-                lines += &format!("{a}\n");
-            }
+            let lines = format!("{}\n{}\n", user(CUT), user("NEXT"));
             std::fs::write(&s.tr, lines).unwrap();
             let mut out = vec![];
             s.read(&mut out);
@@ -2177,9 +2253,71 @@ pub(crate) mod tests {
             assert!(!out.iter().any(|e| matches!(e, Se::Done(_))));
             s.int();
             assert!(!s.busy);
-            let back: &[&str] = if answered { &[] } else { &["NEXT"] };
-            assert_eq!(s.back, back);
+            // no answer in the transcript says nothing, the box of Claude Code does
+            assert!(looks(&mut s, "").is_empty());
+            if returns {
+                assert_eq!(looks(&mut s, "NEXT"), ["NEXT"]);
+            } else {
+                // it went on with the message, what stands there much later is something else
+                std::thread::sleep(LOOK);
+                assert!(looks(&mut s, "").is_empty());
+                assert!(looks(&mut s, "NEXT").is_empty());
+            }
         }
+    }
+
+    /// Shows `text` in the prompt box of `s` and returns what `s` takes back from there.
+    #[cfg(unix)]
+    fn looks(s: &mut Sess, text: &str) -> Vec<String> {
+        let r = "\u{2500}".repeat(40);
+        let sc = format!("\x1b[2J\x1b[H{r}\r\n❯ {text}\r\n{r}\r\n  shift+tab\r\n esc to interrupt");
+        s.ps.lock().unwrap().process(sc.as_bytes());
+        s.looked();
+        std::mem::take(&mut s.back)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_esc_hit_as_its_turn_started_comes_back() {
+        use std::io::Read;
+        let (mut s, tty) = fake(None, "Working… (esc to interrupt)");
+        raw(&tty);
+        s.send("NEXT", &[]).expect("sent");
+        s.int();
+        let mut f = std::fs::File::from(tty);
+        let (mut got, mut b) = (vec![], [0; 64]);
+        while !String::from_utf8_lossy(&got).contains("\r\x1b") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(looks(&mut s, "Press up to edit queued messages").is_empty());
+        assert_eq!(looks(&mut s, "NEXT"), ["NEXT"]);
+        assert!(!s.busy && !s.goes_next());
+
+        s.send("MORE", &[]).expect("sent");
+        got.clear();
+        while !got.ends_with(b"\r") {
+            let n = f.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        assert!(got.starts_with(b"\x1b[200~") || got.starts_with(b"\x03"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_taken_in_as_esc_came_does_not_keep_the_turn_busy() {
+        let (mut s, _tty) = fake(None, "Working… (esc to interrupt)");
+        s.send("taken in", &[]).expect("sent");
+        s.int();
+        let lines = [
+            json!({"type": "attachment", "uuid": "a", "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "taken in"}}),
+            json!({"type": "assistant", "message": {"content": []}}),
+            json!({"type": "user", "uuid": "u", "message": {"content": CUT}}),
+        ];
+        std::fs::write(&s.tr, lines.map(|l| format!("{l}\n")).concat()).unwrap();
+        s.read(&mut vec![]);
+        assert!(!s.busy);
     }
 
     #[test]
