@@ -201,6 +201,8 @@ fn cache() -> PathBuf {
     sys::cachedir().join("src")
 }
 
+const OFFLINE: &str = "could not reach github  ·  check your internet, or try again in an hour";
+
 fn ok(c: &mut Command) -> bool {
     sys::ran(c.env("GIT_TERMINAL_PROMPT", "0"))
 }
@@ -318,7 +320,7 @@ fn run(force: bool) -> Up {
             .arg(&c)
             .args(["fetch", "--quiet", "origin"]))
         {
-            return Up::Fail("could not reach github".into());
+            return Up::Fail(OFFLINE.into());
         }
     } else {
         rm(&c);
@@ -327,7 +329,7 @@ fn run(force: bool) -> Up {
             let _ = std::fs::create_dir_all(p);
         }
         if !ok(Command::new(&git).args(["clone", "--quiet", URL]).arg(&c)) {
-            return Up::Fail("could not reach github".into());
+            return Up::Fail(OFFLINE.into());
         }
     }
     let remote = out(Command::new(&git)
@@ -372,7 +374,10 @@ fn run(force: bool) -> Up {
         return Up::Fail("unknown install path".into());
     };
     if let Err(e) = swap(&nb, &me) {
-        return Up::Fail(format!("install failed: {e}"));
+        return Up::Fail(format!(
+            "the new version was not installed: {}  ·  check that you may write the noname program",
+            sys::why(&e)
+        ));
     }
     Up::Ready(remote.chars().take(7).collect())
 }
@@ -551,7 +556,7 @@ fn find(
     let mut all = Vec::new();
     for page in 1..=PAGES {
         let Some(mut p) = get(page) else {
-            return Err(Up::Fail("could not reach github".into()));
+            return Err(Up::Fail(OFFLINE.into()));
         };
         let end = p.len() < PER_PAGE;
         all.append(&mut p);
@@ -585,7 +590,7 @@ fn fetch(curl: &Path, tar: &Path, url: &str, want: &str, d: &Path, name: &str, t
         .arg(&arc)
         .arg(url))
     {
-        return Up::Fail("download failed".into());
+        return Up::Fail("the download failed  ·  check your internet and try again".into());
     }
     match std::fs::read(&arc) {
         Ok(b) if hex(&Sha256::digest(&b)) == want => {}
@@ -605,7 +610,10 @@ fn fetch(curl: &Path, tar: &Path, url: &str, want: &str, d: &Path, name: &str, t
         return Up::Fail("unknown install path".into());
     };
     if let Err(e) = swap(&nb, &me) {
-        return Up::Fail(format!("install failed: {e}"));
+        return Up::Fail(format!(
+            "the new version was not installed: {}  ·  check that you may write the noname program",
+            sys::why(&e)
+        ));
     }
     Up::Ready(tag)
 }

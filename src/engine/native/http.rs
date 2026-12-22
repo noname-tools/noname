@@ -49,13 +49,11 @@ fn spawn(cfg: String) -> Result<Child, String> {
     crate::engine::claude::guard_pub(&mut cmd);
     let mut ch = cmd
         .spawn()
-        // lint-allow(flattened-error): the message is shown in the chat, which takes text
-        .map_err(|e| format!("curl failed to start: {e}"))?;
+        .map_err(|e| format!("curl failed to start: {}", crate::sys::why(&e)))?;
     crate::engine::claude::track_child(&ch);
     let mut si = ch.stdin.take().ok_or("curl has no stdin")?;
     si.write_all(cfg.as_bytes())
-        // lint-allow(flattened-error): the message is shown in the chat, which takes text
-        .map_err(|e| format!("curl did not take the request: {e}"))?;
+        .map_err(|e| format!("curl did not take the request: {}", crate::sys::why(&e)))?;
     Ok(ch)
 }
 
@@ -83,10 +81,26 @@ fn finish(ch: &mut Child) -> Result<(), String> {
     if let Some(er) = ch.stderr.as_mut() {
         let _ = er.read_to_string(&mut e);
     }
-    Err(match e.trim() {
-        "" => format!("request failed ({st})"),
-        m => m.lines().last().unwrap_or(m).to_string(),
+    Err(match st.code().and_then(unreachable) {
+        Some(m) => m.into(),
+        None => match e.trim() {
+            "" => format!("request failed ({st})"),
+            m => m.lines().last().unwrap_or(m).to_string(),
+        },
     })
+}
+
+/// curl's exit codes for "no connection", in plain words.
+fn unreachable(code: i32) -> Option<&'static str> {
+    match code {
+        6 => {
+            Some("the server's address was not found  ·  check your internet and the provider url")
+        }
+        7 => Some("no connection to the server  ·  check that it runs and your internet works"),
+        28 => Some("the server did not answer in time  ·  send the message again"),
+        35 => Some("no secure connection to the server  ·  check the provider url (https)"),
+        _ => None,
+    }
 }
 
 /// POSTs `body`, calls `line` for every line of the answer as it streams in and returns the
@@ -192,6 +206,14 @@ pub(crate) fn serve(answers: Vec<(String, bool)>) -> (u16, std::sync::mpsc::Rece
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_network_is_said_in_words() {
+        for c in [6, 7, 28, 35] {
+            assert!(unreachable(c).is_some_and(|m| !m.contains("curl")), "{c}");
+        }
+        assert_eq!(unreachable(22), None);
+    }
 
     #[test]
     fn config_quotes_everything() {

@@ -154,6 +154,34 @@ pub(crate) struct Cli<P: Proto> {
     err: String,
     /// Whether the current run showed any reply text.
     said: bool,
+    /// Whether the CLI reported an error of this run itself.
+    erred: bool,
+}
+
+/// `why` a run of the CLI `name` failed, with what the user can do about it.
+fn advice(name: &str, why: &str) -> String {
+    let l = why.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|w| l.contains(w));
+    let num = |n: &str| {
+        l.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == n)
+    };
+    if num("429") || has(&["rate limit", "usage limit", "quota"]) {
+        format!("the usage limit is reached ({why})  ·  send the message again later")
+    } else if num("401") || has(&["unauthorized", "not logged in", "please log in"]) {
+        format!("you are not signed in ({why})  ·  run `{name}` once in a terminal and sign in")
+    } else if has(&[
+        "could not resolve",
+        "network is unreachable",
+        "network error",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+    ]) {
+        format!("no connection ({why})  ·  check the internet and send the message again")
+    } else {
+        format!("{why}  ·  send the message again")
+    }
 }
 
 impl<P: Proto> Cli<P> {
@@ -189,6 +217,7 @@ impl<P: Proto> Cli<P> {
             imgs: vec![],
             err: String::new(),
             said: false,
+            erred: false,
         }
     }
 
@@ -289,6 +318,7 @@ impl<P: Proto> Engine for Cli<P> {
         self.p.begin(fresh);
         self.err.clear();
         self.said = false;
+        self.erred = false;
         self.told = !p.text.starts_with('/');
         let mut pre = vec![];
         if self.told {
@@ -421,11 +451,20 @@ impl<P: Proto> Engine for Cli<P> {
             self.drop_imgs();
             let mut v = self.p.finish();
             if let Some(status) = failed {
-                if !self.said && !v.iter().any(|x| matches!(x, Ev::Reply(_))) {
-                    v.push(Ev::Reply(format!(
-                        "**{}:** {}",
+                let own = format!("**{}:**", P::NAME);
+                let told = v
+                    .iter()
+                    .any(|x| matches!(x, Ev::Reply(t) if t.starts_with(&own)));
+                if !told && !self.erred {
+                    let how = if self.said {
+                        "stopped in the middle of the answer"
+                    } else {
+                        "did not answer"
+                    };
+                    v.push(Ev::Err(format!(
+                        "{} {how}: {}",
                         P::NAME,
-                        self.failure(&status)
+                        advice(P::NAME, &self.failure(&status))
                     )));
                 }
                 v.push(Ev::Failed);
@@ -444,6 +483,10 @@ impl<P: Proto> Engine for Cli<P> {
         }
         let mut sid = None;
         let v = self.p.parse(&e, &mut sid);
+        let own = format!("**{}:**", P::NAME);
+        self.erred |= v
+            .iter()
+            .any(|x| matches!(x, Ev::Reply(t) if t.starts_with(&own)));
         self.said |= v.iter().any(|x| {
             matches!(
                 x,
@@ -682,9 +725,10 @@ mod tests {
         let mut a = cutter("bad");
         let i = a.users()[1];
         a.rewind(i, 1);
-        step_until(&mut a, |a| {
-            a.toast.as_ref().is_some_and(|t| t.0 == "rewind failed: no")
-        });
+        step_until(
+            &mut a,
+            |a| matches!(a.bs.last(), Some(crate::B::Err(t)) if t == "rewind did not work: no  ·  the chat is as it was"),
+        );
         assert_eq!(a.users().len(), 2);
         assert_eq!(a.en.as_ref().unwrap().session().as_deref(), Some("bad"));
     }
@@ -871,7 +915,7 @@ mod tests {
         let v = run(&mut c);
         assert!(
             v.iter().any(
-                |e| matches!(e, Ev::Reply(t) if t.starts_with("**fake:**") && t.contains("noname-no-such-flag"))
+                |e| matches!(e, Ev::Err(t) if t.starts_with("fake did not answer: ") && t.contains("noname-no-such-flag"))
             )
         );
         assert!(v.iter().any(|e| matches!(e, Ev::Failed)));
@@ -879,7 +923,44 @@ mod tests {
         let mut c = Cli::new(Fake(RefCell::new(vec![]), RUNS.to_vec()), vec![]);
         c.send(&prompt("hi")).unwrap();
         let v = run(&mut c);
-        assert!(!v.iter().any(|e| matches!(e, Ev::Reply(_) | Ev::Failed)));
+        assert!(
+            !v.iter()
+                .any(|e| matches!(e, Ev::Err(_) | Ev::Reply(_) | Ev::Failed))
+        );
+    }
+
+    #[test]
+    fn advice_is_not_picked_by_a_part_of_a_word() {
+        for (why, bad) in [
+            (
+                "thread 'main' panicked at core/src/codex.rs:4291:14",
+                "usage limit",
+            ),
+            ("cannot open the log in /home/u/.codex/log", "not signed in"),
+            ("MCP server files: connection closed", "check the internet"),
+        ] {
+            let m = advice("codex", why);
+            assert!(!m.contains(bad), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_run_that_dies_in_the_middle_of_an_answer_is_not_silent() {
+        let fails = Fake(RefCell::new(vec![]), vec!["--noname-no-such-flag"]);
+        let mut c = Cli::new(fails, vec![]);
+        c.send(&prompt("hi")).unwrap();
+        c.said = true;
+        let v = run(&mut c);
+        assert!(
+            v.iter().any(
+                |e| matches!(e, Ev::Err(t) if t.starts_with("fake stopped in the middle of the answer: "))
+            )
+        );
+        let m = advice("codex", "HTTP 429 Too Many Requests");
+        assert!(
+            m.starts_with("the usage limit is reached (") && m.ends_with("again later"),
+            "{m}"
+        );
     }
 
     #[test]

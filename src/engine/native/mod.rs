@@ -454,8 +454,8 @@ impl Turn {
             }
             let (p, model) = prov::split(&self.spec);
             if p.url.is_empty() {
-                self.ev(Ev::Reply(format!(
-                    "**native:** no provider `{}`. Built in: {}. Add one as a file in {}",
+                self.ev(Ev::Err(format!(
+                    "native did not answer: no provider `{}`  ·  built in: {}, or add one as a file in {}",
                     p.name,
                     prov::names().join(", "),
                     crate::engine::reg::dir()
@@ -463,8 +463,8 @@ impl Turn {
                 break;
             }
             if model.is_empty() {
-                self.ev(Ev::Reply(format!(
-                    "**native:** which model? `/model {}/MODEL` (list them with `/models {}`)",
+                self.ev(Ev::Err(format!(
+                    "native did not answer: no model is picked  ·  type /model {}/MODEL (list them with /models {})",
                     p.name, p.name
                 )));
                 break;
@@ -472,7 +472,7 @@ impl Turn {
             let key = match prov::key(&p) {
                 Ok(k) => k,
                 Err(m) => {
-                    self.ev(Ev::Reply(format!("**native:** {m}")));
+                    self.ev(Ev::Err(format!("native did not answer: {m}")));
                     break;
                 }
             };
@@ -512,13 +512,17 @@ impl Turn {
             let status = match r {
                 Ok(s) => s,
                 Err(e) => {
-                    self.ev(Ev::Reply(format!("**native:** {}", one(&e, 200))));
+                    self.ev(Ev::Err(format!("native did not answer: {}", one(&e, 300))));
                     break;
                 }
             };
             st.end(status);
             if let Some(e) = &st.err {
-                self.ev(Ev::Reply(format!("**{}:** {}", p.name, one(e, 300))));
+                self.ev(Ev::Err(format!(
+                    "{} did not answer: {}",
+                    p.name,
+                    advice(&p, status, &one(e, 300))
+                )));
                 break;
             }
             tok += st.tok;
@@ -737,7 +741,7 @@ impl Native {
         }
         let d = &self.dir;
         if let Err(e) = std::fs::create_dir_all(d) {
-            self.note(Ev::Sys(format!("session not saved: {e}")));
+            self.note(unsaved("this session was not saved", &e, d));
             return;
         }
         let mut s = json!({"cwd": cwd(), "model": self.spec, "t": now()}).to_string();
@@ -748,7 +752,7 @@ impl Native {
         s.push('\n');
         // transcripts hold whatever the tools read, so only the user may read them
         let f = d.join(format!("{}.jsonl", self.sid));
-        let pend = self.pend.clone();
+        let (pend, d) = (self.pend.clone(), d.clone());
         self.disk.run(move || {
             let mut o = std::fs::OpenOptions::new();
             o.write(true).create(true).truncate(true);
@@ -760,7 +764,7 @@ impl Native {
             if let Err(e) = r
                 && let Ok(mut p) = pend.lock()
             {
-                p.push(Ev::Sys(format!("session not saved: {e}")));
+                p.push(unsaved("this session was not saved", &e, &d));
             }
         });
     }
@@ -950,7 +954,11 @@ impl Engine for Native {
                 if let Err(e) = std::fs::create_dir_all(crate::sys::cfgdir())
                     .and_then(|()| std::fs::write(crate::sys::cfgfile("native-model"), arg))
                 {
-                    self.note(Ev::Sys(format!("model not saved: {e}")));
+                    self.note(unsaved(
+                        "the model choice was not saved",
+                        &e,
+                        std::path::Path::new(&crate::sys::cfgdir()),
+                    ));
                 }
                 Reply::Model(arg.to_string())
             }
@@ -1060,6 +1068,37 @@ fn providers_hint(dir: &str) -> String {
     format!(
         "add or change one: a file in `{dir}` with `url =`, `key = env:VAR`, `api = openai|anthropic`, `model =`"
     )
+}
+
+fn unsaved(what: &str, e: &std::io::Error, d: &std::path::Path) -> Ev {
+    Ev::Err(format!(
+        "{what}: {}  ·  check that you may write in {}",
+        crate::sys::why(e),
+        crate::shown_path(&d.to_string_lossy())
+    ))
+}
+
+/// The server's error `e` with HTTP status `status`, with what the user can do about it.
+fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
+    match status {
+        401 | 403 => {
+            let k = p.key.trim();
+            let at = if let Some(v) = k.strip_prefix("env:") {
+                format!("check the variable {v}")
+            } else if let Some(f) = k.strip_prefix("file:") {
+                format!("check the key in {f}")
+            } else {
+                format!("check the key of the provider {}", p.name)
+            };
+            format!("the API key was refused ({e})  ·  {at}")
+        }
+        429 => format!("the limit is reached ({e})  ·  wait a moment and send the message again"),
+        500.. => format!("the server has a problem ({e})  ·  send the message again later"),
+        // the same message would only fail the same way
+        404 => format!("{e}  ·  pick another model with /model"),
+        400 | 413 | 422 => format!("{e}  ·  /clear starts a new chat, /model picks another model"),
+        _ => format!("{e}  ·  send the message again"),
+    }
 }
 
 #[cfg(test)]
@@ -1468,6 +1507,24 @@ mod tests {
             last,
             json!({"role": "assistant", "content": "\nStep 1, step 2"})
         );
+    }
+
+    #[test]
+    fn a_refused_key_and_a_reached_limit_say_what_to_do() {
+        let p = prov::Prov {
+            name: "x".into(),
+            url: "http://localhost".into(),
+            key: "env:X_API_KEY".into(),
+            api: prov::Api::Openai,
+            model: String::new(),
+        };
+        let m = advice(&p, 401, "HTTP 401 without a message");
+        assert!(m.ends_with("check the variable X_API_KEY"), "{m}");
+        assert!(advice(&p, 429, "slow down").starts_with("the limit is reached (slow down)"));
+        for s in [400, 404, 413] {
+            let m = advice(&p, s, "no such model");
+            assert!(m.contains("/model") && !m.contains("again"), "{m}");
+        }
     }
 
     #[test]

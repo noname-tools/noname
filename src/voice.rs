@@ -187,8 +187,7 @@ pub(crate) fn fetch(m: &'static Model) -> Receiver<Result<(), String>> {
 fn get(m: &Model) -> Result<(), String> {
     let curl = sys::systool("curl").ok_or("needs curl")?;
     let d = dir();
-    // lint-allow(flattened-error): the error type is a String shown to the user
-    std::fs::create_dir_all(&d).map_err(|e| format!("no voice folder: {e}"))?;
+    std::fs::create_dir_all(&d).map_err(|e| format!("no voice folder: {}", sys::why(&e)))?;
     sweep();
     if cli(m.cli).is_none() {
         let (name, sha) = engine().ok_or("no whisper.cpp build for this system")?;
@@ -219,9 +218,12 @@ fn dl(curl: &Path, url: &str, to: &Path, sha: &str) -> Result<(), String> {
     );
     let why = match ok.then(|| sha_file(to)) {
         Some(Ok(s)) if s == sha => return Ok(()),
-        Some(Ok(_)) => format!("{url} does not match its checksum, removed"),
-        Some(Err(e)) => format!("could not read the download of {url}: {e}"),
-        None => format!("download failed: {url}"),
+        Some(Ok(_)) => format!("{url} does not match its checksum, removed  ·  try /voice again"),
+        Some(Err(e)) => format!(
+            "could not read the download of {url}: {}  ·  try /voice again",
+            crate::sys::why(&e)
+        ),
+        None => format!("download failed: {url}  ·  check your internet and try /voice again"),
     };
     rm(to);
     Err(why)
@@ -273,8 +275,7 @@ impl Rec {
     #[cfg(unix)]
     pub(crate) fn start() -> Result<Rec, String> {
         let w = wav();
-        // lint-allow(flattened-error): the error type is a String shown to the user
-        sys::private_dir(&dir()).map_err(|e| format!("no voice folder: {e}"))?;
+        sys::private_dir(&dir()).map_err(|e| format!("no voice folder: {}", sys::why(&e)))?;
         sweep();
         rm(&w);
         let ws = w.to_string_lossy().to_string();
@@ -321,8 +322,7 @@ impl Rec {
     /// Starts recording 16 kHz mono through the Windows MCI wave device.
     #[cfg(windows)]
     pub(crate) fn start() -> Result<Rec, String> {
-        // lint-allow(flattened-error): the error type is a String shown to the user
-        std::fs::create_dir_all(dir()).map_err(|e| format!("no voice folder: {e}"))?;
+        std::fs::create_dir_all(dir()).map_err(|e| format!("no voice folder: {}", sys::why(&e)))?;
         sweep();
         mci("close nnrec");
         if mci("open new type waveaudio alias nnrec") != 0 {
@@ -428,8 +428,7 @@ fn run(m: &Model, w: &Path) -> Result<String, String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        // lint-allow(flattened-error): the error type is a String shown to the user
-        .map_err(|e| format!("could not run {}: {e}", m.cli))?;
+        .map_err(|e| format!("could not run {}: {}", m.cli, sys::why(&e)))?;
     let t = clean(&String::from_utf8_lossy(&o.stdout));
     if t.is_empty() {
         Err("heard nothing".into())
@@ -473,7 +472,11 @@ impl crate::App {
             chosen()
         } else if let Some(m) = find(a) {
             if let Err(e) = choose(m) {
-                self.toast(format!("voice  could not remember {}  {e}", m.name));
+                self.fail(format!(
+                    "voice {} is used but not remembered: {}  ·  check your config folder",
+                    m.name,
+                    crate::sys::why(&e)
+                ));
             }
             Some(m)
         } else {
@@ -494,7 +497,7 @@ impl crate::App {
         }
         match Rec::start() {
             Ok(r) => self.vrec = Some(r),
-            Err(e) => self.toast(format!("voice  {e}")),
+            Err(e) => self.fail(format!("voice did not work: {e}")),
         }
     }
 
@@ -530,7 +533,7 @@ impl crate::App {
                 }
                 Ok(Err(e)) => {
                     self.vjob = None;
-                    self.bs.push(B::Sys(format!("voice  {e}")));
+                    self.fail(format!("voice was not set up: {e}"));
                 }
                 Err(_) => {
                     let t = format!(
@@ -560,7 +563,9 @@ impl crate::App {
                             t.chars().for_each(|c| self.ins(c));
                             self.toast = None;
                         }
-                        Err(e) => self.toast(format!("voice  {e}")),
+                        Err(e) => {
+                            self.fail(format!("voice did not work: {e}  ·  try /voice again"))
+                        }
                     }
                 }
             }

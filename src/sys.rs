@@ -366,8 +366,13 @@ pub fn guard(c: &mut Command) -> &mut Command {
 /// Why something with a file or a program did not work, in plain words.
 pub(crate) fn why(e: &std::io::Error) -> String {
     use std::io::ErrorKind as K;
+    // an error noname wrote itself already says it
+    if e.get_ref().is_some() {
+        return e.to_string();
+    }
     match e.kind() {
         K::NotFound => "it does not exist".into(),
+        K::AlreadyExists => "something with that name is already there".into(),
         K::PermissionDenied => "no permission".into(),
         K::StorageFull | K::QuotaExceeded => "the disk is full".into(),
         K::ReadOnlyFilesystem => "the disk is read-only".into(),
@@ -1398,19 +1403,22 @@ pub fn setclip(t: &str) -> bool {
     else {
         return false;
     };
-    pour(ch, t.as_bytes().to_vec());
+    pour(p, ch, t.as_bytes().to_vec());
     true
 }
 
-/// Writes `b` into `ch` and reaps it on a thread: a clipboard tool that hangs must not hold up the window.
-fn pour(mut ch: Child, b: Vec<u8>) {
+/// Writes `b` into `ch`, the clipboard tool `p`, on a thread: one that hangs must not hold up the window.
+fn pour(p: &'static str, mut ch: Child, b: Vec<u8>) {
     std::thread::spawn(move || {
         if let Some(mut i) = ch.stdin.take() {
-            // lint-allow(drop-call-result): the clipboard tool may exit before reading, and launching it is all setclip reports
+            // lint-allow(drop-call-result): a tool that does not read also fails, which is reported below
             let _ = i.write_all(&b);
         }
-        // only reaps the tool, how it ended changes nothing
-        let _ = ch.wait();
+        if !ch.wait().is_ok_and(|s| s.success()) {
+            crate::report(format!(
+                "copying did not work: {p} failed  ·  mark the text with shift and the mouse instead"
+            ));
+        }
     });
 }
 
@@ -1871,6 +1879,14 @@ pub fn opacity_back() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn why_keeps_what_noname_said_and_drops_the_error_number() {
+        let own = std::io::Error::new(std::io::ErrorKind::NotFound, "claude not found, install it");
+        assert_eq!(why(&own), "claude not found, install it");
+        let os = std::io::Error::from_raw_os_error(2);
+        assert_eq!(why(&os), "it does not exist");
+    }
+
     #[cfg(unix)]
     #[test]
     // lint-allow(smoke-test): surviving the calls is the proof, a signal to pid 0 would end this test process
@@ -1969,7 +1985,7 @@ mod tests {
             .unwrap();
         let pid = i32::try_from(ch.id()).unwrap();
         let t = Instant::now();
-        pour(ch, vec![b'x'; 1 << 20]);
+        pour("sleep", ch, vec![b'x'; 1 << 20]);
         assert!(t.elapsed() < Duration::from_secs(30));
         // SAFETY: kill only sends a signal to the pid of our own child
         unsafe { libc::kill(pid, libc::SIGKILL) };

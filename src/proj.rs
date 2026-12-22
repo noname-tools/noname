@@ -34,7 +34,11 @@ fn read(p: impl AsRef<Path>) -> String {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            eprintln!("noname: cannot read {}: {e}", p.as_ref().display());
+            crate::report(format!(
+                "the project list could not be read: {}  ·  check {}",
+                sys::why(&e),
+                crate::shown_path(&p.as_ref().to_string_lossy())
+            ));
             String::new()
         }
     }
@@ -49,8 +53,16 @@ fn put(f: impl AsRef<Path>, t: impl AsRef<[u8]>) {
     }
     .and_then(|()| std::fs::write(f, t));
     if let Err(e) = r {
-        eprintln!("noname: cannot write {}: {e}", f.display());
+        lost(f, &e);
     }
+}
+
+fn lost(f: &Path, e: &std::io::Error) {
+    crate::report(format!(
+        "the project was not saved: {}  ·  check that you may write {}",
+        sys::why(e),
+        crate::shown_path(&f.to_string_lossy())
+    ));
 }
 
 /// Adds the line `l` to the end of `f` (making its folder first) and returns whether that worked; a
@@ -74,7 +86,7 @@ fn add(f: &Path, l: &str) -> bool {
         h.write_all(format!("{nl}{l}\n").as_bytes())
     });
     if let Err(e) = &r {
-        eprintln!("noname: cannot write {}: {e}", f.display());
+        lost(f, e);
     }
     r.is_ok()
 }
@@ -84,7 +96,11 @@ fn rm(p: impl AsRef<Path>) {
     if let Err(e) = std::fs::remove_file(p.as_ref())
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("noname: cannot remove {}: {e}", p.as_ref().display());
+        crate::report(format!(
+            "a file could not be removed: {}  ·  delete {} by hand",
+            sys::why(&e),
+            crate::shown_path(&p.as_ref().to_string_lossy())
+        ));
     }
 }
 
@@ -250,7 +266,7 @@ fn save_in(f: &Path, sid: &str, p: &str) {
     if n >= 2 * KEEP {
         let t: String = t.lines().skip(n - KEEP).map(|l| format!("{l}\n")).collect();
         if let Err(e) = sys::save(f, t) {
-            eprintln!("noname: cannot shorten {}: {e}", f.display());
+            lost(f, &e);
         }
     }
     add(f, &format!("{sid}\t{p}"));
@@ -282,7 +298,10 @@ fn safe(d: &Path) -> bool {
 pub(crate) fn announce(p: &str) {
     let d = live_dir();
     if let Err(e) = crate::sys::private_dir(Path::new(&d)) {
-        eprintln!("noname: cannot create {d}: {e}");
+        crate::report(format!(
+            "other noname windows cannot see this project: {}  ·  check {d}",
+            sys::why(&e)
+        ));
         return;
     }
     if !safe(Path::new(&d)) {
@@ -397,6 +416,20 @@ mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), [&old[..], b"\nTwo\n"].concat());
         // a list that cannot be written is not called saved
         assert_eq!(learn_in(d.path(), "Two"), ("Two".into(), false));
+        let _g = crate::ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let file = d.join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!add(&file.join("list"), "Three"));
+        save_in(&file.join("map"), "0123abcd", "Three");
+        let said = crate::errs().clone();
+        for f in ["file/list", "file/map"] {
+            let f = f.replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert!(
+                said.iter()
+                    .any(|m| m.starts_with("the project was not saved: ") && m.ends_with(&f)),
+                "{said:?}"
+            );
+        }
     }
 
     #[test]

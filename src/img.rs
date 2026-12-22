@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 /// Largest image size in bytes that is attached as it is; bigger images go through `shrink`.
 pub const MAX: usize = 3_750_000;
@@ -221,7 +222,11 @@ fn gone(p: &Path, r: std::io::Result<()>) {
     if let Err(e) = r
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("noname: cannot remove {}: {e}", p.display());
+        crate::report(format!(
+            "a temporary file could not be removed: {}  ·  delete {} by hand",
+            crate::sys::why(&e),
+            p.display()
+        ));
     }
 }
 
@@ -258,6 +263,7 @@ fn run(c: &mut Command) -> Result<Option<Vec<u8>>, ()> {
             _ => {
                 let _ = ch.kill();
                 let _ = ch.wait();
+                HUNG.store(true, SeqCst);
                 return Err(());
             }
         }
@@ -287,6 +293,7 @@ fn uris(b: &[u8]) -> Vec<PathBuf> {
 /// Reads the macOS clipboard (through `osascript`) and returns an image, image files, text or nothing.
 #[cfg(target_os = "macos")]
 pub fn clip() -> Clip {
+    HUNG.store(false, SeqCst);
     let Ok(dir) = crate::sys::tmpdir("clip") else {
         return Clip::Empty;
     };
@@ -321,6 +328,7 @@ pub fn clip_any() -> Clip {
 /// Reads the Windows clipboard and returns an image, image files, text or nothing.
 #[cfg(windows)]
 pub fn clip() -> Clip {
+    HUNG.store(false, SeqCst);
     clip_win(/* txt = */ false)
 }
 
@@ -469,6 +477,7 @@ fn clip_win_in(txt: bool, dir: &Path) -> Clip {
 /// Reads the clipboard through `wl-paste` or `xclip` and returns an image, image files, text or nothing.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn clip() -> Clip {
+    HUNG.store(false, SeqCst);
     let wl = std::env::var_os("WAYLAND_DISPLAY").is_some()
         && crate::sys::which("wl-paste").is_some()
         && !crate::sys::xclip_first();
@@ -535,6 +544,32 @@ pub fn clip() -> Clip {
     Clip::Empty
 }
 
+/// Set when a clipboard tool did not answer and was stopped.
+static HUNG: AtomicBool = AtomicBool::new(false);
+
+/// Why the last [`clip`] came back empty although the clipboard may hold something.
+pub(crate) fn trouble() -> Option<&'static str> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let tool = (std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && crate::sys::which("wl-paste").is_some())
+        || crate::sys::which("xclip").is_some();
+    #[cfg(any(windows, target_os = "macos"))]
+    let tool = true;
+    paste_trouble(tool, HUNG.swap(false, SeqCst))
+}
+
+fn paste_trouble(tool: bool, hung: bool) -> Option<&'static str> {
+    if !tool {
+        Some(
+            "pasting did not work: wl-paste or xclip is not installed  ·  install wl-clipboard (Wayland) or xclip",
+        )
+    } else if hung {
+        Some("pasting did not work: the clipboard tool did not answer  ·  try again")
+    } else {
+        None
+    }
+}
+
 fn text(b: Vec<u8>) -> Clip {
     let s = String::from_utf8_lossy(&b).into_owned();
     if s.is_empty() {
@@ -583,7 +618,10 @@ pub fn shrink(b: Vec<u8>) -> Result<(Vec<u8>, &'static str), usize> {
             match std::fs::read(&dst) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    eprintln!("noname: cannot read {}: {e}", dst.display());
+                    crate::report(format!(
+                        "the image could not be made smaller: {}  ·  attach a smaller one",
+                        crate::sys::why(&e)
+                    ));
                     None
                 }
             }
@@ -644,6 +682,13 @@ fn pdir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_that_failed_is_not_an_empty_clipboard() {
+        assert_eq!(paste_trouble(true, false), None);
+        assert!(paste_trouble(false, false).is_some_and(|m| m.contains("not installed")));
+        assert!(paste_trouble(true, true).is_some_and(|m| m.contains("did not answer")));
+    }
 
     #[cfg(unix)]
     #[test]

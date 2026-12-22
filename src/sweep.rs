@@ -11,6 +11,7 @@
 //! from `/resume`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, channel};
 
 use crate::sys;
@@ -54,6 +55,14 @@ impl Mode {
     }
 }
 
+/// Set when switching off could not be saved: this window must not move or delete anyway.
+static HALT: AtomicBool = AtomicBool::new(false);
+
+/// Whether this window keeps the files although the saved choice says otherwise.
+pub(crate) fn halted() -> bool {
+    HALT.load(SeqCst)
+}
+
 /// The saved choice; `off` when nothing was chosen.
 pub fn mode() -> Mode {
     // lint-allow(result-to-default): no file or an unreadable one means the choice was never made, so off
@@ -61,8 +70,14 @@ pub fn mode() -> Mode {
 }
 
 /// Saves the choice in the `clear-files` config file.
-pub fn set_mode(m: Mode) {
-    save("clear-files", m.name());
+///
+/// # Errors
+///
+/// Says why the file could not be written. Switching off still holds in this window then.
+pub fn set_mode(m: Mode) -> Result<(), String> {
+    let r = crate::scfg(&sys::cfgfile("clear-files"), m.name());
+    HALT.store(r.is_err() && m == Mode::Off, SeqCst);
+    r
 }
 
 /// The folder sessions are moved to: the saved one, or `cleared-sessions` in the config folder.
@@ -81,10 +96,14 @@ pub fn folder() -> String {
 }
 
 /// Saves the move folder; `~/` is expanded. Returns the folder as saved.
+///
+/// # Errors
+///
+/// Says why the folder was refused or could not be saved.
 pub fn set_folder(f: &str) -> Result<String, String> {
     let f = f.trim();
     if f.is_empty() {
-        return Err("no folder given".into());
+        return Err("no folder given  ·  type /clear-folder and the folder".into());
     }
     let f = match f.strip_prefix("~/") {
         Some(r) => Path::new(&sys::home())
@@ -94,22 +113,10 @@ pub fn set_folder(f: &str) -> Result<String, String> {
         None => f.to_string(),
     };
     if !Path::new(&f).is_absolute() {
-        return Err("give a full path".into());
+        return Err("not a full path  ·  start it with / or ~/".into());
     }
-    save("clear-folder", &f);
+    crate::scfg(&sys::cfgfile("clear-folder"), &f)?;
     Ok(f)
-}
-
-fn save(k: &str, v: &str) {
-    let f = sys::cfgfile(k);
-    if let Some(d) = Path::new(&f).parent()
-        && let Err(e) = std::fs::create_dir_all(d)
-    {
-        eprintln!("noname: cannot create {}: {e}", d.display());
-    }
-    if let Err(e) = sys::save(&f, v) {
-        eprintln!("noname: cannot save {f}: {e}");
-    }
 }
 
 /// Claude's own folder for the active profile (`~/.claude-<name>`, `CLAUDE_CONFIG_DIR` or `~/.claude`).
@@ -223,25 +230,26 @@ fn in_use(base: &Path, sid: &str) -> bool {
 }
 
 /// Moves or deletes the files of session `sid` under `base`; `to` is the move folder. Returns the
-/// line shown to the user.
-fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> String {
+/// line shown to the user, as an error when something could not be done.
+fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> Result<String, String> {
     let v = files(base, sid);
     if v.is_empty() {
-        return "no session files to clear".into();
+        return Ok("no session files to clear".into());
     }
     let short = &sid[..8];
     // our own claude was just stopped, but one behind a wrapper script can take a moment longer to end
     let mut tries = 5;
     while in_use(base, sid) {
         if tries == 0 {
-            return format!("{short} is open in another window, its files stay");
+            return Ok(format!("{short} is open in another window, its files stay"));
         }
         tries -= 1;
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let mut bad = 0;
+    let mut why = String::new();
     let dest = match m {
-        Mode::Off => return String::new(),
+        Mode::Off => return Ok(String::new()),
         Mode::Delete => None,
         Mode::Move => {
             let days = std::time::SystemTime::now()
@@ -251,12 +259,13 @@ fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> String {
         }
     };
     for r in &v {
-        let ok = match &dest {
-            Some(d) => mv(&base.join(r), &d.join(r)).is_ok(),
-            None => rm(&base.join(r)).is_ok(),
+        let done = match &dest {
+            Some(d) => mv(&base.join(r), &d.join(r)),
+            None => rm(&base.join(r)),
         };
-        if !ok {
+        if let Err(e) = done {
             bad += 1;
+            why = sys::why(&e);
         }
     }
     let n = v.len() - bad;
@@ -265,17 +274,24 @@ fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> String {
         None => format!("deleted {n} items of {short}"),
     };
     if bad > 0 {
-        format!("{what}  ·  {bad} failed, left in place")
+        let from = match &dest {
+            Some(_) => "moved away",
+            None => "deleted",
+        };
+        Err(format!(
+            "{bad} items of session {short} were not {from}: {why}  ·  they are still in {}",
+            crate::shown_path(&base.to_string_lossy())
+        ))
     } else {
-        what
+        Ok(what)
     }
 }
 
 /// Starts the work for the session `/clear` just left, if the option is on. The result line comes
 /// back on the receiver.
-pub fn start(sid: &str) -> Option<Receiver<String>> {
+pub fn start(sid: &str) -> Option<Receiver<Result<String, String>>> {
     let m = mode();
-    if m == Mode::Off || !valid(sid) {
+    if m == Mode::Off || halted() || !valid(sid) {
         return None;
     }
     let (tx, rx) = channel();
@@ -344,7 +360,7 @@ mod tests {
     fn move_keeps_the_layout_and_leaves_the_rest() {
         let b = tree();
         let to = b.join("out");
-        let s = run(b.path(), SID, Mode::Move, &to);
+        let s = run(b.path(), SID, Mode::Move, &to).unwrap();
         assert!(s.starts_with("moved 5 items"), "{s}");
         let d = std::fs::read_dir(&to)
             .unwrap()
@@ -366,7 +382,7 @@ mod tests {
     #[test]
     fn delete_removes_only_the_session() {
         let b = tree();
-        let s = run(b.path(), SID, Mode::Delete, &b.join("unused"));
+        let s = run(b.path(), SID, Mode::Delete, &b.join("unused")).unwrap();
         assert!(s.starts_with("deleted 5 items"), "{s}");
         assert!(files(b.path(), SID).is_empty());
         assert!(b.join("projects/-home-a/memory/MEMORY.md").exists());
@@ -384,7 +400,7 @@ mod tests {
         let me = std::process::id();
         note(SID, me);
         for m in [Mode::Delete, Mode::Move] {
-            let s = run(b.path(), SID, m, &b.join("out"));
+            let s = run(b.path(), SID, m, &b.join("out")).unwrap();
             assert_eq!(s, "0123abcd is open in another window, its files stay");
         }
         assert_eq!(files(b.path(), SID).len(), 5);
@@ -392,7 +408,7 @@ mod tests {
         note(SID, i32::MAX as u32);
         note("0123abcd-0000-4000-8000-00000000cafe", me);
         std::fs::write(b.join("sessions/1.json"), "{").unwrap();
-        let s = run(b.path(), SID, Mode::Delete, &b.join("out"));
+        let s = run(b.path(), SID, Mode::Delete, &b.join("out")).unwrap();
         assert!(s.starts_with("deleted 5 items"), "{s}");
     }
 
@@ -409,6 +425,36 @@ mod tests {
         assert_eq!(ymd(0), "1970-01-01");
         assert_eq!(ymd(20_416), "2025-11-24");
         assert_eq!(ymd(20_781), "2026-11-24");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_move_says_why() {
+        let b = tree();
+        let out = b.join("out");
+        std::fs::write(&out, "a file where the folder should be").unwrap();
+        let e = run(b.path(), SID, Mode::Move, &out).unwrap_err();
+        assert!(
+            e.starts_with("5 items of session 0123abcd were not moved away: "),
+            "{e}"
+        );
+        assert!(!e.contains("os error"), "{e}");
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_saved_is_not_shown_as_saved() {
+        let f = sys::cfgfile("clear-files");
+        // a folder in the way makes every write fail
+        std::fs::create_dir_all(&f).unwrap();
+        let e = set_mode(Mode::Move);
+        let halted_by_move = halted();
+        let off = set_mode(Mode::Off);
+        let halt = halted();
+        let started = start(SID).is_some();
+        std::fs::remove_dir(&f).unwrap();
+        HALT.store(false, SeqCst);
+        assert!(e.unwrap_err().starts_with("setting not saved: "));
+        assert!(off.is_err() && halt && !halted_by_move && !started);
     }
 
     #[test]

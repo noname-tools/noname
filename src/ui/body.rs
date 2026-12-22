@@ -212,7 +212,7 @@ pub(crate) fn kind(b: &B) -> u8 {
         B::Th(_) => 3,
         B::Tl(_) => 4,
         B::Ask(_) => 7,
-        B::Sys(_) | B::Qa(..) => 5,
+        B::Sys(_) | B::Err(_) | B::Qa(..) => 5,
         B::Rc(..) => 6,
     }
 }
@@ -754,6 +754,15 @@ pub(crate) fn part(
                     ]));
                 }
             }
+            B::Err(s) => {
+                for (j, l) in wrap(s, w - 4).into_iter().enumerate() {
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled(if j == 0 { "! " } else { "  " }, st(RD())),
+                        Span::styled(l, st(RD())),
+                    ]));
+                }
+            }
         }
     }
     v
@@ -837,6 +846,12 @@ mod group_tests {
             t0: 0,
             t1: 0,
         })
+    }
+
+    #[test]
+    fn an_error_line_is_marked() {
+        let t = shown(vec![B::Err("x did not work".into())], false);
+        assert!(t.iter().any(|l| l.contains("! x did not work")), "{t:?}");
     }
 
     fn shown(bs: Vec<B>, open: bool) -> Vec<String> {

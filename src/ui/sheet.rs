@@ -160,7 +160,7 @@ fn state(a: &App, r: Range<usize>, fly: Option<usize>, w: usize) -> (u64, bool) 
                 txt(&mut mix, q);
                 txt(&mut mix, s);
             }
-            B::Sys(s) => txt(&mut mix, s),
+            B::Sys(s) | B::Err(s) => txt(&mut mix, s),
             B::Rc(s, t) => {
                 txt(&mut mix, s);
                 moves |= !calm && a.t.saturating_sub(*t) < s.len() as u64 + 2;
