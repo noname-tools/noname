@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -43,6 +44,8 @@ impl Out {
 }
 
 const MAX: usize = 30_000;
+/// The largest file `read` and `edit` load.
+const MAXFILE: u64 = 64 << 20;
 const SKIP: [&str; 6] = [".git", "node_modules", "target", ".venv", "dist", "build"];
 
 /// A command line run by the platform shell.
@@ -155,11 +158,45 @@ pub(crate) fn run(n: &str, a: &Value, stop: &AtomicBool) -> Out {
     }
 }
 
+/// The text argument `k`. A missing one is an error and not "", so a call with a misspelled
+/// key cannot empty a file.
+fn text(a: &Value, k: &str) -> Result<String, Out> {
+    match a[k].as_str() {
+        Some(x) => Ok(x.to_string()),
+        None => Err(Out::err(format!("{k} is missing or not a string"))),
+    }
+}
+
+/// The text of regular file `p`. A device or a pipe could go on forever and a huge file fills
+/// the memory, so both are refused.
+fn load(p: &str) -> Result<String, Out> {
+    let bad = |e: std::io::Error| Out::err(format!("{p}: {e}"));
+    let m = std::fs::metadata(p).map_err(bad)?;
+    if m.is_dir() {
+        return Err(Out::err(format!("{p} is a folder")));
+    }
+    if !m.is_file() {
+        return Err(Out::err(format!("{p} is not a regular file")));
+    }
+    let mut t = String::new();
+    // files in /proc report a length of 0, so the read itself is limited too
+    std::fs::File::open(p)
+        .and_then(|f| f.take(MAXFILE + 1).read_to_string(&mut t))
+        .map_err(bad)?;
+    if t.len() as u64 > MAXFILE {
+        return Err(Out::err(format!(
+            "{p} is larger than {} MB, use grep or bash for a part of it",
+            MAXFILE >> 20
+        )));
+    }
+    Ok(t)
+}
+
 fn read(a: &Value) -> Out {
     let p = sv(a, "path");
-    let t = match std::fs::read_to_string(&p) {
+    let t = match load(&p) {
         Ok(t) => t,
-        Err(e) => return Out::err(format!("{p}: {e}")),
+        Err(o) => return o,
     };
     let off = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
     let lim = a["limit"].as_u64().unwrap_or(2000) as usize;
@@ -181,7 +218,10 @@ fn read(a: &Value) -> Out {
 
 fn write(a: &Value) -> Out {
     let p = sv(a, "path");
-    let c = sv(a, "content");
+    let c = match text(a, "content") {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
     if let Some(d) = Path::new(&p).parent()
         && !d.as_os_str().is_empty()
         && let Err(e) = std::fs::create_dir_all(d)
@@ -202,16 +242,25 @@ fn write(a: &Value) -> Out {
 
 fn edit(a: &Value) -> Out {
     let p = sv(a, "path");
-    let (mut old, mut new) = (sv(a, "old"), sv(a, "new"));
-    let t = match std::fs::read_to_string(&p) {
+    let (mut old, mut new) = match (text(a, "old"), text(a, "new")) {
+        (Ok(o), Ok(n)) => (o, n),
+        (Err(o), _) | (_, Err(o)) => return o,
+    };
+    let t = match load(&p) {
         Ok(t) => t,
-        Err(e) => return Out::err(format!("{p}: {e}")),
+        Err(o) => return o,
     };
     if old.is_empty() {
         return Out::err("old is empty");
     }
     // read shows lines without their \r, so the model writes plain line ends for a CRLF file
-    if old.contains('\n') && !old.contains('\r') && t.contains("\r\n") && !t.contains(&old) {
+    let crlf = t.matches("\r\n").count();
+    let plain = if old.contains('\n') {
+        !old.contains('\r') && crlf > 0 && !t.contains(&old)
+    } else {
+        crlf * 2 > t.matches('\n').count()
+    };
+    if plain {
         old = old.replace('\n', "\r\n");
         new = new.replace("\r\n", "\n").replace('\n', "\r\n");
     }
@@ -258,7 +307,14 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     };
     crate::engine::claude::track_child(&ch);
     let pipe = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || r.map(|r| drain(r, MAX)).unwrap_or_default())
+        let to = Arc::new(Mutex::new(Kept::default()));
+        let kept = to.clone();
+        let h = std::thread::spawn(move || {
+            if let Some(r) = r {
+                drain(r, MAX, &to);
+            }
+        });
+        (h, kept)
     };
     let o = pipe(
         ch.stdout
@@ -293,8 +349,14 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     #[cfg(unix)]
     crate::sys::kill(ch.id() as i32);
     crate::engine::claude::untrack_pid(ch.id() as i32);
-    let mut out = o.join().unwrap_or_default();
-    let er = e.join().unwrap_or_default();
+    // a daemon that left the group still holds them, so the wait for the rest has an end
+    let t1 = Instant::now();
+    while !(o.0.is_finished() && e.0.is_finished()) && t1.elapsed() < GRACE {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let got = |k: &Mutex<Kept>| k.lock().unwrap_or_else(PoisonError::into_inner).text();
+    let mut out = got(&o.1);
+    let er = got(&e.1);
     if !er.is_empty() {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
@@ -329,36 +391,52 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     }
 }
 
-/// Reads `r` to its end but keeps at most `max` bytes, so a command that prints without
-/// end cannot fill the memory. Bytes that are not UTF-8 are replaced, the rest of the output stays.
-fn drain(mut r: impl Read, max: usize) -> String {
-    let mut kept = Vec::new();
-    let mut cut = false;
+/// How long `bash` waits for the last output once the shell has ended.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// The output of a command as far as it was read.
+#[derive(Default)]
+struct Kept {
+    bytes: Vec<u8>,
+    cut: bool,
+    err: Option<std::io::Error>,
+}
+
+impl Kept {
+    /// The output as text. Bytes that are not UTF-8 are replaced, the rest stays.
+    fn text(&self) -> String {
+        let mut s = String::from_utf8_lossy(&self.bytes).into_owned();
+        if self.cut {
+            s.push_str("\n[output cut]");
+        }
+        if let Some(e) = &self.err {
+            s.push_str(&format!("\n[output unreadable: {e}]"));
+        }
+        s
+    }
+}
+
+/// Reads `r` to its end but keeps at most `max` bytes in `to`, so a command that prints
+/// without end cannot fill the memory.
+fn drain(mut r: impl Read, max: usize, to: &Mutex<Kept>) {
     let mut buf = [0u8; 8192];
-    let mut err = None;
     loop {
-        match r.read(&mut buf) {
+        let n = r.read(&mut buf);
+        let mut k = to.lock().unwrap_or_else(PoisonError::into_inner);
+        match n {
             Ok(0) => break,
             Ok(n) => {
-                let room = max.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-                cut |= n > room;
+                let room = max.saturating_sub(k.bytes.len());
+                k.bytes.extend_from_slice(&buf[..n.min(room)]);
+                k.cut |= n > room;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
-                err = Some(e);
+                k.err = Some(e);
                 break;
             }
         }
     }
-    let mut s = String::from_utf8_lossy(&kept).into_owned();
-    if cut {
-        s.push_str("\n[output cut]");
-    }
-    if let Some(e) = err {
-        s.push_str(&format!("\n[output unreadable: {e}]"));
-    }
-    s
 }
 
 /// Files under `root`, skipping version control and build folders.
@@ -465,6 +543,15 @@ fn search(pat: &str, path: &Path, g: &str) -> String {
     s
 }
 
+/// What ripgrep found. Status 1 means no match and 2 an error; when there is output all the same,
+/// only some of the files were unreadable.
+fn found(status: Option<i32>, out: &[u8], err: &[u8]) -> Result<String, Out> {
+    if status == Some(2) && out.is_empty() {
+        return Err(Out::err(String::from_utf8_lossy(err).trim()));
+    }
+    Ok(String::from_utf8_lossy(out).into_owned())
+}
+
 fn grep(a: &Value) -> Out {
     let pat = sv(a, "pattern");
     let path = {
@@ -489,7 +576,10 @@ fn grep(a: &Value) -> Out {
         // `--` keeps a path like `--pre=sh` from turning into an option that runs commands
         c.arg("--").arg(&path).stdin(Stdio::null());
         match c.output() {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Ok(o) => match found(o.status.code(), &o.stdout, &o.stderr) {
+                Ok(t) => t,
+                Err(o) => return o,
+            },
             Err(e) => return Out::err(format!("rg: {e}")),
         }
     } else {
@@ -555,6 +645,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_new_line_in_a_crlf_file_ends_like_the_others() {
+        let d = crate::scratch::Scratch::new("crlf1");
+        let f = d.join("a.txt");
+        let fp = f.to_string_lossy().to_string();
+        std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
+        let o = edit(&json!({"path": fp, "old": "one", "new": "one\nhalf"}));
+        assert!(o.ok, "{}", o.text);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "one\r\nhalf\r\ntwo\r\n"
+        );
+    }
+
+    #[test]
+    fn a_call_without_its_text_leaves_the_file_alone() {
+        let d = crate::scratch::Scratch::new("missing");
+        let f = d.join("a.txt");
+        let fp = f.to_string_lossy().to_string();
+        std::fs::write(&f, "precious\n").unwrap();
+        for o in [
+            write(&json!({"path": fp, "contents": "x"})),
+            write(&json!({"path": fp, "content": {"a": 1}})),
+            edit(&json!({"path": fp, "old": "precious", "new_string": "x"})),
+            edit(&json!({"path": fp, "old_string": "precious", "new": "x"})),
+        ] {
+            assert!(!o.ok && o.text.contains("missing"), "{}", o.text);
+        }
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "precious\n");
+        assert!(edit(&json!({"path": fp, "old": "precious", "new": ""})).ok);
+        assert!(write(&json!({"path": fp, "content": ""})).ok);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_read() {
+        for p in ["/dev/zero", "/"] {
+            let o = read(&json!({"path": p}));
+            assert!(!o.ok, "{}", o.text);
+        }
+        let o = edit(&json!({"path": "/dev/zero", "old": "a", "new": "b"}));
+        assert!(!o.ok && o.text.contains("not a regular file"));
+    }
+
+    #[test]
+    fn a_broken_pattern_is_an_error_and_not_no_match() {
+        let bad = found(Some(2), b"", b"rg: regex parse error:\n    main(\n");
+        assert!(bad.is_err_and(|o| !o.ok && o.text.contains("regex parse error")));
+        assert!(found(Some(1), b"", b"").is_ok_and(|t| t.is_empty()));
+        assert!(found(Some(2), b"a:1:x\n", b"b: denied").is_ok_and(|t| t == "a:1:x\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_daemon_that_keeps_the_output_open_does_not_hang_the_call() {
+        let t = std::time::Instant::now();
+        let o = bash(
+            &json!({"command": "setsid sleep 8 & echo started", "timeout": 1}),
+            &AtomicBool::new(false),
+        );
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(o.ok && o.text.contains("started"), "{}", o.text);
+    }
+
     #[cfg(unix)]
     #[test]
     fn bash_reports_exit_codes_and_timeouts() {
@@ -576,11 +731,13 @@ mod tests {
 
     #[test]
     fn command_output_survives_bad_utf8_and_is_capped_while_read() {
-        let s = drain(&b"ok \xff done"[..], MAX);
-        assert_eq!(s, "ok \u{fffd} done");
-        let big = vec![b'x'; 100_000];
-        let s = drain(&big[..], 10);
-        assert_eq!(s, "xxxxxxxxxx\n[output cut]");
+        let kept = |b: &[u8], max| {
+            let k = Mutex::new(Kept::default());
+            drain(b, max, &k);
+            k.into_inner().unwrap().text()
+        };
+        assert_eq!(kept(b"ok \xff done", MAX), "ok \u{fffd} done");
+        assert_eq!(kept(&[b'x'; 100_000], 10), "xxxxxxxxxx\n[output cut]");
     }
 
     #[cfg(unix)]
