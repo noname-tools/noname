@@ -314,9 +314,16 @@ impl Code {
                 self.requery();
             }
         }
+        let (was, asked) = (self.tree.sel, self.tree.loading());
         if self.tree.poll() {
-            // the selection may have moved, so the tree scrolls to it again
-            self.tsel = None;
+            if asked {
+                // the selection may have moved, so the tree scrolls to it again
+                self.tsel = None;
+            } else if self.tsel == Some(was) {
+                // what other programs add or remove above must not scroll the view
+                self.tree.top = (self.tree.top + self.tree.sel).saturating_sub(was);
+                self.tsel = Some(self.tree.sel);
+            }
         }
         if let Ok(e) = self.errs.1.try_recv() {
             self.say(format!("tabs not saved: {}", crate::sys::why(&e)));
@@ -340,6 +347,7 @@ impl Code {
                 let _ = tx.send(snap);
             });
             self.grx = Some(rx);
+            self.tree.refresh();
         }
         self.lsp_tick();
         if self.pt.elapsed() < POLL {
@@ -2629,6 +2637,32 @@ mod tests {
             modifiers: M::NONE,
         });
         assert!(c.tabs[c.act].path.ends_with(first));
+    }
+
+    #[test]
+    fn the_tree_follows_other_programs_without_scrolling() {
+        let (s, mut c) = view("x\n");
+        for i in 0..20 {
+            std::fs::write(s.join(&format!("f{i:02}")), "y").unwrap();
+        }
+        c.tree.build();
+        let wait = |c: &mut Code, n: usize| {
+            for _ in 0..200 {
+                c.gt = None;
+                c.tick();
+                if c.tree.rows.len() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(c.tree.rows.len(), n);
+        };
+        wait(&mut c, 21);
+        // the user has scrolled away from the selection
+        (c.tree.sel, c.tree.top, c.tsel) = (1, 10, Some(1));
+        std::fs::write(s.join("e"), "y").unwrap();
+        wait(&mut c, 22);
+        assert_eq!((c.tree.sel, c.tree.top, c.tsel), (2, 11, Some(2)));
     }
 
     #[test]

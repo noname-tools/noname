@@ -22,7 +22,7 @@ With a file inside the current folder, the editor opens on the current folder wi
 
 ## Files and tabs
 
-The file tree is on the left. `ctrl+b` shows or hides it. `.git`, `.hg`, `.svn` and `.DS_Store` are never listed.
+The file tree is on the left. `ctrl+b` shows or hides it. Files that other programs add or remove, the agent included, show up within a few seconds. `.git`, `.hg`, `.svn` and `.DS_Store` are never listed.
 
 | Key | What it does |
 |---|---|
