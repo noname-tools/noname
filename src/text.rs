@@ -71,12 +71,20 @@ pub fn imgspans(s: &str, base: Style, hi: Style) -> Vec<Span<'static>> {
     v
 }
 
-/// Word-wraps `s` to width `w`, keeping existing line breaks.
+/// Splits the indentation off the line `s` that is wrapped to width `w`. A deep one is cut, so
+/// at least half the width is left for the text.
+pub(crate) fn indent(s: &str, w: usize) -> (String, &str) {
+    let t = s.trim_start_matches(' ');
+    (" ".repeat((s.len() - t.len()).min(w / 2)), t)
+}
+
+/// Word-wraps `s` to width `w`, keeping existing line breaks and the indentation of each line.
 pub fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut o = vec![];
     for para in s.split('\n') {
-        for l in wsegs(&[(para.to_string(), Style::default())], w) {
-            o.push(l.iter().map(|x| x.content.to_string()).collect::<String>());
+        let (ind, t) = indent(para, w);
+        for l in wsegs(&[(t.to_string(), Style::default())], w - ind.len()) {
+            o.push(l.iter().fold(ind.clone(), |s, x| s + &x.content));
         }
     }
     o
@@ -360,6 +368,19 @@ mod tests {
         assert_eq!(
             askline("echo ok\nrm -rf ~\x1b[2J"),
             "echo ok\u{23ce}rm -rf ~\u{241b}[2J"
+        );
+    }
+
+    #[test]
+    fn wrapped_lines_keep_their_indentation() {
+        assert_eq!(
+            wrap("list:\n  one two three\n\nend", 9),
+            ["list:", "  one two", "  three", "", "end"]
+        );
+        assert!(
+            wrap(&format!("{}a b c", " ".repeat(50)), 10)
+                .iter()
+                .all(|l| l.len() <= 10)
         );
     }
 

@@ -614,12 +614,16 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 }
             },
             B::Qa(q, r) => {
-                v.push(Line::from(vec![
-                    pad(2),
-                    Span::styled("? ", st(CY()).bold()),
-                    Span::styled(q.clone(), st(MU())),
-                ]));
-                v.push(Line::from(vec![pad(4), Span::styled(r.clone(), st(WH()))]));
+                for (j, l) in wrap(q, w - 4).into_iter().enumerate() {
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled(if j == 0 { "? " } else { "  " }, st(CY()).bold()),
+                        Span::styled(l, st(MU())),
+                    ]));
+                }
+                for l in wrap(r, w - 4) {
+                    v.push(Line::from(vec![pad(4), Span::styled(l, st(WH()))]));
+                }
             }
             B::Rc(x, t0) => {
                 let el = a.t.saturating_sub(*t0) * 2;
@@ -627,11 +631,15 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
                 sp.extend(decode(x, el, a.t, i as u64 + 900, st(FA()), &gd()));
                 v.push(Line::from(sp));
             }
-            B::Sys(s) => v.push(Line::from(vec![
-                pad(2),
-                Span::styled("- ", st(FA())),
-                Span::styled(s.clone(), st(MU())),
-            ])),
+            B::Sys(s) => {
+                for (j, l) in wrap(s, w - 4).into_iter().enumerate() {
+                    v.push(Line::from(vec![
+                        pad(2),
+                        Span::styled(if j == 0 { "- " } else { "  " }, st(FA())),
+                        Span::styled(l, st(MU())),
+                    ]));
+                }
+            }
         }
     }
     if a.busy
@@ -726,6 +734,21 @@ mod group_tests {
 
     fn count(v: &[String], s: &str) -> usize {
         v.iter().filter(|l| l.contains(s)).count()
+    }
+
+    #[test]
+    fn system_lines_questions_and_answers_wrap() {
+        let long = |s: &str| format!("{}{s}", "some words ".repeat(20));
+        let v = shown(
+            vec![B::Sys(long("END1")), B::Qa(long("END2"), long("END3"))],
+            false,
+        );
+        assert!(v.iter().all(|l| l.width() <= 80), "{v:?}");
+        for end in ["END1", "END2", "END3"] {
+            assert_eq!(count(&v, end), 1, "{v:?}");
+        }
+        assert_eq!(count(&v, "- "), 1, "{v:?}");
+        assert_eq!(count(&v, "? "), 1, "{v:?}");
     }
 
     #[test]
