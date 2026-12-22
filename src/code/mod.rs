@@ -2856,6 +2856,17 @@ mod tests {
     }
 
     #[test]
+    fn copy_takes_all_of_a_mouse_selection_with_vim_keys() {
+        for key in ['c', 'x'] {
+            let (_s, mut c) = vim_view("abcdef\n", "");
+            c.tabs[0].anc = Some((0, 0));
+            c.tabs[0].cur = (0, 6);
+            press(&mut c, K::Char(key), M::CONTROL);
+            assert_eq!(c.clip, "abcdef", "ctrl+{key}");
+        }
+    }
+
+    #[test]
     fn pasting_over_whole_lines_keeps_their_place() {
         for (ks, want) in [
             ("yyGVp", &["one", "two", "one"][..]),
