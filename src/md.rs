@@ -458,6 +458,15 @@ fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     }
 }
 
+/// For the line `t` without its indent, in a code block opened by `open` backticks (0 outside of
+/// one): the new `open` when the line opens or closes a block.
+pub(crate) fn fence(t: &str, open: usize) -> Option<usize> {
+    let n = t.len() - t.trim_start_matches('`').len();
+    // a shorter fence is part of the code, and a backtick after an opening one makes it inline code
+    let is = n >= 3 && n >= open && (open > 0 || !t[n..].contains('`'));
+    is.then_some(if open == 0 { n } else { 0 })
+}
+
 /// Rendered markdown: the lines, and the links drawn as their label alone as (line, start column,
 /// end column, target) pieces, one for each line a label runs over.
 pub type MdOut = (Vec<Line<'static>>, Vec<(usize, u16, u16, String)>);
@@ -545,11 +554,8 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
             tbl(&tb, w, m, &mut o, &mut us);
             tb.clear();
         }
-        let n = t.len() - t.trim_start_matches('`').len();
-        // a shorter fence is part of the code, and a backtick after an opening one makes it
-        // inline code
-        if n >= 3 && n >= inf && (inf > 0 || !t[n..].contains('`')) {
-            inf = if inf == 0 { n } else { 0 };
+        if let Some(n) = fence(t, inf) {
+            inf = n;
             continue;
         }
         if inf > 0 {

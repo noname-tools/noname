@@ -3750,11 +3750,10 @@ impl App {
         let x = if code {
             let mut bl: Vec<String> = vec![];
             let mut cur: Option<String> = None;
+            let mut open = 0;
             for l in t.lines() {
-                let t = l.trim_start();
-                let r = t.trim_start_matches('`');
-                // as in `md`, a backtick after an opening fence makes it inline code
-                if t.len() - r.len() >= 3 && (cur.is_some() || !r.contains('`')) {
+                if let Some(n) = md::fence(l.trim_start(), open) {
+                    open = n;
                     match cur.take() {
                         Some(c) => bl.push(c),
                         None => cur = Some(String::new()),
@@ -7981,5 +7980,15 @@ mod audit_fix_tests {
         a.paste(blk);
         assert!(a.inp.contains("pasted #2"), "{}", a.inp);
         assert_eq!(a.expand(first.trim()), PGONE);
+    }
+
+    #[test]
+    fn copy_code_keeps_a_shorter_fence_inside_the_block() {
+        let mut a = App::new();
+        a.bs = vec![B::T(
+            "A readme:\n\n````md\n# Use\n```sh\nmake\n```\n````".into(),
+        )];
+        a.copylast(true);
+        assert_eq!(a.clip, "# Use\n```sh\nmake\n```", "toast: {:?}", a.toast);
     }
 }
