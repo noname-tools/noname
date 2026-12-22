@@ -461,6 +461,10 @@ thread_local! {
     /// full it becomes the old one, so whatever the last frames drew stays cached.
     static MD_CACHE: std::cell::RefCell<[std::collections::HashMap<u64, MdOut>; 2]> =
         std::cell::RefCell::new(Default::default());
+    /// The newest renders of text that is still coming in. Such text differs on every frame, so
+    /// in `MD_CACHE` every length it ever had would stay.
+    static MD_LIVE: std::cell::RefCell<std::collections::VecDeque<(u64, MdOut)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Renders markdown text `s` into lines for width `w`.
@@ -475,6 +479,19 @@ pub fn mdl(s: &str, w: usize, m: &Md) -> MdOut {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (s, w, m).hash(&mut h);
     let k = h.finish();
+    if m.live {
+        return MD_LIVE.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(e) = c.iter().find(|e| e.0 == k) {
+                return e.1.clone();
+            }
+            // the answer and the btw answer can both stream
+            c.truncate(1);
+            let e = md_uncached(s, w, m);
+            c.push_front((k, e.clone()));
+            e
+        });
+    }
     let hit = MD_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(e) = c[0].get(&k) {
@@ -812,5 +829,23 @@ mod tests {
         // a label that wraps opens whole on every line
         let (_, lk) = mdl("[one two three](u)", 8, &mdt());
         assert_eq!(lk, [(0, 0, 7, "u".into()), (1, 0, 5, "u".into())]);
+    }
+
+    #[test]
+    fn a_streaming_answer_is_not_kept_once_per_frame() {
+        let m = Md {
+            live: true,
+            ..mdt()
+        };
+        let mut s = String::new();
+        for i in 0..300 {
+            s += "some more words of the answer\n\n";
+            assert_eq!(mdl(&s, 60, &m), md_uncached(&s, 60, &m), "frame {i}");
+        }
+        let kept: usize = MD_CACHE.with(|c| {
+            let c = c.borrow();
+            c.iter().flat_map(|g| g.values()).map(|e| e.0.len()).sum()
+        });
+        assert!(kept < 2000, "lines kept in the cache: {kept}");
     }
 }
