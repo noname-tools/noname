@@ -129,7 +129,7 @@ pub struct Code {
     solo: bool,
     view: (usize, usize),
     hits: Hits,
-    hc: std::cell::RefCell<HashMap<PathBuf, Vec<Carry>>>,
+    hc: std::cell::RefCell<HashMap<PathBuf, (u64, Vec<Carry>)>>,
 }
 
 /// Clears `r` and draws a framed panel titled `t`; returns the area inside the frame.
@@ -321,7 +321,6 @@ impl Code {
                     ));
                 }
             } else if b.reload() {
-                self.hc.borrow_mut().remove(&b.path);
                 if let Some((a, _)) = b.chg
                     && i == self.act
                     && (a < b.top || a >= b.top + h)
@@ -1192,7 +1191,6 @@ impl Code {
             .unwrap_or_default();
         match b.save(force) {
             Ok(()) => {
-                self.hc.borrow_mut().remove(&b.path);
                 let p = b.path.clone();
                 let lang = b.lang.name;
                 self.say(format!("saved {name}"));
@@ -1566,8 +1564,9 @@ impl Code {
 
     fn carries(&self, b: &Buf, upto: usize) -> Vec<Carry> {
         let mut hc = self.hc.borrow_mut();
-        let v = hc.entry(b.path.clone()).or_default();
-        if b.dirty {
+        let (rev, v) = hc.entry(b.path.clone()).or_default();
+        if *rev != b.rev {
+            *rev = b.rev;
             v.clear();
         }
         while v.len() <= upto.min(b.l.len()) {
@@ -2593,6 +2592,23 @@ mod tests {
         press(&mut c, K::End, M::NONE);
         press(&mut c, K::Char('!'), M::NONE);
         assert_eq!(c.marks(&c.tabs[0]), [Some(Mark::Mod), None]);
+    }
+
+    #[test]
+    fn highlighting_follows_undo_and_reload() {
+        let (s, mut c) = view("int a;\nint b;\n");
+        c.tabs[0].lang = hl::Lang::of(Path::new("a.c"));
+        let start = |c: &Code| c.carries(&c.tabs[0], 1)[1];
+        assert_eq!(start(&c), Carry::None);
+        press(&mut c, K::Char('/'), M::NONE);
+        press(&mut c, K::Char('*'), M::NONE);
+        assert_eq!(start(&c), Carry::Block);
+        press(&mut c, K::Char('z'), M::CONTROL);
+        assert!(!c.dirty());
+        assert_eq!(start(&c), Carry::None);
+        std::fs::write(s.join("a.txt"), "/*\n*/\n").unwrap();
+        press(&mut c, K::Char('r'), M::CONTROL);
+        assert_eq!(start(&c), Carry::Block);
     }
 
     #[test]
