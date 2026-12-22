@@ -648,19 +648,38 @@ fn input(ri: &Value, keys: &[&str]) -> Option<String> {
 const COMMAND: [&str; 2] = ["command", "cmd"];
 /// Where a tool input without a command may say what it is about.
 const ABOUT: [&str; 6] = ["path", "filePath", "file_path", "pattern", "query", "url"];
-/// Where a tool input may name the file it changes.
-const PATHS: [&str; 3] = ["path", "filePath", "file_path"];
+/// Where the input of an edit may name the files it changes. An agent that moves a file may give only
+/// the old place as a location.
+const PATHS: [&str; 12] = [
+    "path",
+    "filePath",
+    "file_path",
+    "source",
+    "from",
+    "old_path",
+    "oldPath",
+    "destination",
+    "to",
+    "new_path",
+    "newPath",
+    "target",
+];
 
-/// The files the tool call `t` names in its locations and diffs, each once.
+/// The files the tool call `t` names in its locations and diffs, and in the input of an edit, each once.
 fn files(t: &Value) -> Vec<&str> {
     let mut v = vec![];
     let named = [&t["locations"], &t["content"]];
-    for p in named
+    let named = named
         .into_iter()
         .filter_map(Value::as_array)
         .flatten()
-        .filter_map(|x| x["path"].as_str())
-    {
+        .filter_map(|x| x["path"].as_str());
+    let edit = matches!(t["kind"].as_str(), Some("edit" | "delete" | "move"));
+    let given = PATHS.iter().filter(|_| edit).flat_map(|k| {
+        let x = &t["rawInput"][*k];
+        x.as_array().map_or(std::slice::from_ref(x), Vec::as_slice)
+    });
+    for p in named.chain(given.filter_map(Value::as_str)) {
         if !v.contains(&p) {
             v.push(p);
         }
@@ -671,9 +690,8 @@ fn files(t: &Value) -> Vec<&str> {
 /// Whether the tool call `t` names a file the own agent asks about even in accept edits, or no file
 /// at all, so that nobody can tell.
 fn beyond(t: &Value) -> bool {
-    let inp = input(&t["rawInput"], &PATHS);
-    let mut v = files(t).into_iter().chain(inp.as_deref()).peekable();
-    v.peek().is_none() || v.any(|p| super::native::tools::guarded(p).is_some())
+    let v = files(t);
+    v.is_empty() || v.iter().any(|p| super::native::tools::guarded(p).is_some())
 }
 
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
@@ -685,15 +703,16 @@ fn question(t: &Value) -> String {
     };
     let ri = &t["rawInput"];
     // a link in the project may lead out of it, so the place it leads to is shown
-    let paths: Vec<String> = files(t)
-        .into_iter()
-        .map(|p| {
-            let at = std::path::Path::new(&Acp::cwd()).join(p);
-            super::native::tools::guarded(p)
-                .filter(|f| std::path::Path::new(f) != at)
-                .unwrap_or_else(|| short(p).to_string())
-        })
-        .collect();
+    let mut paths: Vec<String> = vec![];
+    for p in files(t) {
+        let at = std::path::Path::new(&Acp::cwd()).join(p);
+        let p = super::native::tools::guarded(p)
+            .filter(|f| std::path::Path::new(f) != at)
+            .unwrap_or_else(|| short(p).to_string());
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
     let a = input(ri, &COMMAND)
         .or_else(|| (!paths.is_empty()).then(|| paths.join("\n")))
         .or_else(|| input(ri, &ABOUT))
@@ -1176,6 +1195,8 @@ mod tests {
             json!({"kind": "edit", "content": [{"type": "diff", "path": "/etc/hosts", "oldText": "a", "newText": "b"}]}),
             json!({"kind": "edit", "rawInput": {"filePath": "/etc/hosts"}}),
             json!({"kind": "move", "locations": [{"path": "src/lib.rs"}, {"path": ".git/config"}]}),
+            json!({"kind": "move", "locations": [{"path": "src/lib.rs"}],
+                "rawInput": {"source": "src/lib.rs", "destination": "/etc/hosts"}}),
             json!({"kind": "edit", "title": "change what .git holds"}),
         ];
         for mut call in calls {

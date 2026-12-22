@@ -28,6 +28,8 @@ pub(crate) struct Step {
     pub(crate) tok: u64,
     /// The limit that cut the answer short, if one did.
     pub(crate) cut: Option<&'static str>,
+    /// Whether the provider said that the answer is complete.
+    pub(crate) whole: bool,
     /// An error the provider sent instead of an answer.
     pub(crate) err: Option<String>,
     /// Lines that were not server-sent events, kept to explain an error body.
@@ -220,6 +222,7 @@ impl Step {
         };
         let d = d.trim();
         if d == "[DONE]" {
+            self.whole = true;
             return None;
         }
         let v: Value = serde_json::from_str(d).ok()?;
@@ -239,6 +242,7 @@ impl Step {
         }
         let c = &v["choices"][0];
         self.cut = limit(&c["finish_reason"]).or(self.cut);
+        self.whole |= c["finish_reason"].is_string();
         let d = &c["delta"];
         for c in d["tool_calls"].as_array().into_iter().flatten() {
             let set = |v: &Value| v.as_str().filter(|x| !x.is_empty()).map(String::from);
@@ -302,6 +306,7 @@ impl Step {
             }
             "message_delta" => {
                 self.cut = limit(&v["delta"]["stop_reason"]).or(self.cut);
+                self.whole |= v["delta"]["stop_reason"].is_string();
                 let out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
                 self.tok = self.tok.saturating_add(out);
                 None
