@@ -543,6 +543,11 @@ impl Turn {
                         "**{}:** stopped early, it reached {l}",
                         p.name
                     )));
+                } else if !st.whole {
+                    self.ev(Ev::Err(format!(
+                        "the connection to {} ended in the middle of the answer  ·  send `continue` to go on",
+                        p.name
+                    )));
                 }
                 break;
             }
@@ -1336,6 +1341,46 @@ mod tests {
         // newer than the session, or as new, where it sorts last by name
         std::fs::write(d.join("s.jsonl.1.tmp"), &s).unwrap();
         assert_eq!(latest(d.path()).as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn an_answer_whose_stream_ends_early_says_so() {
+        let half = "data: {\"choices\":[{\"delta\":{\"content\":\"half of the\"}}]}\n\n";
+        let whole = format!(
+            "{half}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n"
+        );
+        let done = format!("{half}data: [DONE]\n\n");
+        for (text, want) in [(half.to_string(), true), (whole, false), (done, false)] {
+            let (port, _bodies) = http::serve(vec![(text.clone(), false)]);
+            let d = crate::scratch::Scratch::new("early");
+            let mut n = engine();
+            n.dir = d.path().to_path_buf();
+            n.spec = format!("test-port-{port}/m");
+            let p = Prompt {
+                text: "go",
+                imgs: &[],
+                mode: 0,
+                t: 0,
+                effort: "",
+            };
+            n.send(&p).unwrap();
+            let (mut err, t0) = (String::new(), std::time::Instant::now());
+            'turn: while t0.elapsed().as_secs() < 30 {
+                for e in n.poll() {
+                    match e {
+                        Ev::Err(t) => err.push_str(&t),
+                        Ev::Done => break 'turn,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(
+                err.contains("middle of the answer"),
+                want,
+                "{text:?} gave {err:?}"
+            );
+        }
     }
 
     #[test]
