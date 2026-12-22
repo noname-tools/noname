@@ -392,6 +392,42 @@ impl<R: std::io::Read> Iterator for Lines<R> {
     }
 }
 
+/// Whether process `id` is running. One that belongs to another user counts too.
+#[cfg(unix)]
+pub(crate) fn alive(id: i32) -> bool {
+    // SAFETY: signal 0 sends nothing, kill(2) then only checks that the process exists.
+    id > 0
+        && (unsafe { libc::kill(id, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Whether process `id` is running. One that belongs to another user counts too.
+#[cfg(windows)]
+pub(crate) fn alive(id: i32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Ok(id) = u32::try_from(id) else {
+        return false;
+    };
+    // SAFETY: the handle is checked before use and closed once, and `code` outlives the call
+    // that writes it.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        // an exit code that cannot be read says nothing, so the process counts as running
+        !ok || code == STILL_ACTIVE as u32
+    }
+}
+
 /// Asks process `id` and its process group to stop (SIGTERM).
 #[cfg(unix)]
 pub fn term(id: i32) {
@@ -1612,6 +1648,14 @@ mod tests {
         kill(0);
         kill(1);
         kill(-5);
+    }
+
+    #[test]
+    fn a_running_process_is_told_from_a_gone_one() {
+        assert!(alive(i32::try_from(std::process::id()).unwrap()));
+        for id in [i32::MAX, 0, -1] {
+            assert!(!alive(id), "{id}");
+        }
     }
 
     #[cfg(unix)]
