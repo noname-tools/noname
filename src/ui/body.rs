@@ -669,7 +669,7 @@ pub(crate) fn body(a: &App, w: usize) -> Vec<Line<'static>> {
 }
 
 /// Whether `l` reads `t` when its spans are joined.
-fn reads(l: &Line, t: &str) -> bool {
+pub(crate) fn reads(l: &Line, t: &str) -> bool {
     let mut rest = t;
     for sp in &l.spans {
         match rest.strip_prefix(sp.content.as_ref()) {

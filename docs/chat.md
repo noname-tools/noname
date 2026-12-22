@@ -156,6 +156,8 @@ Like permission boxes, the panel ignores keys for a short moment after it appear
 | `ctrl+t` | show or hide the todo list |
 | `ctrl+f` | search the chat |
 
+While you are scrolled up, new text does not move the lines you read. A `↓ 42` in the corner says how many lines are below them.
+
 Long tool output is cut short, with a hint like `+40 lines · ctrl+o`. Press `ctrl+o` to see all of it. (When the cursor is on a `[pasted #N]` token, `ctrl+o` unfolds the paste instead.)
 
 Three or more commands in a row show as one line, like `Ran 12 commands`. When the same error comes up several times in a row, it shows once with a count, like `x15`. `ctrl+o` shows every call.

@@ -31,6 +31,7 @@ impl V1 {
         let bh = g.bh as usize;
         let bl = body(a, g.w);
         let nb = bl.len();
+        self.hold(a, &bl, nb.saturating_sub(bh));
         let mut scr = self.scroll(a, nb.saturating_sub(bh));
         // links of the visible lines, found with a margin so a wrapped link that
         // starts above or ends below the screen still opens whole
@@ -74,10 +75,29 @@ impl V1 {
         }
     }
 
+    /// Keeps a view that is scrolled up on its lines when the text below them grows or shrinks:
+    /// the scroll position counts from the bottom, so it takes on the difference. When the lines
+    /// themselves moved (a new width, details shown or hidden) it stays as it is.
+    fn hold(&mut self, a: &App, bl: &[Line], mx: usize) {
+        let up = a.scr.get();
+        let (_, n, s0, _) = a.cg.get();
+        let bt = a.btx.borrow();
+        let same = (s0..s0 + n)
+            .filter(|&i| matches!((bl.get(i), bt.get(i)), (Some(l), Some(t)) if reads(l, t)))
+            .count();
+        // a tool that runs in view changes its line on every frame, so most lines have to do
+        if up == 0 || same * 2 <= n {
+            return;
+        }
+        let to = (up + bl.len()).saturating_sub(bt.len()).max(1).min(mx);
+        self.sf += to as f32 - up as f32;
+        a.scr.set(to);
+    }
+
     /// Moves the scroll position a step towards where the user scrolled, at most `mx` lines up, and returns it.
     fn scroll(&mut self, a: &App, mx: usize) -> usize {
         a.smax.set(mx);
-        let tg = a.scr.min(mx) as f32;
+        let tg = a.scr.get().min(mx) as f32;
         let n = a.t.saturating_sub(self.lt).min(60) as i32;
         self.sf += (tg - self.sf) * (1.0 - 0.55f32.powi(n));
         if (tg - self.sf).abs() < 0.4 {
@@ -210,7 +230,7 @@ mod tests {
         assert!(!s.contains("word100"), "{s}");
         assert!(s.contains("more lines of this request  ·  page up"), "{s}");
         assert!(!s.contains("page down"), "{s}");
-        a.scr = a.smax.get();
+        a.scr.set(a.smax.get());
         let s = screen(&mut v, &mut a, 80, 24).concat();
         assert!(s.contains("| word100"), "{s}");
         assert!(
@@ -218,7 +238,7 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains("page up"), "{s}");
-        a.scr = 0;
+        a.scr.set(0);
         let s = screen(&mut v, &mut a, 80, 80).concat();
         assert!(s.contains("word100") && s.contains("word499"), "{s}");
         assert!(!s.contains("of this request"), "{s}");
@@ -243,5 +263,47 @@ mod tests {
             assert_eq!(s.matches('界').count(), 60, "{w}: {s}");
             assert!(s.contains(";END"), "{w}: {s}");
         }
+    }
+
+    fn lines(n: usize) -> Vec<B> {
+        (0..n).map(|i| B::Sys(format!("line {i}"))).collect()
+    }
+
+    #[test]
+    fn a_scrolled_up_view_stays_on_its_lines_while_text_comes_in_below() {
+        let mut a = App::new();
+        a.bs = lines(60);
+        let mut v = view();
+        screen(&mut v, &mut a, 80, 30);
+        a.scr.set(20);
+        let at = |s: &[String]| s.iter().position(|l| l.contains("- line 30 "));
+        let before = at(&screen(&mut v, &mut a, 80, 30));
+        assert!(before.is_some());
+        for n in [61, 70, 69, 90] {
+            a.bs = lines(n);
+            let s = screen(&mut v, &mut a, 80, 30);
+            assert_eq!(at(&s), before, "{n}: {s:?}");
+            assert!(s.concat().contains(&format!("↓ {}", n - 40)), "{n}: {s:?}");
+        }
+        // at the bottom the view follows the text
+        a.scr.set(0);
+        screen(&mut v, &mut a, 80, 30);
+        a.bs = lines(120);
+        let s = screen(&mut v, &mut a, 80, 30);
+        assert!(s.concat().contains("- line 119 "), "{s:?}");
+    }
+
+    #[test]
+    fn a_new_width_keeps_the_distance_to_the_bottom() {
+        let mut a = App::new();
+        a.bs = (0..60)
+            .map(|i| B::U(format!("{i} {}", "word ".repeat(20)), String::new()))
+            .collect();
+        let mut v = view();
+        screen(&mut v, &mut a, 130, 30);
+        a.scr.set(20);
+        screen(&mut v, &mut a, 130, 30);
+        screen(&mut v, &mut a, 60, 30);
+        assert_eq!(a.scr.get(), 20);
     }
 }
