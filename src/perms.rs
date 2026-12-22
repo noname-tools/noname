@@ -130,12 +130,19 @@ fn root(cwd: &Path) -> PathBuf {
     }
 }
 
-/// The rules in list `key` of the settings file with the content `text`.
-fn rules(text: &str, key: &str) -> serde_json::Result<Vec<String>> {
+/// Turns an error in `part` of the settings file with the content `text` into the line it is in.
+fn line(text: &str, part: &str) -> impl Fn(serde_json::Error) -> usize {
+    let at = part.as_ptr() as usize - text.as_ptr() as usize;
+    let before = text[..at].matches('\n').count();
+    move |e| before + e.line().max(1)
+}
+
+/// The rules in list `key` of the settings file with the content `text`, or the line it is broken in.
+fn rules(text: &str, key: &str) -> Result<Vec<String>, usize> {
     if text.trim().is_empty() {
         return Ok(vec![]);
     }
-    let v: serde_json::Value = serde_json::from_str(text)?;
+    let v: serde_json::Value = serde_json::from_str(text).map_err(line(text, text))?;
     Ok(v["permissions"][key]
         .as_array()
         .into_iter()
@@ -145,10 +152,13 @@ fn rules(text: &str, key: &str) -> serde_json::Result<Vec<String>> {
 }
 
 /// `text`, the content of a settings file, with `rule` added to the list `key` or taken out of it.
-/// Everything else stays as it is, down to the spaces.
-fn change(text: &str, key: &str, rule: &str, add: bool) -> serde_json::Result<String> {
+/// Everything else stays as it is, down to the spaces. The error is the line the file is broken in.
+fn change(text: &str, key: &str, rule: &str, add: bool) -> Result<String, usize> {
+    if text.trim().is_empty() && !add {
+        return Ok(text.into());
+    }
     let text = if text.trim().is_empty() { "{}\n" } else { text };
-    let top: Obj = serde_json::from_str(text)?;
+    let top: Obj = serde_json::from_str(text).map_err(line(text, text))?;
     let at = |s: &str| s.as_ptr() as usize - text.as_ptr() as usize;
     let list = |v: &[&str]| {
         if v.is_empty() {
@@ -156,20 +166,34 @@ fn change(text: &str, key: &str, rule: &str, add: bool) -> serde_json::Result<St
         }
         format!("[\n      {}\n    ]", v.join(",\n      "))
     };
-    let raw = serde_json::to_string(rule)?;
+    let put = |old: &str, new: &str| {
+        let from = at(old);
+        format!("{}{new}{}", &text[..from], &text[from + old.len()..])
+    };
+    let raw = serde_json::Value::from(rule).to_string();
+    let own = format!("{{\n    \"{key}\": {}\n  }}", list(&[&raw]));
     let Some(perms) = top.get("permissions").map(|p| p.get()) else {
-        let new = format!(
-            "\"permissions\": {{\n    \"{key}\": {}\n  }}",
-            list(&[&raw])
-        );
+        // the list is gone, and the rule with it
+        if !add {
+            return Ok(text.into());
+        }
+        let new = format!("\"permissions\": {own}");
         return Ok(insert(text, text.find('{'), &new, "  ", top.is_empty()));
     };
-    let p: Obj = serde_json::from_str(perms)?;
+    if perms == "null" {
+        return Ok(if add { put(perms, &own) } else { text.into() });
+    }
+    let p: Obj = serde_json::from_str(perms).map_err(line(text, perms))?;
     let Some(old) = p.get(key).map(|l| l.get()) else {
+        if !add {
+            return Ok(text.into());
+        }
         let new = format!("\"{key}\": {}", list(&[&raw]));
         return Ok(insert(text, Some(at(perms)), &new, "    ", p.is_empty()));
     };
-    let mut v: Vec<&str> = serde_json::from_str::<Vec<&RawValue>>(old)?
+    let mut v: Vec<&str> = serde_json::from_str::<Option<Vec<&RawValue>>>(old)
+        .map_err(line(text, old))?
+        .unwrap_or_default()
         .into_iter()
         .map(RawValue::get)
         .collect();
@@ -178,13 +202,7 @@ fn change(text: &str, key: &str, rule: &str, add: bool) -> serde_json::Result<St
     } else {
         v.retain(|x| !serde_json::from_str::<String>(x).is_ok_and(|x| x == rule));
     }
-    let from = at(old);
-    Ok(format!(
-        "{}{}{}",
-        &text[..from],
-        list(&v),
-        &text[from + old.len()..]
-    ))
+    Ok(put(old, &list(&v)))
 }
 
 /// Puts the entry `new` first into the object of `text` that opens at `at`.
@@ -261,7 +279,7 @@ impl Panel {
                 match rules(&text, l.1) {
                     Ok(v) => list.extend(v.into_iter().map(|r| (r, i))),
                     Err(e) => {
-                        self.bad.push(broken(&f.path, &e));
+                        self.bad.push(broken(&f.path, e));
                         break;
                     }
                 }
@@ -300,6 +318,7 @@ impl Panel {
         let del = std::mem::take(&mut self.del);
         let n = LISTS.len();
         match k.code {
+            KeyCode::Char(_) if k.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Esc => return del,
             KeyCode::Right | KeyCode::Tab => (self.tab, self.sel) = ((self.tab + 1) % n, 0),
             KeyCode::Left | KeyCode::BackTab => (self.tab, self.sel) = ((self.tab + n - 1) % n, 0),
@@ -307,15 +326,13 @@ impl Panel {
             KeyCode::Down => self.sel = (self.sel + 1).min(self.rules[self.tab].len()),
             KeyCode::Char('a' | '+') => self.add(""),
             KeyCode::Enter if self.sel == 0 => self.add(""),
-            KeyCode::Enter | KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('d') => {
-                match self.rule() {
-                    Some(r) if self.files[r.1].fixed => {
-                        self.note = Some((false, "only your administrator can change this".into()));
-                    }
-                    Some(_) if del => self.remove(),
-                    r => self.del = r.is_some(),
+            KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('d') => match self.rule() {
+                Some(r) if self.files[r.1].fixed => {
+                    self.note = Some((false, "only your administrator can change this".into()));
                 }
-            }
+                Some(_) if del => self.remove(),
+                r => self.del = r.is_some(),
+            },
             _ => {}
         }
         true
@@ -387,7 +404,10 @@ impl Panel {
         let f = &self.files[i].path;
         // read again: claude itself writes to these files too
         let text = read(f)?;
-        let new = change(&text, LISTS[self.tab].1, rule, add).map_err(|e| broken(f, &e))?;
+        let new = change(&text, LISTS[self.tab].1, rule, add).map_err(|e| broken(f, e))?;
+        if new == text {
+            return Ok(());
+        }
         put(f, &new).map_err(|e| format!("cannot write {}: {}", short(f), sys::why(&e)))
     }
 
@@ -419,11 +439,10 @@ pub fn short(p: &Path) -> String {
     sys::tilde(&p, &sys::home()).unwrap_or_else(|| p.to_string())
 }
 
-fn broken(f: &Path, e: &serde_json::Error) -> String {
+fn broken(f: &Path, line: usize) -> String {
     format!(
-        "{} is broken in line {}, so it counts for nothing. Repair it first",
-        short(f),
-        e.line()
+        "{} is broken in line {line}, so it counts for nothing. Repair it first",
+        short(f)
     )
 }
 
@@ -444,6 +463,9 @@ fn put(f: &Path, text: &str) -> std::io::Result<()> {
         std::fs::write(f, "")?;
     }
     let who = std::fs::metadata(f)?.permissions();
+    if who.readonly() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     sys::save(f, text)?;
     std::fs::set_permissions(f, who)
 }
@@ -478,6 +500,7 @@ mod tests {
             "{ }\n",
             "{\"a\":1}",
             "{\"permissions\":{}}",
+            "{\"permissions\":null}",
             FILE,
         ] {
             let s = change(text, "ask", "Edit", true).unwrap();
@@ -496,6 +519,54 @@ mod tests {
         for text in ["{", "[]", "{\"permissions\":[]}", "{\"a\":1,}"] {
             assert!(change(text, "ask", "Edit", true).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn deleting_a_rule_never_brings_it_back() {
+        for now in [
+            "",
+            "{}",
+            "{\"permissions\": null}",
+            "{\"permissions\": {\"deny\": []}}",
+        ] {
+            let d = Scratch::new("perms-gone");
+            let f = d.join("settings.json");
+            std::fs::write(&f, FILE).unwrap();
+            let mut p = Panel::open(0, d.path(), d.path());
+            press(&mut p, KeyCode::Down);
+            assert_eq!(p.rule().map(|r| r.0.as_str()), Some("Bash(ls)"));
+            // another window took the list out in the meantime
+            std::fs::write(&f, now).unwrap();
+            press(&mut p, KeyCode::Char('d'));
+            press(&mut p, KeyCode::Char('d'));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), now);
+        }
+    }
+
+    #[test]
+    fn only_d_twice_deletes() {
+        let d = Scratch::new("perms-keys");
+        let f = d.join("settings.json");
+        std::fs::write(&f, FILE).unwrap();
+        let mut p = Panel::open(0, d.path(), d.path());
+        press(&mut p, KeyCode::Down);
+        for (k, m) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL),
+        ] {
+            p.key(KeyEvent::new(k, m));
+            p.key(KeyEvent::new(k, m));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), FILE, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_the_wrong_kind_is_named_with_its_line() {
+        let text = |v: &str| format!("{{\n\n  \"permissions\": {{\n    \"allow\": {v}\n  }}\n}}\n");
+        assert_eq!(change(&text("\"x\""), "allow", "Edit", true), Err(4));
+        let s = change(&text("null"), "allow", "Edit", true).unwrap();
+        assert_eq!(rules(&s, "allow").unwrap(), ["Edit"], "{s}");
+        assert_eq!(rules("{\n1", "allow"), Err(2));
     }
 
     #[test]
@@ -632,6 +703,19 @@ mod tests {
             .is_some_and(|n| n.1.contains("no permission"));
         assert!(told || p.rules[0].len() == 1, "{:?}", p.note);
         mode(d.path(), 0o700).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_file_stays_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Scratch::new("perms-locked");
+        let f = d.join("settings.json");
+        std::fs::write(&f, "{}").unwrap();
+        std::fs::set_permissions(&f, PermissionsExt::from_mode(0o444)).unwrap();
+        let e = put(&f, "x").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{}");
     }
 
     #[test]

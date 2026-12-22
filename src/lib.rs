@@ -1755,7 +1755,7 @@ impl App {
     }
 
     /// Whether a picker, menu or bar is open that takes the keys before a question does.
-    fn over(&self) -> bool {
+    pub fn over(&self) -> bool {
         self.fs.is_some()
             || self.rw.is_some()
             || self.pk.is_some()

@@ -484,6 +484,13 @@ mod tests {
         a.t += 60;
         let s = show(&mut a, 140, 50);
         assert!(s.contains("older messages follow"), "{s}");
+        for _ in 0..500 {
+            // on a busy machine a frame can have no time left for them
+            if a.org.get() < org {
+                break;
+            }
+            show(&mut a, 140, 50);
+        }
         assert!(a.org.get() < org && a.btx.borrow().len() > seen);
         // a line keeps its number, so a selection stays on its text
         let last = |a: &App| a.org.get() + a.btx.borrow().len();

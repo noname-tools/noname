@@ -1,6 +1,7 @@
 //! The panel above the input: slash-command and `@` menus, the inline suggestion, and fitting the panel to its rows.
 
 use crate::*;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn dlg(a: &App) -> bool {
     a.qa.is_some() || a.ask.is_some()
@@ -769,23 +770,42 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
 fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>) {
     use noname::perms::{FOLDERS, LISTS, short};
     let cut = |s: &str, n: usize| {
-        let c = s.chars().count();
-        if c > n {
-            s.chars().take(n.saturating_sub(1)).collect::<String>() + "~"
-        } else {
-            s.to_string()
+        if s.width() <= n {
+            return s.to_string();
         }
+        let mut o = String::new();
+        for c in s.chars() {
+            if o.width() + c.to_string().width() >= n {
+                break;
+            }
+            o.push(c);
+        }
+        o + "~"
     };
-    let mut bar = vec![Span::styled("permissions  ", st(L2()).bold())];
-    for (i, l) in LISTS.iter().enumerate() {
-        bar.push(if i == p.tab {
-            Span::styled(format!(" {} ", l.0), st(WH()).bold().reversed())
+    // what does not fit into a narrow window goes on in the next line
+    let flow = |v: &mut Vec<Line<'static>>, head: Span<'static>, parts: Vec<Span<'static>>| {
+        let mut l = Line::from(head);
+        for s in parts {
+            if l.width() + s.width() > w && l.width() > 2 {
+                v.push(std::mem::replace(&mut l, Line::from("  ")));
+            }
+            l.push_span(s);
+        }
+        v.push(l);
+    };
+    let tabs = LISTS.iter().enumerate().flat_map(|(i, l)| {
+        let c = if i == p.tab {
+            st(WH()).bold().reversed()
         } else {
-            Span::styled(format!(" {} ", l.0), st(MU()))
-        });
-        bar.push(Span::raw(" "));
-    }
-    v.push(Line::from(bar));
+            st(MU())
+        };
+        [Span::styled(format!(" {} ", l.0), c), Span::raw(" ")]
+    });
+    flow(
+        v,
+        Span::styled("permissions  ", st(L2()).bold()),
+        tabs.collect(),
+    );
     let say = |c: Color, m: &str| Line::from(Span::styled(cut(&format!("  {m}"), w), st(c)));
     v.push(say(FA(), LISTS[p.tab].2));
     for m in &p.bad {
@@ -802,20 +822,20 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         };
         // the end of a long rule is where one types
         let room = w.saturating_sub(14).max(4);
-        let skip = n.text.chars().count().saturating_sub(room);
+        let mut end = n.text.as_str();
+        while end.width() > room {
+            end = &end[end.chars().next().map_or(0, char::len_utf8)..];
+        }
         v.push(Line::from(vec![
             Span::styled("› ", st(LI()).bold()),
             Span::styled(if folder { "folder    " } else { "new rule  " }, st(MU())),
-            Span::styled(
-                n.text.chars().skip(skip).collect::<String>(),
-                st(WH()).bold(),
-            ),
+            Span::styled(end.to_string(), st(WH()).bold()),
             Span::styled(caret, st(LI())),
         ]));
         if let Some(f) = p.files.get(n.to) {
             v.push(Line::from(vec![
                 Span::styled("  for       ", st(MU())),
-                Span::styled(f.who, st(L2())),
+                Span::styled(cut(f.who, w.saturating_sub(12)), st(L2())),
             ]));
             v.push(say(FA(), &format!("          {}", short(&f.path))));
         }
@@ -841,13 +861,15 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
             };
             v.push(Line::from(vec![on(0), Span::styled(what, hot(0, MU()))]));
         }
-        let cw = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+        let cw = rows.iter().map(|r| r.0.width()).max().unwrap_or(0);
         let cw = cw.min(w.saturating_sub(28).max(12));
         for (j, (r, i)) in (1..).zip(rows).skip(lo.max(1) - 1).take(9) {
             let who = p.files.get(*i).map_or("", |f| f.who);
+            let r = cut(r, cw);
+            let gap = " ".repeat(cw - r.width() + 2);
             v.push(Line::from(vec![
                 on(j),
-                Span::styled(format!("{:<cw$}  ", cut(r, cw)), hot(j, FG())),
+                Span::styled(r + &gap, hot(j, FG())),
                 Span::styled(cut(who, w.saturating_sub(cw + 4)), st(FA())),
             ]));
         }
@@ -867,14 +889,17 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         }
         _ => {}
     }
-    v.push(say(
-        FA(),
-        if p.new.is_some() {
-            "enter save  ·  tab for whom  ·  esc back"
-        } else {
-            "←/→ list  ·  ↑↓ select  ·  a add  ·  d delete  ·  esc close"
-        },
-    ));
+    let keys = if p.new.is_some() {
+        "enter save  ·  tab for whom  ·  esc back"
+    } else {
+        "←/→ list  ·  ↑↓ select  ·  a add  ·  d delete  ·  esc close"
+    };
+    let parts = keys.split_inclusive("  ·  ");
+    flow(
+        v,
+        Span::raw("  "),
+        parts.map(|s| Span::styled(s, st(FA()))).collect(),
+    );
 }
 
 #[cfg(test)]
@@ -966,6 +991,38 @@ mod tests {
                     marks(&s),
                     marks(&screen(&a, w, h)) + 1,
                     "{which} at {w}x{h}:\n{s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_permissions_window_fits_any_width() {
+        let d = std::path::Path::new("/nowhere");
+        for w in 18..=130 {
+            for (tab, r) in [(0, "Bash(npm run *)"), (2, "Read(~/資料/報告書/最終版/**)")] {
+                let mut p = noname::perms::Panel::open(tab, d, d);
+                p.rules[tab] = vec![(r.into(), 0), ("Edit".into(), 1)];
+                p.sel = 1;
+                let mut v = vec![];
+                perms(&p, 0, w, &mut v);
+                let t = text(&v);
+                for l in &t {
+                    assert!(l.trim_end().width() <= w, "{w}: {l:?}");
+                }
+                let t = t.join(" ");
+                for x in ["Allow", "Ask", "Deny", "Folders", "esc close"] {
+                    assert!(t.contains(x), "{x} at {w}: {t}");
+                }
+                p.new = Some(noname::perms::New {
+                    text: r.repeat(6),
+                    to: 0,
+                });
+                v.clear();
+                perms(&p, 0, w, &mut v);
+                assert!(
+                    v.iter().all(|l| l.to_string().trim_end().width() <= w),
+                    "{w}"
                 );
             }
         }
