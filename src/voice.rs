@@ -135,16 +135,7 @@ fn unpack(tar: &Path, arc: &Path, d: &Path, n: &str) -> Result<(), String> {
     rm(&t);
     // lint-allow(flattened-error): the error type is a String shown to the user
     std::fs::create_dir_all(&t).map_err(|e| e.to_string())?;
-    let ok = Command::new(tar)
-        .arg("-xf")
-        .arg(arc)
-        .arg("-C")
-        .arg(&t)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = sys::ran(Command::new(tar).arg("-xf").arg(arc).arg("-C").arg(&t));
     if ok
         && seek(&t, n).is_some()
         && std::fs::write(t.join(".done"), "").is_ok()
@@ -220,15 +211,12 @@ fn get(m: &Model) -> Result<(), String> {
 
 /// Downloads `url` to `to` and keeps it only when its sha-256 is `sha`.
 fn dl(curl: &Path, url: &str, to: &Path, sha: &str) -> Result<(), String> {
-    let ok = Command::new(curl)
-        .args(["-fsSL", "-A", "noname", "-o"])
-        .arg(to)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let ok = sys::ran(
+        Command::new(curl)
+            .args(["-fsSL", "-A", "noname", "-o"])
+            .arg(to)
+            .arg(url),
+    );
     let why = match ok.then(|| sha_file(to)) {
         Some(Ok(s)) if s == sha => return Ok(()),
         Some(Ok(_)) => format!("{url} does not match its checksum, removed"),

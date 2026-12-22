@@ -201,24 +201,8 @@ fn cache() -> PathBuf {
     sys::cachedir().join("src")
 }
 
-fn quiet(c: &mut Command) -> &mut Command {
-    sys::guard(c)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-}
-
 fn ok(c: &mut Command) -> bool {
-    match quiet(c).spawn() {
-        Ok(mut ch) => {
-            crate::engine::claude::track_child(&ch);
-            let r = ch.wait().is_ok_and(|s| s.success());
-            crate::engine::claude::untrack_pid(ch.id() as i32);
-            r
-        }
-        Err(_) => false,
-    }
+    sys::ran(c.env("GIT_TERMINAL_PROMPT", "0"))
 }
 
 fn out(c: &mut Command) -> String {
@@ -283,7 +267,14 @@ fn lock_at(p: &Path) -> Option<Lock> {
     None
 }
 
+/// Whether the lock `p` holds nobody back: the noname that wrote it is gone, or it is over two hours old.
 fn stale(p: &Path) -> bool {
+    // a lock without a number was made a moment ago and is still being written
+    let dead =
+        std::fs::read_to_string(p).is_ok_and(|s| s.trim().parse().is_ok_and(|id| !sys::alive(id)));
+    if dead {
+        return true;
+    }
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         // lint-allow(swallowed-error): a lock whose age cannot be read does not count as stale
@@ -679,6 +670,23 @@ mod tests {
         drop(a);
         assert!(!p.exists());
         assert!(lock_at(&p).is_some());
+    }
+
+    #[test]
+    fn a_lock_only_holds_while_its_noname_runs() {
+        let s = crate::scratch::Scratch::new("upd-stale");
+        let p = s.join("update.lock");
+        std::fs::write(&p, i32::MAX.to_string()).unwrap();
+        let l = lock_at(&p);
+        assert!(l.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(l);
+        // no number yet: another noname is just writing it
+        std::fs::write(&p, "").unwrap();
+        assert!(lock_at(&p).is_none());
     }
 
     #[test]

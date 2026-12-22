@@ -18,7 +18,7 @@ On Windows, the data and cache files share `%LOCALAPPDATA%\noname`. The install 
 
 ## Config files
 
-Each setting is one small plain text file in `<config>`. You can open them in any editor, change them or delete them. A missing file means the default. For most files, a value noname does not know also means the default. noname creates the folder the first time it saves something.
+Each setting is one small plain text file in `<config>`. You can open them in any editor, change them or delete them. A missing file means the default. For most files, a value noname does not know also means the default. noname creates the folder the first time it saves something. A file can be a link, to your dotfiles for example: noname then writes to the file the link points to.
 
 ### Settings from /noname
 
@@ -62,7 +62,7 @@ noname writes these itself. You rarely need to touch them.
 | `native-model` | the last model picked with `/model PROVIDER/MODEL` on noname's own agent, such as `openrouter/qwen/qwen3-coder` |
 | `voice` | the speech model `/voice` uses: `whisper` or `parakeet` |
 | `projects` | your known projects, see [Projects](#projects) |
-| `session-projects` | which session belongs to which project, one `<session id><tab><project>` line per session. Only the newest 2000 lines are kept. |
+| `session-projects` | which session belongs to which project, one `<session id><tab><project>` line per session. At 4000 lines noname cuts it back to the newest 2000. |
 | `trusted` | folders where the code editor may start language servers, one full path per line. See [editor.md](editor.md). |
 | `code.json` | the code editor's state: the open tabs, cursors and open folders for each project folder, and one `vim` flag for all folders |
 | `stats-counted.json`, `stats-counted-FOLDER.json` | the `/stats` numbers noname counted itself, up to yesterday. It only exists once `/clear` has moved sessions away. See [usage.md](usage.md#where-the-numbers-come-from). |
@@ -94,7 +94,7 @@ Claude Code, Codex, opencode and Antigravity keep their sessions in their own fo
 | `panic.log` | details of each crash, see [troubleshooting.md](troubleshooting.md#reporting-a-bug) |
 | `src/` | a git checkout of noname's source, used to update a build that was made from source with `cargo`. Release builds download the new binary instead. |
 
-During an update you may also see `update.lock` and a `dl-<number>` folder next to `src/`. noname removes them when it is done. Everything in the cache folder can be deleted.
+During an update you may also see `update.lock` and a `dl-<number>` folder next to `src/`. noname removes them when it is done. An `update.lock` left by a noname that was closed during an update is ignored. Everything in the cache folder can be deleted.
 
 ## File formats
 
@@ -204,7 +204,7 @@ scan ~/projects/project *
 | `NONAME_MODEL` | model for noname's own agent, as `PROVIDER/MODEL`. `--model` wins over it, and it wins over the saved model. See [engines.md](engines.md#apis-nonames-own-agent). |
 | `NONAME_NO_UPDATE` | turns automatic updates off. An empty value, `0`, `false`, `no` and `off` leave them on. See [install.md](install.md#updates). |
 | `NONAME_ENV` | environment to start in, when neither `--env` nor a first word names one. Ignored by `noname code`. |
-| `NONAME_OPEN` | command that opens a file you click in the chat. `{}` is the path, `{line}` the line number (`1` when there is none). Without `{}`, the path goes at the end. See [chat.md](chat.md#links-and-copying). |
+| `NONAME_OPEN` | command that opens a file you click in the chat. `{}` is the path, `{line}` the line number (`1` when there is none). Without `{}`, the path goes at the end. It has to start with a program: a blank value, or one that starts with `{}`, counts as not set. See [chat.md](chat.md#links-and-copying). |
 | `NONAME_ENGINE_LOG` | a file where noname appends every raw line Codex, opencode or Antigravity sends. Useful for bug reports. Only you can read the file, and it starts over once it passes 32 MB. If noname cannot write it, the chat says so. Other engines do not write to it. |
 | `NONAME_STRIP_ENV` | names of environment variables, separated by commas, that noname removes from Claude Code's environment when it starts it, for example `NONAME_STRIP_ENV=FOO,BAR`. Other engines are not affected. |
 | `NONAME_INSTALL_DIR` | read by the install scripts only: where to put the program instead of `~/.local/bin` or `%LOCALAPPDATA%\noname\bin`. See [install.md](install.md). |
@@ -258,6 +258,7 @@ Claude's folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when that is set. With a 
 | Path | What noname does with it |
 |---|---|
 | `projects/` | the session files: noname lists them in the `/resume` picker and counts them for `/stats` |
+| `sessions/` | Claude Code's note of each running claude: with `/clear` set to `move` or `delete`, a session that another window still has open keeps its files |
 | `stats-cache.json` | Claude Code's own usage count, the starting point for `/stats` |
 | `~/.claude-<name>/` | each such folder is a profile, see [sessions.md](sessions.md#claude-profiles) |
 

@@ -62,9 +62,25 @@ pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// The file that saving to `p` replaces: `p` itself or, when `p` is a link, the file it points to,
+/// even one that is not there yet.
+fn target(p: &std::path::Path) -> std::io::Result<PathBuf> {
+    if !p.is_symlink() {
+        return Ok(p.to_path_buf());
+    }
+    match std::fs::canonicalize(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let t = std::fs::read_link(p)?;
+            Ok(p.parent().map_or_else(|| t.clone(), |d| d.join(&t)))
+        }
+        r => r,
+    }
+}
+
+/// Replaces the file `p` with `b` in one step, so it is never seen half written. A link stays a link.
 pub(crate) fn save(p: impl AsRef<std::path::Path>, b: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
-    let p = p.as_ref();
+    let p = &target(p.as_ref())?;
     let mut n = p.as_os_str().to_owned();
     n.push(format!(".{}.tmp", std::process::id()));
     let t = PathBuf::from(n);
@@ -318,6 +334,20 @@ pub fn guard(c: &mut Command) -> &mut Command {
     c.creation_flags(0x0800_0000 | 0x0000_0200)
 }
 
+/// Runs `c` to its end without input or output and returns whether it succeeded. It ends early when noname quits.
+pub(crate) fn ran(c: &mut Command) -> bool {
+    let null = std::process::Stdio::null;
+    match guard(c).stdin(null()).stdout(null()).stderr(null()).spawn() {
+        Ok(mut ch) => {
+            crate::engine::claude::track_child(&ch);
+            let r = ch.wait().is_ok_and(|s| s.success());
+            crate::engine::claude::untrack_pid(ch.id() as i32);
+            r
+        }
+        Err(_) => false,
+    }
+}
+
 /// Does nothing on Unix; `guard` already puts the child in its own process group.
 #[cfg(unix)]
 pub fn adopt(_: &Child) {}
@@ -389,6 +419,42 @@ impl<R: std::io::Read> Iterator for Lines<R> {
             }
             return Some(String::from_utf8_lossy(&b).into_owned());
         }
+    }
+}
+
+/// Whether process `id` is running. One that belongs to another user counts too.
+#[cfg(unix)]
+pub(crate) fn alive(id: i32) -> bool {
+    // SAFETY: signal 0 sends nothing, kill(2) then only checks that the process exists.
+    id > 0
+        && (unsafe { libc::kill(id, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Whether process `id` is running. One that belongs to another user counts too.
+#[cfg(windows)]
+pub(crate) fn alive(id: i32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Ok(id) = u32::try_from(id) else {
+        return false;
+    };
+    // SAFETY: the handle is checked before use and closed once, and `code` outlives the call
+    // that writes it.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        // an exit code that cannot be read says nothing, so the process counts as running
+        !ok || code == STILL_ACTIVE as u32
     }
 }
 
@@ -634,9 +700,19 @@ mod win {
     };
 }
 
+/// The `NONAME_OPEN` template `v`, when its first word names a program. In a blank one, or one that
+/// starts with `{}`, the opened file itself would be the program.
+fn opener(v: Option<String>) -> Option<String> {
+    v.filter(|t| {
+        t.split_whitespace()
+            .next()
+            .is_some_and(|w| !w.contains("{}"))
+    })
+}
+
 /// Opens `path` at `line` (may be empty) with the command in `NONAME_OPEN` (`{}` is the path, `{line}` the line) or else the system opener. The opener runs detached.
 pub fn open(path: &str, line: &str) {
-    let mut c = if let Ok(t) = std::env::var("NONAME_OPEN") {
+    let mut c = if let Some(t) = opener(std::env::var("NONAME_OPEN").ok()) {
         let mut v = open_cmd(&t, path, line).into_iter();
         let mut c = Command::new(v.next().unwrap_or_default());
         c.args(v);
@@ -1604,6 +1680,46 @@ mod tests {
         kill(-5);
     }
 
+    #[test]
+    fn a_running_process_is_told_from_a_gone_one() {
+        assert!(alive(i32::try_from(std::process::id()).unwrap()));
+        for id in [i32::MAX, 0, -1] {
+            assert!(!alive(id), "{id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_run_is_guarded_and_reports_how_it_ended() {
+        assert!(ran(Command::new("sh").args(["-c", "exit 0"])));
+        assert!(!ran(Command::new("sh").args(["-c", "exit 3"])));
+        assert!(!ran(&mut Command::new("/nonexistent/noname-test")));
+        let s = crate::scratch::Scratch::new("ran");
+        let f = s.join("pid");
+        let p = f.clone();
+        let t = std::thread::spawn(move || {
+            ran(Command::new("sh")
+                .args(["-c", "echo $$ > \"$0\"; exec sleep 30"])
+                .arg(p))
+        });
+        let mut pid = 0;
+        for _ in 0..500 {
+            if let Some(n) = std::fs::read_to_string(&f)
+                .ok()
+                .and_then(|x| x.trim().parse::<i32>().ok())
+            {
+                pid = n;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: getpgid(2) only reads the process group of a process id.
+        let own = pid > 1 && unsafe { libc::getpgid(pid) } == pid;
+        kill(pid);
+        assert!(!t.join().unwrap());
+        assert!(own, "{pid} shares the group of noname");
+    }
+
     #[cfg(unix)]
     #[test]
     fn saved_files_and_folders_are_private() {
@@ -1618,6 +1734,26 @@ mod tests {
         let log = d.join("p/panic.log");
         log_panic_to(&log, "boom");
         assert_eq!(m(&log), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_linked_file_linked() {
+        let s = crate::scratch::Scratch::new("save-link");
+        let (cfg, dot) = (s.join("cfg"), s.join("dotfiles"));
+        for d in [&cfg, &dot] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(dot.join("theme"), "old").unwrap();
+        // the second one points to a file that is not there yet
+        for n in ["theme", "model"] {
+            let l = cfg.join(n);
+            std::os::unix::fs::symlink(format!("../dotfiles/{n}"), &l).unwrap();
+            save(&l, "new").unwrap();
+            assert!(l.is_symlink(), "{n}");
+            assert_eq!(std::fs::read_to_string(dot.join(n)).unwrap(), "new");
+        }
+        assert_eq!(std::fs::read_dir(&dot).unwrap().count(), 2);
     }
 
     #[test]
@@ -1765,6 +1901,17 @@ mod tests {
         let s = std::fs::read_to_string(&f).unwrap();
         assert!(s.contains("src/a.rs:1:2") && s.contains("src/b.rs:3:4"));
         assert_eq!(s.matches("] noname ").count(), 2);
+    }
+
+    #[test]
+    fn an_open_command_without_a_program_counts_as_unset() {
+        for t in ["", " ", "\t ", "{}", " {} --wait", "{}:{line}"] {
+            assert_eq!(opener(Some(t.into())), None, "{t:?}");
+        }
+        assert_eq!(opener(None), None);
+        for t in ["code", "code -g {}:{line}", "nvim +{line} {}"] {
+            assert_eq!(opener(Some(t.into())).as_deref(), Some(t));
+        }
     }
 
     #[test]
