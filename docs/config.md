@@ -258,6 +258,7 @@ Claude's folder is `~/.claude`, or `CLAUDE_CONFIG_DIR` when that is set. With a 
 | Path | What noname does with it |
 |---|---|
 | `projects/` | the session files: noname lists them in the `/resume` picker and counts them for `/stats` |
+| `sessions/` | Claude Code's note of each running claude: with `/clear` set to `move` or `delete`, a session that another window still has open keeps its files |
 | `stats-cache.json` | Claude Code's own usage count, the starting point for `/stats` |
 | `~/.claude-<name>/` | each such folder is a profile, see [sessions.md](sessions.md#claude-profiles) |
 

@@ -6,8 +6,9 @@
 //! `tasks/<id>`, `todos/<id>*` and `plans/*<id>*`. With `move` they go to one folder per session
 //! inside the folder in `clear-folder` (same layout as under `~/.claude`, so a session can be put
 //! back); with `delete` they are removed. The old claude process is stopped first, and the work
-//! runs on a background thread, so a slow or unplugged drive never blocks the screen. A moved or
-//! deleted session can no longer be resumed from `/resume`.
+//! runs on a background thread, so a slow or unplugged drive never blocks the screen. A session that
+//! another window still has open is left alone. A moved or deleted session can no longer be resumed
+//! from `/resume`.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -205,6 +206,22 @@ fn rm(p: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether a running claude has session `sid` open. Claude Code notes each of its processes in
+/// `sessions/<pid>.json`; a version that does not is never seen as using a session.
+fn in_use(base: &Path, sid: &str) -> bool {
+    std::fs::read_dir(base.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        // lint-allow(swallowed-error): a note that is gone or half written belongs to a claude that just ended or starts
+        .filter_map(|p| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).ok()?).ok())
+        .filter(|v| v["sessionId"] == sid)
+        .filter_map(|v| i32::try_from(v["pid"].as_i64()?).ok())
+        .any(sys::alive)
+}
+
 /// Moves or deletes the files of session `sid` under `base`; `to` is the move folder. Returns the
 /// line shown to the user.
 fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> String {
@@ -213,6 +230,15 @@ fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> String {
         return "no session files to clear".into();
     }
     let short = &sid[..8];
+    // our own claude was just stopped, but one behind a wrapper script can take a moment longer to end
+    let mut tries = 5;
+    while in_use(base, sid) {
+        if tries == 0 {
+            return format!("{short} is open in another window, its files stay");
+        }
+        tries -= 1;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let mut bad = 0;
     let dest = match m {
         Mode::Off => return String::new(),
@@ -343,6 +369,29 @@ mod tests {
         assert!(files(b.path(), SID).is_empty());
         assert!(b.join("projects/-home-a/memory/MEMORY.md").exists());
         assert!(!b.join("unused").exists());
+    }
+
+    #[test]
+    fn a_session_open_in_another_window_stays() {
+        let b = tree();
+        std::fs::create_dir(b.join("sessions")).unwrap();
+        let note = |sid: &str, pid: u32| {
+            let t = serde_json::json!({"pid": pid, "sessionId": sid}).to_string();
+            std::fs::write(b.join(format!("sessions/{pid}.json")), t).unwrap();
+        };
+        let me = std::process::id();
+        note(SID, me);
+        for m in [Mode::Delete, Mode::Move] {
+            let s = run(b.path(), SID, m, &b.join("out"));
+            assert_eq!(s, "0123abcd is open in another window, its files stay");
+        }
+        assert_eq!(files(b.path(), SID).len(), 5);
+        // a claude that crashed leaves its note behind, and one with another session does not count
+        note(SID, i32::MAX as u32);
+        note("0123abcd-0000-4000-8000-00000000cafe", me);
+        std::fs::write(b.join("sessions/1.json"), "{").unwrap();
+        let s = run(b.path(), SID, Mode::Delete, &b.join("out"));
+        assert!(s.starts_with("deleted 5 items"), "{s}");
     }
 
     #[test]
