@@ -22,7 +22,7 @@ With a file inside the current folder, the editor opens on the current folder wi
 
 ## Files and tabs
 
-The file tree is on the left. `ctrl+b` shows or hides it. `.git`, `.hg`, `.svn` and `.DS_Store` are never listed.
+The file tree is on the left. `ctrl+b` shows or hides it. Files that other programs add or remove, the agent included, show up within a few seconds. `.git`, `.hg`, `.svn` and `.DS_Store` are never listed.
 
 | Key | What it does |
 |---|---|
@@ -65,7 +65,9 @@ A tab with unsaved changes shows `●`. noname asks before it throws work away, 
 - `ctrl+q` in `noname code` with unsaved tabs: `ctrl+q` again quits without saving.
 - `ctrl+s` when the file changed on disk since you opened it: `ctrl+s` again overwrites it.
 
-Files that are not valid UTF-8 open read-only. Files over 8 MB, binary files, pipes and devices do not open. Saving keeps the file's own line endings, also when it mixes them; a new line gets the ending of the line above.
+A file you may not write, such as a read-only one, is not saved over.
+
+Files that are not valid UTF-8 open read-only. Files over 8 MB, binary files, pipes and devices do not open. Saving keeps a byte order mark and the file's own line endings, also when it mixes them; a new line gets the ending of the line above.
 
 ### Tabs are remembered
 
@@ -156,7 +158,7 @@ Trust also covers the filter programs of a git repository, see [Git marks](#git-
 | `ctrl+o` | jump back |
 | `f8` | next problem |
 
-Completions also pop up on their own after you type two letters of a word, and after `.`, `::` or `->`. Move with `up` and `down` (`pgup` `pgdn` for bigger steps), take one with `tab` or `enter`, close the list with `esc`.
+Completions also pop up on their own after you type two letters of a word, and after `.`, `::` or `->`. Move with `up` and `down` (`pgup` `pgdn` for bigger steps), take one with `tab` or `enter`, close the list with `esc`. A list that arrives after you moved away from the word is not shown, and a definition that arrives after you pressed a key or clicked does not move you.
 
 Errors are underlined in red and warnings in the second accent colour. The line number takes the same colour, errors show as marks on the scrollbar, and the counts show on the right of the status line. When the cursor is on a problem, the status line shows its message. `f8` jumps to the next problem of the worst kind in the file.
 

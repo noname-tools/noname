@@ -59,18 +59,18 @@ pub struct Item {
 pub enum Event {
     /// New diagnostics for a file.
     Diags(PathBuf, Vec<Diag>),
-    /// Completion suggestions for the request at this position.
-    Items(PathBuf, Pos, Vec<Item>),
-    /// Where a definition is.
-    Def(PathBuf, Pos),
+    /// Completion suggestions for the request at this position, with that line as it was then.
+    Items(PathBuf, Pos, String, Vec<Item>),
+    /// Where a definition is, and the file and position that was asked about.
+    Def(PathBuf, Pos, (PathBuf, Pos)),
     /// A status line message, such as the server failing.
     Note(String),
 }
 
 enum Req {
     Init,
-    Complete(PathBuf, Pos),
-    Def,
+    Complete(PathBuf, Pos, String),
+    Def(PathBuf, Pos),
 }
 
 /// Command line of the language server for language `lang`, when one is installed.
@@ -472,11 +472,15 @@ impl Lsp {
         if !self.ready {
             return Ok(());
         }
+        // a server can only complete in a file it was sent
+        let Some(line) = self.lines.get(p).and_then(|l| l.get(at.0)).cloned() else {
+            return Ok(());
+        };
         let ps = json!({"textDocument": {"uri": uri(p)}, "position": self.pos(p, at)});
         self.request(
             "textDocument/completion",
             ps,
-            Req::Complete(p.to_path_buf(), at),
+            Req::Complete(p.to_path_buf(), at, line),
         )
     }
 
@@ -490,7 +494,7 @@ impl Lsp {
             return Ok(());
         }
         let ps = json!({"textDocument": {"uri": uri(p)}, "position": self.pos(p, at)});
-        self.request("textDocument/definition", ps, Req::Def)
+        self.request("textDocument/definition", ps, Req::Def(p.to_path_buf(), at))
     }
 
     /// Handles everything the server sent since the last call.
@@ -595,7 +599,7 @@ impl Lsp {
                 }
                 None
             }
-            Req::Complete(p, at) => {
+            Req::Complete(p, at, line) => {
                 let arr = r["items"].as_array().or_else(|| r.as_array())?;
                 let items = arr
                     .iter()
@@ -606,7 +610,8 @@ impl Lsp {
                             .as_str()
                             .or_else(|| it["insertText"].as_str())
                             .unwrap_or(&label)
-                            .to_string();
+                            // the buffer keeps its own line ends
+                            .replace("\r\n", "\n");
                         let r = &it["textEdit"]["range"];
                         let (a, b) = (self.unpos(&p, &r["start"]), self.unpos(&p, &r["end"]));
                         let ok = r.is_object() && (a.0, b.0) == (at.0, at.0);
@@ -626,9 +631,9 @@ impl Lsp {
                         }
                     })
                     .collect();
-                Some(Event::Items(p, at, items))
+                Some(Event::Items(p, at, line, items))
             }
-            Req::Def => {
+            Req::Def(from, was) => {
                 let loc = if r.is_array() {
                     r.get(0)
                 } else {
@@ -645,7 +650,7 @@ impl Lsp {
                 };
                 let p = path(u)?;
                 let at = self.unpos(&p, &rng["start"]);
-                Some(Event::Def(p, at))
+                Some(Event::Def(p, at, (from, was)))
             }
         }
     }
@@ -783,12 +788,25 @@ mod tests {
         ]}))
         .unwrap();
         let ev = l.poll();
-        let [Event::Items(p, pos, v)] = &ev[..] else {
+        let [Event::Items(p, pos, _, v)] = &ev[..] else {
             panic!("no completions: {ev:?}");
         };
         assert_eq!((p, *pos), (&x, (0, 5)));
         let over: Vec<_> = v.iter().map(|i| i.over).collect();
         assert_eq!(over, [Some((4, 2)), Some((5, 0)), None, None, None]);
+    }
+
+    #[test]
+    fn completion_text_carries_no_carriage_returns() {
+        let (mut l, tx, x) = fake("a");
+        l.complete(&x, (0, 1)).unwrap();
+        tx.send(json!({"id": l.id, "result": [{"label": "a", "insertText": "a {\r\n}"}]}))
+            .unwrap();
+        let ev = l.poll();
+        let [Event::Items(_, _, _, v)] = &ev[..] else {
+            panic!("no completions: {ev:?}");
+        };
+        assert_eq!(v[0].text, "a {\n}");
     }
 
     #[test]

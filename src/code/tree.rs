@@ -45,6 +45,8 @@ pub struct Tree {
     pub top: usize,
     open: HashSet<PathBuf>,
     rx: Option<Receiver<Vec<Row>>>,
+    /// A listing nobody waits for, made to pick up what other programs changed.
+    bg: Option<Receiver<Vec<Row>>>,
     /// A path to select once the listing has it, unless the selection moved from this row.
     want: Option<(PathBuf, usize)>,
 }
@@ -83,6 +85,7 @@ impl Tree {
             top: 0,
             open: HashSet::new(),
             rx: None,
+            bg: None,
             want: None,
         };
         t.build();
@@ -94,6 +97,7 @@ impl Tree {
     pub fn build(&mut self) {
         // one that is still on its way says that the folder is slow to list
         let slow = self.rx.is_some();
+        self.bg = None;
         let (root, open) = (self.root.clone(), self.open.clone());
         let rx = crate::job(move || flat(&root, &open));
         if !slow && let Ok(rows) = rx.recv_timeout(NOW) {
@@ -103,9 +107,18 @@ impl Tree {
         }
     }
 
+    /// Lists the rows again without waiting, for changes other programs make.
+    pub fn refresh(&mut self) {
+        if self.rx.is_none() && self.bg.is_none() {
+            let (root, open) = (self.root.clone(), self.open.clone());
+            self.bg = Some(crate::job(move || flat(&root, &open)));
+        }
+    }
+
     /// Takes in a listing that has arrived and returns whether there was one.
     pub fn poll(&mut self) -> bool {
-        let Some(Ok(rows)) = self.rx.as_ref().map(Receiver::try_recv) else {
+        let rx = self.rx.as_ref().or(self.bg.as_ref());
+        let Some(Ok(rows)) = rx.map(Receiver::try_recv) else {
             return false;
         };
         self.show(rows);
@@ -119,6 +132,8 @@ impl Tree {
 
     fn show(&mut self, rows: Vec<Row>) {
         self.rx = None;
+        // one still on its way was started before this listing and may show closed folders
+        self.bg = None;
         let want = self.want.take().filter(|w| w.1 == self.sel).map(|w| w.0);
         let keep = want.or_else(|| self.rows.get(self.sel).map(|r| r.path.clone()));
         self.rows = rows;
@@ -361,6 +376,7 @@ pub fn head(p: &Path) -> Option<Vec<String>> {
     let name = p.file_name()?.to_str()?;
     // Unlike `show`, this never prints a commit, whose diff would go through the repository's own programs.
     let s = git(dir, &["cat-file", "blob", &format!("HEAD:./{name}")])?;
+    let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
     Some(s.lines().map(str::to_string).collect())
 }
 

@@ -120,7 +120,11 @@ pub struct Code {
     diags: HashMap<PathBuf, Vec<Diag>>,
     comp: Option<Comp>,
     jumps: Vec<(PathBuf, Pos)>,
+    /// Where a definition was asked for, until the next key, paste or click.
+    asked: Option<(PathBuf, Pos)>,
     tsel: Option<usize>,
+    /// The first tab in view.
+    tab0: std::cell::Cell<usize>,
     trust: bool,
     vim: Option<vim::Vim>,
     keep: bool,
@@ -203,7 +207,9 @@ impl Code {
             diags: HashMap::new(),
             comp: None,
             jumps: Vec::new(),
+            asked: None,
             tsel: None,
+            tab0: Default::default(),
             trust: lsp::trusted(&root),
             vim: None,
             keep: false,
@@ -222,8 +228,14 @@ impl Code {
         }
     }
 
-    /// Opens the file at `p` in a tab, or switches to its tab when it is already open.
-    pub fn open(&mut self, p: &Path) {
+    /// The user went back to the chat, so nothing they asked for here may move them any more.
+    pub fn leave(&mut self) {
+        self.asked = None;
+    }
+
+    /// Opens the file at `p` in a tab, or switches to its tab when it is already open. Returns
+    /// `false`, and says why, when the file cannot be opened.
+    pub fn open(&mut self, p: &Path) -> bool {
         self.confirm = None;
         let p = crate::sys::unverbatim(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         if let Some(i) = self.tabs.iter().position(|b| b.path == p) {
@@ -235,16 +247,19 @@ impl Code {
                     self.act = self.tabs.len() - 1;
                     if self.tabs[self.act].ro {
                         self.say("not valid UTF-8, opened read-only");
+                    } else if std::fs::metadata(&p).is_ok_and(|m| m.permissions().readonly()) {
+                        self.say("this file is read-only, changes to it cannot be saved");
                     }
                 }
                 Err(e) => {
                     self.say(format!("cannot open {}: {e}", self.rel(&p)));
-                    return;
+                    return false;
                 }
             }
         }
         self.focus = Focus::Edit;
         self.tree.reveal(&p);
+        true
     }
 
     /// Whether the text cursor is drawn as a bar (typing) rather than a block (vim's normal and visual modes).
@@ -309,9 +324,23 @@ impl Code {
                 self.requery();
             }
         }
+        let (was, asked) = (self.tree.sel, self.tree.loading());
+        let first = self.tree.rows.get(self.tree.top).map(|r| r.path.clone());
         if self.tree.poll() {
-            // the selection may have moved, so the tree scrolls to it again
-            self.tsel = None;
+            if asked {
+                // the selection may have moved, so the tree scrolls to it again
+                self.tsel = None;
+            } else if self.tsel == Some(was) {
+                // what other programs add or remove above must not scroll the view; at the very top
+                // a new first row is to be seen
+                if self.tree.top > 0 {
+                    let kept = first.and_then(|p| self.tree.rows.iter().position(|r| r.path == p));
+                    // the first row itself is gone: go by how far the selection moved
+                    self.tree.top =
+                        kept.unwrap_or((self.tree.top + self.tree.sel).saturating_sub(was));
+                }
+                self.tsel = Some(self.tree.sel);
+            }
         }
         if let Ok(e) = self.errs.1.try_recv() {
             self.say(format!("tabs not saved: {}", crate::sys::why(&e)));
@@ -335,6 +364,7 @@ impl Code {
                 let _ = tx.send(snap);
             });
             self.grx = Some(rx);
+            self.tree.refresh();
         }
         self.lsp_tick();
         if self.pt.elapsed() < POLL {
@@ -556,17 +586,8 @@ impl Code {
                 lsp::Event::Diags(p, d) => {
                     self.diags.insert(p, d);
                 }
-                lsp::Event::Items(p, at, items) => self.got_items(&p, at, items),
-                lsp::Event::Def(p, at) => {
-                    if let Some(b) = self.tabs.get(self.act) {
-                        self.jumps.push((b.path.clone(), b.cur));
-                    }
-                    self.open(&p);
-                    if let Some(b) = self.cur() {
-                        b.goto(at);
-                    }
-                    self.center();
-                }
+                lsp::Event::Items(p, at, line, items) => self.got_items(&p, at, &line, items),
+                lsp::Event::Def(p, at, from) => self.got_def(&p, at, &from),
                 lsp::Event::Note(m) => self.say(m),
             }
         }
@@ -609,11 +630,22 @@ impl Code {
         (y, x - n)
     }
 
-    fn got_items(&mut self, p: &Path, at: Pos, items: Vec<Item>) {
+    /// Shows the answer to a request made at `at`, when `line` was the text of that line.
+    fn got_items(&mut self, p: &Path, at: Pos, line: &str, items: Vec<Item>) {
         let Some(b) = self.tabs.get(self.act) else {
             return;
         };
         if b.path != p || b.cur.0 != at.0 || b.cur.1 < at.1 || items.is_empty() {
+            return;
+        }
+        let was: Vec<char> = line.chars().collect();
+        let now: Vec<char> = b.l[at.0].chars().collect();
+        // only more of the word may have been typed since, or accepting would replace other text
+        let typed = now.get(at.1..b.cur.1);
+        if !typed.is_some_and(|t| t.iter().all(|c| c.is_alphanumeric() || *c == '_'))
+            || was.get(..at.1) != now.get(..at.1)
+            || was.get(at.1..) != now.get(b.cur.1..)
+        {
             return;
         }
         let ws = Code::word_start(b);
@@ -804,17 +836,38 @@ impl Code {
     fn definition(&mut self) {
         match self.server() {
             Some((l, b)) => {
+                let asked = (b.path.clone(), b.cur);
                 if let Err(e) = l.definition(&b.path, b.cur) {
                     self.say(format!("language server: {}", crate::sys::why(&e)));
                 }
+                self.asked = Some(asked);
             }
             None => self.say("no language server for this file"),
         }
     }
 
+    /// Jumps to a definition, unless keys or clicks came in since it was asked for: they were
+    /// meant for the file on screen.
+    fn got_def(&mut self, p: &Path, at: Pos, from: &(PathBuf, Pos)) {
+        if self.asked.take_if(|a| a == from).is_none() {
+            return;
+        }
+        let here = self.tabs.get(self.act).map(|b| (b.path.clone(), b.cur));
+        if !self.open(p) {
+            return;
+        }
+        self.jumps.extend(here);
+        if let Some(b) = self.cur() {
+            b.goto(at);
+        }
+        self.center();
+    }
+
     fn back(&mut self) {
         if let Some((p, at)) = self.jumps.pop() {
-            self.open(&p);
+            if !self.open(&p) {
+                return;
+            }
             if let Some(b) = self.cur() {
                 b.goto(at);
             }
@@ -920,6 +973,7 @@ impl Code {
     /// Inserts pasted text at the cursor, or into the open prompt.
     pub fn paste(&mut self, s: &str) {
         self.confirm = None;
+        self.asked = None;
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(p) = &mut self.prompt {
             let one = s.lines().next().unwrap_or("");
@@ -977,6 +1031,7 @@ impl Code {
         let ct = k.modifiers.contains(M::CONTROL);
         let sh = k.modifiers.contains(M::SHIFT);
         let al = k.modifiers.contains(M::ALT);
+        self.asked = None;
         let asked = match k.code {
             K::Char('w') if ct => Some("close"),
             K::Char('q') if ct => Some("quit"),
@@ -1074,16 +1129,7 @@ impl Code {
             K::Char(',') if al => self.cycle(/* fwd = */ false),
             K::Char('.') if al => self.cycle(/* fwd = */ true),
             K::Char('s') if ct => self.save(),
-            K::Char('r') if ct => {
-                let h = self.view.0;
-                if let Some(b) = self.cur()
-                    && b.reload()
-                {
-                    b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
-                    b.clamp();
-                }
-                self.say("loaded from disk");
-            }
+            K::Char('r') if ct => self.reload(),
             K::Char('l') if ct && !self.solo => {
                 if let Some(t) = self.snippet() {
                     return Out::Send(t);
@@ -1163,15 +1209,25 @@ impl Code {
             }
             "qa" if self.dirty() => self.say("unsaved changes  ·  :qa! drops them"),
             "qa" | "qa!" => return if self.solo { Out::Quit } else { Out::Close },
-            "e!" => {
-                if let Some(b) = self.cur() {
-                    b.reload();
-                }
-            }
+            "e!" => self.reload(),
             "" => {}
             _ => self.say(format!("unknown command: {q}")),
         }
         Out::Stay
+    }
+
+    fn reload(&mut self) {
+        let h = self.view.0;
+        let Some(b) = self.cur() else {
+            return;
+        };
+        if !b.reload() {
+            self.say("not loaded: the file is gone or cannot be read  ·  your text stays");
+            return;
+        }
+        b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
+        b.clamp();
+        self.say("loaded from disk");
     }
 
     fn cycle(&mut self, fwd: bool) {
@@ -1351,8 +1407,9 @@ impl Code {
                     Some(Prompt::Grep { q, hits, sel }) => {
                         if let Some(h) = hits.get(sel) {
                             let p = self.tree.root.join(&h.rel);
-                            self.open(&p);
-                            if let Some(b) = self.cur() {
+                            if self.open(&p)
+                                && let Some(b) = self.cur()
+                            {
                                 let x =
                                     b.l.get(h.line)
                                         .and_then(|l| buf::hits(l, &q).first().map(|h| h.0))
@@ -1549,6 +1606,7 @@ impl Code {
             }
             MouseEventKind::Down(_) | MouseEventKind::Drag(_) => {
                 self.confirm = None;
+                self.asked = None;
                 let drag = matches!(m.kind, MouseEventKind::Drag(_));
                 if hit(hs.tree) && !drag {
                     let i = self.tree.top + usize::from(m.row - hs.tree.y);
@@ -1564,9 +1622,8 @@ impl Code {
                     }
                 } else if hit(hs.tabs) && !drag {
                     let mut x = hs.tabs.x;
-                    for i in 0..self.tabs.len() {
-                        let w = u16::try_from(self.tab_label(i).chars().count() + 2)
-                            .unwrap_or(u16::MAX);
+                    for i in self.first_tab(hs.tabs.width)..self.tabs.len() {
+                        let w = u16::try_from(self.tab_width(i)).unwrap_or(u16::MAX);
                         if m.column < x + w {
                             self.act = i;
                             self.focus = Focus::Edit;
@@ -1602,6 +1659,28 @@ impl Code {
             }
             _ => {}
         }
+    }
+
+    /// The first tab drawn in a row `w` wide. It stays the same as long as the active tab fits, and
+    /// goes back when there is room for the tabs before it.
+    fn first_tab(&self, w: u16) -> usize {
+        let fits =
+            |a: usize, b: usize| (a..b).map(|i| self.tab_width(i)).sum::<usize>() <= usize::from(w);
+        let n = self.tabs.len();
+        let mut first = self.tab0.get().min(self.act);
+        while first < self.act && !fits(first, (self.act + 1).min(n)) {
+            first += 1;
+        }
+        while first > 0 && fits(first - 1, n) {
+            first -= 1;
+        }
+        self.tab0.set(first);
+        first
+    }
+
+    /// Columns tab `i` takes, with the space on both sides.
+    fn tab_width(&self, i: usize) -> usize {
+        unicode_width::UnicodeWidthStr::width(self.tab_label(i).as_str()) + 2
     }
 
     fn tab_label(&self, i: usize) -> String {
@@ -1779,7 +1858,7 @@ impl Code {
             );
         }
         let mut x = r.x + tw;
-        for i in 0..self.tabs.len() {
+        for i in self.first_tab(r.width.saturating_sub(tw))..self.tabs.len() {
             let l = format!(" {} ", self.tab_label(i));
             let s = if i == self.act {
                 st(WH()).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -2442,7 +2521,7 @@ mod tests {
             let p = c.tabs[0].path.clone();
             c.act = 0;
             c.tabs[0].goto((2, 4));
-            c.got_items(&p, (2, 4), vec![item("push"), item("pop")]);
+            c.got_items(&p, (2, 4), "foo.", vec![item("push"), item("pop")]);
             assert!(c.fresh().is_some());
         };
         let (s, mut c) = view("a\nb\nfoo.\n");
@@ -2476,10 +2555,190 @@ mod tests {
             text: "[\"my-prop\"]".into(),
             ..item("my-prop")
         };
-        c.got_items(&p, (0, 4), vec![it]);
+        c.got_items(&p, (0, 4), "obj.old;", vec![it]);
         press(&mut c, K::Char('m'), M::NONE);
         press(&mut c, K::Tab, M::NONE);
         assert_eq!(c.tabs[0].l[0], "obj[\"my-prop\"];");
+    }
+
+    #[test]
+    fn a_late_completion_list_replaces_no_other_text() {
+        let line = "x = obj.(keep_me)";
+        let (_s, mut c) = view("x = obj.(keep_me)\n");
+        let p = c.tabs[0].path.clone();
+        c.tabs[0].goto((0, 8));
+        press(&mut c, K::End, M::NONE);
+        let it = Item {
+            over: Some((8, 0)),
+            filter: String::new(),
+            ..item("len")
+        };
+        c.got_items(&p, (0, 8), line, vec![it, item("zzz")]);
+        assert!(c.comp.is_none());
+        c.tabs[0].goto((0, 8));
+        press(&mut c, K::Char('l'), M::NONE);
+        c.got_items(&p, (0, 8), line, vec![item("len"), item("last")]);
+        assert!(c.comp.is_some());
+    }
+
+    #[test]
+    fn a_late_definition_leaves_a_typing_user_alone() {
+        let (s, mut c) = view("call\n");
+        std::fs::write(s.join("b.txt"), "def\n").unwrap();
+        let other = crate::sys::unverbatim(s.join("b.txt").canonicalize().unwrap());
+        let from = (c.tabs[0].path.clone(), (0, 0));
+        c.asked = Some(from.clone());
+        press(&mut c, K::Char('x'), M::NONE);
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!((c.act, c.tabs.len()), (0, 1));
+        let from = (from.0, (0, 1));
+        c.asked = Some(from.clone());
+        c.leave();
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!((c.act, c.tabs.len()), (0, 1), "back in the chat");
+        c.asked = Some(from.clone());
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!(c.tabs[c.act].path, other);
+    }
+
+    #[test]
+    fn a_jump_to_a_file_that_does_not_open_keeps_the_cursor() {
+        let (s, mut c) = view("one\ntwo\n");
+        c.jumps.push((s.join("gone.txt"), (1, 2)));
+        press(&mut c, K::Char('o'), M::CONTROL);
+        assert_eq!(c.tabs[0].cur, (0, 0));
+        let from = (c.tabs[0].path.clone(), (0, 0));
+        c.asked = Some(from.clone());
+        c.got_def(&s.join("gone.txt"), (1, 2), &from);
+        assert_eq!((c.tabs[0].cur, c.jumps.len()), ((0, 0), 0));
+    }
+
+    #[test]
+    fn a_reload_that_fails_says_so_and_keeps_the_text() {
+        let (s, mut c) = view("keep\n");
+        std::fs::remove_file(s.join("a.txt")).unwrap();
+        for vim in [false, true] {
+            c.msg = None;
+            if vim {
+                c.ex("e!");
+            } else {
+                press(&mut c, K::Char('r'), M::CONTROL);
+            }
+            assert!(
+                c.msg
+                    .as_ref()
+                    .is_some_and(|m| m.0.starts_with("not loaded"))
+            );
+            assert_eq!(c.tabs[0].l, ["keep"]);
+        }
+    }
+
+    #[test]
+    fn the_active_tab_is_drawn_and_clicks_hit_what_is_drawn() {
+        let (s, mut c) = view("x\n");
+        for i in 0..8 {
+            let p = s.join(format!("some_long_name_{i}.txt"));
+            std::fs::write(&p, "y").unwrap();
+            c.open(&p);
+        }
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+        t.draw(|f| {
+            c.draw(f, "");
+        })
+        .unwrap();
+        let top: String = (0..100)
+            .map(|x| t.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(top.contains("some_long_name_7.txt"), "tab row {top:?}");
+        let first = top
+            .split_whitespace()
+            .find(|w| w.starts_with("some_"))
+            .unwrap();
+        c.mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column: c.hits.tabs.x + 1,
+            row: 0,
+            modifiers: M::NONE,
+        });
+        assert!(c.tabs[c.act].path.ends_with(first));
+        let was = c.tab0.get();
+        assert!(was > 0 && was == c.act);
+        t.draw(|f| {
+            c.draw(f, "");
+        })
+        .unwrap();
+        assert_eq!(c.tab0.get(), was, "a click moves no tab");
+        c.act = 0;
+        assert_eq!(c.first_tab(80), 0);
+        assert_eq!(c.first_tab(u16::MAX), 0);
+    }
+
+    #[test]
+    fn the_tree_follows_other_programs_without_scrolling() {
+        let (s, mut c) = view("x\n");
+        for i in 0..20 {
+            std::fs::write(s.join(format!("f{i:02}")), "y").unwrap();
+        }
+        c.tree.build();
+        let wait = |c: &mut Code, n: usize| {
+            for _ in 0..200 {
+                c.gt = None;
+                c.tick();
+                if c.tree.rows.len() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(c.tree.rows.len(), n);
+        };
+        wait(&mut c, 21);
+        // the user has scrolled away from the selection
+        (c.tree.sel, c.tree.top, c.tsel) = (1, 10, Some(1));
+        std::fs::write(s.join("e"), "y").unwrap();
+        wait(&mut c, 22);
+        assert_eq!((c.tree.sel, c.tree.top, c.tsel), (2, 11, Some(2)));
+        c.tree.top = 0;
+        std::fs::write(s.join("d"), "y").unwrap();
+        wait(&mut c, 23);
+        assert_eq!(
+            (c.tree.sel, c.tree.top),
+            (3, 0),
+            "the new first row is seen"
+        );
+    }
+
+    #[test]
+    fn the_view_stays_on_its_rows_when_the_selection_is_far_away() {
+        let (s, mut c) = view("x\n");
+        for i in 0..20 {
+            std::fs::write(s.join(format!("f{i:02}")), "y").unwrap();
+        }
+        c.tree.build();
+        let wait = |c: &mut Code, n: usize| {
+            for _ in 0..6_000 {
+                c.gt = None;
+                c.tick();
+                if c.tree.rows.len() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(c.tree.rows.len(), n);
+        };
+        let first = |c: &Code| c.tree.rows[c.tree.top].path.clone();
+        wait(&mut c, 21);
+        // the wheel has scrolled past the selection; a file appears between the two
+        (c.tree.sel, c.tree.top, c.tsel) = (0, 10, Some(0));
+        let seen = first(&c);
+        std::fs::write(s.join("e"), "y").unwrap();
+        wait(&mut c, 22);
+        assert_eq!(first(&c), seen, "added above the view, below the selection");
+        // the selection is below the view; a file appears between the two
+        (c.tree.sel, c.tree.top, c.tsel) = (20, 5, Some(20));
+        let seen = first(&c);
+        std::fs::write(s.join("f15a"), "y").unwrap();
+        wait(&mut c, 23);
+        assert_eq!(first(&c), seen, "added below the view, above the selection");
     }
 
     #[test]
@@ -2702,6 +2961,7 @@ mod tests {
         c.got_items(
             &tp,
             (0, 16),
+            "fn main() { v.pu }",
             vec![it("len"), it("push"), it("push_str"), it("pop")],
         );
         let shown: Vec<&str> = c
