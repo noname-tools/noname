@@ -2136,6 +2136,8 @@ fn translate(l: &mut Lv, e: Value) -> Result<Vec<Ev>, Value> {
                                 }),
                             });
                         } else {
+                            // it may break off before its own end
+                            v.push(Ev::Close { key: key.clone() });
                             l.stale.push(key);
                         }
                     }
@@ -4423,11 +4425,15 @@ impl App {
             // answer yet, the line may still name the mode before it
             "system" if e["subtype"] == "status" => {
                 let pm = sv(&e, "permissionMode");
+                let byp = self.bypok();
                 if let Some(i) = PM.iter().position(|x| *x == pm)
                     && i != self.mode
                     && let Some(l) = cl(&mut self.en)
                     && l.pm.is_empty()
                 {
+                    if byp {
+                        BYP.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     l.args = with_mode(&l.args, PM[i]);
                     self.mode = i;
                     self.tm = self.t.max(1);
@@ -7380,6 +7386,28 @@ mod queue_tests {
         ));
         a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "all of it"}})));
         assert_eq!(said(&a), ["kept", "all of it"], "{:?}", a.bs);
+    }
+
+    #[test]
+    fn a_block_that_breaks_off_without_an_end_is_not_open_anymore() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        a.busy = true;
+        a.ev(streamed(
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        ));
+        a.ev(streamed(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})));
+        a.ev(streamed(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half"}})));
+        assert!(a.streaming().is_some());
+        a.ev(abandon(0));
+        assert!(a.streaming().is_none());
+        a.ev(whole(
+            "msg_2",
+            json!({"type": "text", "text": "THE ANSWER"}),
+        ));
+        assert_eq!(said(&a), ["THE ANSWER"], "{:?}", a.bs);
+        // what was given up is not in the text for a new session either
+        assert_eq!(crate::kept_text(&a.bs), "Assistant: THE ANSWER");
     }
 
     #[test]
