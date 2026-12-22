@@ -38,6 +38,19 @@ pub(crate) fn private_dir(d: &std::path::Path) -> std::io::Result<()> {
     b.create(d)
 }
 
+/// Removes the folders of Code Mode sessions that this process made in temp folder `dir`, for an exit that
+/// leaves nothing time to clean up.
+pub(crate) fn rmtmp(dir: &std::path::Path) {
+    let own = ["cs", "cm"].map(|t| format!("noname-{t}-{}-", std::process::id()));
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if own.iter().any(|o| name.starts_with(o)) {
+            // lint-allow(drop-call-result): noname is ending, nobody is left to tell
+            let _ = std::fs::remove_dir_all(f.path());
+        }
+    }
+}
+
 /// Makes a new, empty temp folder with an unpredictable name that only the owner can enter (Unix).
 pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
     use std::hash::{BuildHasher, Hasher};
@@ -2095,6 +2108,22 @@ mod tests {
         go.send(()).unwrap();
         q.wait(Duration::from_secs(30));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_exit_removes_its_own_code_mode_folders_only() {
+        let d = tmpdir("t").unwrap();
+        let id = std::process::id();
+        let names = ["cs", "cm", "img"].map(|t| format!("noname-{t}-{id}-1"));
+        let other = format!("noname-cs-{id}0-1");
+        for n in names.iter().chain([&other]) {
+            std::fs::create_dir(d.join(n)).unwrap();
+        }
+        rmtmp(&d);
+        let left = |n: &String| d.join(n).exists();
+        assert_eq!(names.each_ref().map(left), [false, false, true]);
+        assert!(left(&other), "of another process");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

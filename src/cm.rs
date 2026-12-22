@@ -341,6 +341,15 @@ fn dialog(sc: &str) -> Option<u8> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    // a question takes the place of the prompt box: with the box there, what looks like one is
+    // part of the chat above it
+    let edge = |l: Option<&&str>| l.is_some_and(|l| l.starts_with('─'));
+    if let Some(i) = v.iter().rposition(|l| l.starts_with('❯'))
+        && edge(v.get(i.wrapping_sub(1)))
+        && edge(v.get(i + 1))
+    {
+        return None;
+    }
     let b = &v[v.len().saturating_sub(16)..];
     let esc = b.iter().any(|l| l.to_lowercase().contains("esc to cancel"));
     let marked = |l: &str, any: bool| {
@@ -385,6 +394,8 @@ pub(crate) struct Menu {
     pub(crate) ticks: Option<Vec<bool>>,
     /// Whether a typed answer is possible too, as the last option.
     pub(crate) text: bool,
+    /// Whether it is the only question of an AskUserQuestion, where tab only moves to "Submit".
+    pub(crate) alone: bool,
 }
 
 impl Menu {
@@ -406,7 +417,7 @@ impl Menu {
         if self.ticks.is_some() {
             keys.push("\t".into());
         }
-        if typed {
+        if typed || (self.alone && self.ticks.is_some()) {
             keys.push("\r".into());
         }
         keys
@@ -458,6 +469,7 @@ fn menu(sc: &str) -> Option<Menu> {
             .or_else(|| h.starts_with("  ").then_some(""))
             .map(str::to_string)
     });
+    let alone = body.first().is_some_and(|l| l.starts_with("Ask · "));
     let mut opts: Vec<(String, String)> = vec![];
     for r in &v[first..] {
         let l = row(r);
@@ -513,6 +525,7 @@ fn menu(sc: &str) -> Option<Menu> {
         opts,
         ticks,
         text,
+        alone,
     })
 }
 
@@ -997,13 +1010,25 @@ fn save(dir: &std::path::Path, n: &mut usize, imgs: &[(&str, &[u8])]) -> io::Res
     Ok(v)
 }
 
+/// Text `t` in a form that Claude Code's prompt box takes for a message: it runs what starts with `!` as a
+/// shell command, without asking, and ends at a word it takes for "quit".
+#[cfg(unix)]
+fn message(t: &str) -> String {
+    let t = clean(t);
+    match t.trim() {
+        "exit" | "quit" | ":q" | ":q!" | ":wq" | ":wq!" => format!("{}.", t.trim()),
+        x if x.starts_with('!') => format!(" {t}"),
+        _ => t,
+    }
+}
+
 /// Puts the message `first` on the command line `a`. With images `fs`, or too long for one argument,
 /// it comes back instead, to be typed in once Claude Code is ready.
 #[cfg(unix)]
 fn opening(a: &mut Vec<String>, fs: Vec<PathBuf>, first: &str) -> Option<(Vec<PathBuf>, String)> {
     // Linux takes at most 128 KiB in one argument
     if fs.is_empty() && first.len() < 128 * 1024 {
-        a.extend(["--".into(), first.into()]);
+        a.extend(["--".into(), message(first)]);
         None
     } else {
         Some((fs, first.to_string()))
@@ -1145,7 +1170,7 @@ impl Sess {
             b.push(format!("\x1b[200~{}\x1b[201~", clean(&f.to_string_lossy())));
         }
         let t = if fs.is_empty() {
-            clean(t)
+            message(t)
         } else {
             format!(" {}", clean(t))
         };
@@ -1643,6 +1668,28 @@ pub(crate) mod tests {
         assert!(c.status().unwrap().success());
     }
 
+    /// Claude Code 2.1.355 after a finished turn, the message was a numbered one.
+    #[test]
+    fn an_answer_above_the_prompt_box_is_no_permission_question() {
+        let line = "─".repeat(200);
+        let sc = format!(
+            "❯ 1. DYW rename the file\n\n● Done, both are changed. Do you want to see the diff?\n\n✻ Brewed for 0s · done 10:51 AM\n\n                    ◐ medium · /effort\n{line}\n❯\u{a0}\n{line}\n  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents"
+        );
+        assert_eq!(dialog(&sc), None);
+        assert_eq!(dialog(&sc.replace("❯\u{a0}\n", "❯ u\n")), None);
+    }
+
+    /// Claude Code 2.1.355 with one multi-select question: tab only moves to Submit.
+    #[test]
+    fn one_multi_select_question_is_submitted() {
+        let line = "─".repeat(200);
+        let sc = format!(
+            "❯ ASKM direct\n{line}\n  Ask · Size\n\n  Which sizes?\n\n  ❯ 1. [ ] Small\n           S\n    2. [ ] Large\n           L\n    3. [ ] Type something else\n       Submit\n\n  ↑/↓ to navigate · space to toggle · esc to cancel"
+        );
+        let m = menu(&sc).expect("a question");
+        assert_eq!(m.keys(&[0], ""), ["1", "\t", "\r"]);
+    }
+
     #[test]
     fn dialogs_need_the_menu() {
         let task =
@@ -1797,6 +1844,17 @@ pub(crate) mod tests {
         sc += &format!("    5. Type something else\n{line}\n    6. Chat about this\n\n");
         sc += "  enter to select · esc to cancel";
         assert_eq!(dialog(&sc), Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_is_never_a_command_of_the_prompt_box() {
+        assert_eq!(message("!ls"), " !ls");
+        assert_eq!(message("\u{1b}!ls"), " !ls");
+        assert_eq!(message(" exit "), "exit.");
+        for t in ["exit the loop", "/context", "hi!"] {
+            assert_eq!(message(t), t);
+        }
     }
 
     #[cfg(unix)]
@@ -1992,6 +2050,22 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(200));
         s.poll();
         assert!(s.pend.is_none() && s.busy);
+    }
+
+    /// Claude Code 2.1.355 runs a pasted "!…" as a shell command, without asking.
+    #[cfg(unix)]
+    #[test]
+    fn a_message_with_a_bang_is_not_a_shell_command() {
+        use std::io::Read;
+        let (mut s, tty) = fake(None, READY);
+        s.busy = false;
+        s.send("!echo boom > bang.txt", &[]).expect("sent");
+        let mut b = [0u8; 200];
+        let n = std::fs::File::from(tty)
+            .read(&mut b)
+            .expect("the terminal reads");
+        let typed = String::from_utf8_lossy(&b[..n]).into_owned();
+        assert!(!typed.starts_with("\x1b[200~!"), "{typed:?}");
     }
 
     #[cfg(unix)]

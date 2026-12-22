@@ -5393,7 +5393,10 @@ fn bye() {
     DYING.store(true, std::sync::atomic::Ordering::SeqCst);
     // the children go first and on their own thread: giving back a terminal that was just closed
     // can block in the write, and the two second exit timer would end noname before they are killed
-    let k = std::thread::spawn(claude::killall);
+    let k = std::thread::spawn(|| {
+        claude::killall();
+        sys::rmtmp(&std::env::temp_dir());
+    });
     // hold stdout until the process exits, so the drawing loop cannot paint over the shell
     let o = io::stdout();
     let _g = o.lock();

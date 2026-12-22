@@ -7426,6 +7426,7 @@ mod queue_tests {
                 .collect(),
             ticks,
             text,
+            alone: false,
         };
         let (mut a, _c) = fake();
         let (s, _tty) = crate::cm::tests::fake(None, "");
