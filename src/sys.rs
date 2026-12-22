@@ -62,9 +62,25 @@ pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// The file that saving to `p` replaces: `p` itself or, when `p` is a link, the file it points to,
+/// even one that is not there yet.
+fn target(p: &std::path::Path) -> std::io::Result<PathBuf> {
+    if !p.is_symlink() {
+        return Ok(p.to_path_buf());
+    }
+    match std::fs::canonicalize(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let t = std::fs::read_link(p)?;
+            Ok(p.parent().map_or_else(|| t.clone(), |d| d.join(&t)))
+        }
+        r => r,
+    }
+}
+
+/// Replaces the file `p` with `b` in one step, so it is never seen half written. A link stays a link.
 pub(crate) fn save(p: impl AsRef<std::path::Path>, b: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
-    let p = p.as_ref();
+    let p = &target(p.as_ref())?;
     let mut n = p.as_os_str().to_owned();
     n.push(format!(".{}.tmp", std::process::id()));
     let t = PathBuf::from(n);
@@ -1718,6 +1734,26 @@ mod tests {
         let log = d.join("p/panic.log");
         log_panic_to(&log, "boom");
         assert_eq!(m(&log), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_linked_file_linked() {
+        let s = crate::scratch::Scratch::new("save-link");
+        let (cfg, dot) = (s.join("cfg"), s.join("dotfiles"));
+        for d in [&cfg, &dot] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(dot.join("theme"), "old").unwrap();
+        // the second one points to a file that is not there yet
+        for n in ["theme", "model"] {
+            let l = cfg.join(n);
+            std::os::unix::fs::symlink(format!("../dotfiles/{n}"), &l).unwrap();
+            save(&l, "new").unwrap();
+            assert!(l.is_symlink(), "{n}");
+            assert_eq!(std::fs::read_to_string(dot.join(n)).unwrap(), "new");
+        }
+        assert_eq!(std::fs::read_dir(&dot).unwrap().count(), 2);
     }
 
     #[test]

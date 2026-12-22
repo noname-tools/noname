@@ -18,7 +18,7 @@ On Windows, the data and cache files share `%LOCALAPPDATA%\noname`. The install 
 
 ## Config files
 
-Each setting is one small plain text file in `<config>`. You can open them in any editor, change them or delete them. A missing file means the default. For most files, a value noname does not know also means the default. noname creates the folder the first time it saves something.
+Each setting is one small plain text file in `<config>`. You can open them in any editor, change them or delete them. A missing file means the default. For most files, a value noname does not know also means the default. noname creates the folder the first time it saves something. A file can be a link, to your dotfiles for example: noname then writes to the file the link points to.
 
 ### Settings from /noname
 
