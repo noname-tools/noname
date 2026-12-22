@@ -77,7 +77,7 @@ pub struct Panel {
 
 /// The settings files for a claude in the folder `cwd` with the config folder `user`. The first one is
 /// where a new rule goes unless the user picks another.
-fn files(cwd: &Path, user: &Path) -> Vec<Source> {
+pub(crate) fn files(cwd: &Path, user: &Path) -> Vec<Source> {
     let own = "this project, only you";
     let mut v = vec![Source {
         path: root(cwd).join(".claude/settings.local.json"),
@@ -121,13 +121,16 @@ fn managed() -> PathBuf {
 /// The folder whose `.claude` has the rules only for this user: the top of the main checkout, as in Claude
 /// Code, or `cwd` outside of a repository, when the home folder is one, and on Windows.
 fn root(cwd: &Path) -> PathBuf {
-    let top = cwd.ancestors().find(|d| d.join(".git").exists());
-    match top {
-        Some(t) if !cfg!(windows) && t != Path::new(&sys::home()) => {
-            sys::main_checkout(t).unwrap_or_else(|| t.to_path_buf())
-        }
-        _ => cwd.to_path_buf(),
-    }
+    main(cwd)
+        .filter(|_| !cfg!(windows))
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// The top of the main checkout of the repository `cwd` is in, unless the home folder is one.
+pub(crate) fn main(cwd: &Path) -> Option<PathBuf> {
+    let top = cwd.ancestors().find(|d| d.join(".git").exists())?;
+    (top != Path::new(&sys::home()))
+        .then(|| sys::main_checkout(top).unwrap_or_else(|| top.to_path_buf()))
 }
 
 /// Turns an error in `part` of the settings file with the content `text` into the line it is in.
@@ -439,7 +442,7 @@ pub fn short(p: &Path) -> String {
     sys::tilde(&p, &sys::home()).unwrap_or_else(|| p.to_string())
 }
 
-fn broken(f: &Path, line: usize) -> String {
+pub(crate) fn broken(f: &Path, line: usize) -> String {
     format!(
         "{} is broken in line {line}, so it counts for nothing. Repair it first",
         short(f)
@@ -447,7 +450,7 @@ fn broken(f: &Path, line: usize) -> String {
 }
 
 /// The content of `f`, empty when there is no such file yet.
-fn read(f: &Path) -> Result<String, String> {
+pub(crate) fn read(f: &Path) -> Result<String, String> {
     match std::fs::read_to_string(f) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         r => r.map_err(|e| format!("cannot read {}: {}", short(f), sys::why(&e))),

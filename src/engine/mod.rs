@@ -1068,8 +1068,12 @@ impl App {
                     .iter()
                     .skip(self.tb)
                     .any(|b| matches!(b, B::T(_) | B::Tl(_)));
-                if self.ext.is_some() {
-                    // the "isn't available" notice: the command runs in interactive Claude Code instead
+                let asked = self.tb.checked_sub(1).and_then(|i| self.bs.get(i));
+                let lacks = matches!(asked, Some(B::Sys(x)) if x.strip_prefix('/').is_some_and(
+                    |r| claude::needs_tty(r.split(' ').next().unwrap_or(""))
+                ));
+                if lacks {
+                    // the "isn't available" notice: noname asked whether to open Claude Code instead
                 } else if (quiet || error) && !text.trim().is_empty() {
                     self.bs.push(B::T(text));
                 } else if text.trim().is_empty()

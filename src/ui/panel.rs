@@ -978,6 +978,22 @@ mod tests {
     }
 
     #[test]
+    fn the_warning_before_leaving_is_whole() {
+        let mut a = App::new();
+        a.pk = Some(noname::Pk {
+            kind: 9,
+            title: "/login only works in Claude Code's own screen".into(),
+            items: vec![(
+                "open Claude Code".into(),
+                "2 background tasks stop  ·  noname comes back when you are done".into(),
+                "go\tlogin".into(),
+            )],
+            ..Default::default()
+        });
+        assert!(screen(&a, 80, 30).contains("2 background tasks stop"));
+    }
+
+    #[test]
     fn every_picker_keeps_its_selection_on_screen_in_the_smallest_window() {
         for (w, h) in [(24, 9), (24, 50), (200, 9)] {
             for which in PICKERS {

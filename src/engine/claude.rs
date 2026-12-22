@@ -465,38 +465,14 @@ fn init() -> Value {
     v
 }
 
-/// Commands of interactive Claude Code that noname has a window for.
-const OWN: [(&str, &str); 2] = [
-    (
-        "permissions",
-        "what Claude may do without asking, and what never",
-    ),
-    ("add-dir", "let Claude work in another folder too"),
-];
-
 /// Slash commands that `claude -p` answers with "isn't available in this environment"
 /// (measured with Claude Code 2.1.353); more are learned at run time from `unavailable_headless`.
 static TTY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-const TTY0: [(&str, &str); 29] = [
+const TTY0: [(&str, &str); 15] = [
     ("login", "sign in or switch Anthropic accounts"),
-    ("logout", "sign out from your Anthropic account"),
-    ("branch", "branch the conversation at this point"),
-    (
-        "export",
-        "export the conversation to a file or the clipboard",
-    ),
-    ("hooks", "manage hook configurations"),
-    ("ide", "manage IDE integrations"),
-    ("keybindings", "edit Claude Code keybindings"),
-    ("memory", "edit Claude memory files"),
-    ("plugin", "manage Claude Code plugins"),
     ("privacy-settings", "view and update privacy settings"),
-    ("release-notes", "view Claude Code release notes"),
-    ("rewind", "restore code or conversation to an earlier point"),
     ("sandbox", "configure the bash sandbox"),
-    ("statusline", "set up Claude Code's status line"),
-    ("terminal-setup", "set up terminal key bindings"),
     ("bug", "report a bug or share the session"),
     ("chrome", "open Claude in Chrome settings"),
     ("desktop", "continue the session in Claude Desktop"),
@@ -508,10 +484,8 @@ const TTY0: [(&str, &str); 29] = [
         "remote-env",
         "choose the default environment for cloud agents",
     ),
-    ("skills", "list available skills"),
     ("stickers", "check sticker availability"),
     ("teleport", "resume a cloud session here"),
-    ("tui", "set the terminal UI renderer"),
     ("upgrade", "upgrade your plan"),
     ("web-setup", "set up cloud sessions with GitHub"),
 ];
@@ -885,7 +859,6 @@ fn keyring(s: &str) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn tokenv_pub(c: &mut Command) {
     tokenv(c)
 }
@@ -1403,6 +1376,18 @@ fn cut(sid: &str, u: &str) -> io::Result<String> {
     }
     let ls: Vec<&str> = f.lines().take(n).collect();
     fork(&claude_dir(), &dir, sid, &ls)
+}
+
+/// Copies the whole session `sid` and returns the copy's id.
+pub(crate) fn twin(sid: &str) -> io::Result<String> {
+    if !crate::sweep::valid(sid) {
+        return Err(io::Error::other("this session cannot be copied"));
+    }
+    let dir = pdir(&std::env::current_dir()?.to_string_lossy());
+    // a line that was cut off in the middle of a character stops nothing
+    let f = std::fs::read(format!("{dir}/{sid}.jsonl"))?;
+    let f = String::from_utf8_lossy(&f);
+    fork(&claude_dir(), &dir, sid, &f.lines().collect::<Vec<_>>())
 }
 
 /// The id and text of the prompt in transcript line `o`, when Claude took it in during a running turn. Such
@@ -2249,7 +2234,6 @@ fn mk(name: &str, i: &Value) -> Tool {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn pdir_pub(cwd: &str) -> String {
     pdir(cwd)
 }
@@ -2760,7 +2744,7 @@ impl App {
             for (a, b) in CMDS
                 .iter()
                 .filter(|c| matches!(c.0, "status" | "config" | "usage" | "stats"))
-                .chain(&OWN)
+                .chain(&crate::own::OWN)
             {
                 if !v.iter().any(|x| x.0 == *a) {
                     v.push((a.to_string(), b.to_string()));
@@ -2788,6 +2772,14 @@ impl App {
                 "phone".into(),
                 "talk on the phone, the text lands in this input (off to stop)".into(),
             ));
+        }
+        for (a, b) in [
+            ("rewind", "go back to one of your messages"),
+            ("export", "copy the chat or save it as Markdown"),
+        ] {
+            if !v.iter().any(|x| x.0 == a) {
+                v.push((a.into(), b.into()));
+            }
         }
         v.push(("noname".into(), "noname settings".into()));
         v.retain(|x| x.0 != "code");
@@ -2931,6 +2923,9 @@ impl App {
 
     pub(crate) fn lcmd(&mut self, r: &str) {
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
+        if !self.listed(c) && self.owncmd(c, arg) {
+            return;
+        }
         match c {
             "btw" if arg.trim().is_empty() => self.toast("/btw needs a question"),
             "btw" => self.lbtw(&self.expand(arg.trim())),
@@ -3050,7 +3045,9 @@ impl App {
                 let (dir, cur) = (std::path::PathBuf::from(pdir(&cwd)), self.session_id());
                 self.rsopen(move || past(&dir, &cur));
             }
-            "resume" => self.lresume(arg.trim()),
+            "resume" => {
+                self.lresume(arg.trim());
+            }
             "help" if arg.is_empty() => self
                 .bs
                 .push(B::Sys(format!("{}  ·  / lists the commands", crate::HELP))),
@@ -3066,7 +3063,7 @@ impl App {
                         "/{x} opens Claude Code, try again when the turn is done"
                     ));
                 } else {
-                    self.ext = Some(r.to_string());
+                    self.leaveask(r.to_string());
                 }
             }
             #[cfg(unix)]
@@ -3186,6 +3183,37 @@ impl App {
         Some(a)
     }
 
+    /// Starts claude again in the same session, so it reads its login and settings again.
+    pub(crate) fn anew(&mut self) {
+        if let Some(sid) = self.begun() {
+            // a command may have changed the session, so the chat is read again
+            self.lresume(&sid);
+            return;
+        }
+        if let Some(l) = cl(&mut self.en) {
+            l.sid.clear();
+        }
+        if let Err(e) = self.respawn() {
+            self.fail(format!(
+                "claude did not start: {}  ·  check that `claude` runs in a terminal",
+                crate::sys::why(&e)
+            ));
+        }
+    }
+
+    /// The id of this session, when claude has something to resume under it: it writes the file with the
+    /// first message it takes in.
+    fn begun(&self) -> Option<String> {
+        let sid = Some(self.session_id()).filter(|x| !x.is_empty())?;
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // a session from another worktree has its file elsewhere, but it has answers
+        (self.bs.iter().any(|b| matches!(b, B::T(_)))
+            || std::path::Path::new(&format!("{}/{sid}.jsonl", pdir(&cwd))).exists())
+        .then_some(sid)
+    }
+
     /// Restarts the engine after interactive Claude Code ran `/cmd`, so a new login or setting applies.
     pub(crate) fn lback(&mut self, cmd: &str, r: io::Result<String>) {
         let cwd = std::env::current_dir()
@@ -3199,18 +3227,7 @@ impl App {
         if let (Some(id), Some(l)) = (&to, cl(&mut self.en)) {
             l.sid = id.clone();
         }
-        let sid = self.session_id();
-        if sid.is_empty() {
-            if let Err(e) = self.respawn() {
-                self.fail(format!(
-                    "claude did not start: {}  ·  check that `claude` runs in a terminal",
-                    crate::sys::why(&e)
-                ));
-            }
-        } else {
-            // the command may have changed the session, so the chat is read again
-            self.lresume(&sid);
-        }
+        self.anew();
         match r {
             Ok(o) => {
                 self.bs.push(B::Sys(format!("/{cmd} ran in Claude Code")));
@@ -3411,19 +3428,26 @@ impl App {
         });
     }
 
-    pub(crate) fn lresume(&mut self, id: &str) {
+    /// Goes to the session `id`, or says why that did not work and gives false.
+    pub(crate) fn lresume(&mut self, id: &str) -> bool {
         if self.is_engine() {
             self.ecmd(&format!("resume {id}"));
-            return;
+            return true;
         }
         let mut o: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
         o.extend(["--resume".into(), id.to_string()]);
         match App::live(o) {
-            Ok(n) => self.adopt(n),
-            Err(e) => self.fail(format!(
-                "the session could not be resumed: {}",
-                crate::sys::why(&e)
-            )),
+            Ok(n) => {
+                self.adopt(n);
+                true
+            }
+            Err(e) => {
+                self.fail(format!(
+                    "the session could not be resumed: {}",
+                    crate::sys::why(&e)
+                ));
+                false
+            }
         }
     }
 
@@ -4226,7 +4250,7 @@ impl App {
                     });
                 if let Some(c) = c {
                     learn_tty(c.split(' ').next().unwrap_or(""));
-                    self.ext = Some(c);
+                    self.leaveask(c);
                 }
             }
             "user" => {
@@ -5355,6 +5379,13 @@ mod arg_tests {
     }
 
     #[test]
+    fn a_session_that_cannot_be_read_is_not_branched() {
+        assert!(twin("../etc").is_err());
+        let e = twin("0123abcd-0000").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn stripped_variables_do_not_reach_claude() {
         let mut c = Command::new("claude");
         c.env("FOO", "1").env("BAR", "1").env("KEEP", "1");
@@ -5849,6 +5880,19 @@ mod queue_tests {
         a.apply(Ev::User("C".into()));
         a.ev(json!({"type": "_eof"}));
         assert!(matches!(a.bs.last(), Some(B::Err(t)) if t.starts_with("claude exited")));
+    }
+
+    #[test]
+    fn a_session_without_an_answer_is_not_resumed() {
+        let (mut a, _c) = fake();
+        a.bs.clear();
+        assert_eq!(a.begun(), None);
+        let id = "0123abcd-0000-4000-8000-000000000000";
+        cl(&mut a.en).expect("claude runs").sid = id.into();
+        a.bs.push(B::U("hello".into(), String::new()));
+        assert_eq!(a.begun(), None);
+        a.bs.push(B::T("hi".into()));
+        assert_eq!(a.begun().as_deref(), Some(id));
     }
 
     #[test]
@@ -6456,17 +6500,35 @@ mod queue_tests {
         assert!(a.ext.is_none());
         a.busy = false;
         a.lcmd("login");
-        assert_eq!(a.ext.as_deref(), Some("login"));
-        a.ext = None;
+        assert!(a.ext.is_none(), "it asks first");
+        a.key(KeyEvent::new(
+            KeyCode::Down,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        a.key(KeyEvent::new(
+            KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(a.ext.is_none() && a.pk.is_none(), "stays here");
+        a.lcmd("login");
+        a.key(KeyEvent::new(
+            KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(a.ext.take().as_deref(), Some("login"));
         a.lcmd("frobnicate now");
         assert!(a.ext.is_none());
         a.ev(json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "/frobnicate isn't available in this environment."}]}, "local_command_outcome": {"kind": "unavailable_headless"}}));
+        a.ev(json!({"type": "result", "subtype": "success", "result": "/frobnicate isn't available in this environment.", "total_cost_usd": 0.0, "duration_ms": 0, "usage": {}}));
+        a.key(KeyEvent::new(
+            KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
         assert_eq!(a.ext.as_deref(), Some("frobnicate now"));
         assert!(needs_tty("frobnicate"));
         assert!(!needs_tty("vim"));
-        assert!(needs_tty("skills") && needs_tty("release-notes"));
+        assert!(needs_tty("login") && !needs_tty("skills"));
         assert!(a.cmds().iter().any(|c| c.0 == "frobnicate"));
-        a.ev(json!({"type": "result", "subtype": "success", "result": "/frobnicate isn't available in this environment.", "total_cost_usd": 0.0, "duration_ms": 0, "usage": {}}));
         assert!(
             !a.bs
                 .iter()

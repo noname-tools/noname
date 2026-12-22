@@ -247,6 +247,10 @@ impl Sheet {
         let t0 = Instant::now();
         let n = a.bs.len();
         let fly = flying(a);
+        if a.btx.borrow().len() != self.len() {
+            // another session came in, the text of the parts went with the old one
+            self.clear(a);
+        }
         {
             let mut bt = a.btx.borrow_mut();
             let keep = bt.len().saturating_sub(self.foot.len());
@@ -411,6 +415,18 @@ mod tests {
             }
         }
         s.lines(a, 0..s.len())
+    }
+
+    #[test]
+    fn a_session_that_comes_in_is_drawn_from_scratch() {
+        let mut s = Sheet::default();
+        for n in [3, 4, 3, 1, 9] {
+            let mut a = App::new();
+            a.bs = (0..n).map(block).collect();
+            assert_eq!(all(&mut s, &a, 60), body(&a, 60), "{n} blocks");
+            let text: Vec<String> = body(&a, 60).iter().map(plain).collect();
+            assert!(a.btx.borrow().iter().eq(&text), "{n} blocks");
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ When you quit, noname prints a line with the command that resumes this chat. Mor
 
 **Undo.** `ctrl+z` undoes changes to the input, `ctrl+y` or `ctrl+shift+z` redoes them.
 
-**Your own editor.** `ctrl+g` opens the input in an external editor. noname uses `$VISUAL`, then `$EDITOR`, then `nano` or `vi` (Notepad on Windows). Save and close the editor and the text comes back into the input. If the editor exits with an error, the input stays as it was.
+**Your own editor.** `ctrl+g` opens the input in an external editor. noname uses `$VISUAL`, then `$EDITOR`, then `nano` or `vi` (Notepad on Windows). Save and close the editor and the text comes back into the input. If the editor does not start or exits with an error, the input stays as it was, and noname says why. What you wrote until then is kept in a file, which it names.
 
 ```sh
 export VISUAL="code --wait"
