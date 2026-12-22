@@ -205,6 +205,7 @@ impl Code {
 
     /// Opens the file at `p` in a tab, or switches to its tab when it is already open.
     pub fn open(&mut self, p: &Path) {
+        self.confirm = None;
         let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         if let Some(i) = self.tabs.iter().position(|b| b.path == p) {
             self.act = i;
@@ -885,6 +886,7 @@ impl Code {
 
     /// Inserts pasted text at the cursor, or into the open prompt.
     pub fn paste(&mut self, s: &str) {
+        self.confirm = None;
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(p) = &mut self.prompt {
             let one = s.lines().next().unwrap_or("");
@@ -940,7 +942,13 @@ impl Code {
         let ct = k.modifiers.contains(M::CONTROL);
         let sh = k.modifiers.contains(M::SHIFT);
         let al = k.modifiers.contains(M::ALT);
-        if !matches!(k.code, K::Char('w' | 'q') if ct) {
+        let asked = match k.code {
+            K::Char('w') if ct => Some("close"),
+            K::Char('q') if ct => Some("quit"),
+            K::Char('s') if ct => Some("save"),
+            _ => None,
+        };
+        if self.confirm != asked {
             self.confirm = None;
         }
         if self.help {
@@ -1146,7 +1154,8 @@ impl Code {
         let Some(b) = self.tabs.get(self.act) else {
             return;
         };
-        if b.dirty && self.confirm != Some("close") {
+        let sure = self.confirm.take() == Some("close");
+        if b.dirty && !sure {
             self.confirm = Some("close");
             self.say("unsaved changes  ·  ctrl+w again closes without saving");
             return;
@@ -1170,7 +1179,7 @@ impl Code {
     }
 
     fn save(&mut self) {
-        let force = self.confirm == Some("save");
+        let force = self.confirm.take() == Some("save");
         let Some(b) = self.tabs.get_mut(self.act) else {
             return;
         };
@@ -1491,6 +1500,7 @@ impl Code {
                 }
             }
             MouseEventKind::Down(_) | MouseEventKind::Drag(_) => {
+                self.confirm = None;
                 let drag = matches!(m.kind, MouseEventKind::Drag(_));
                 if hit(hs.tree) && !drag {
                     let i = self.tree.top + usize::from(m.row - hs.tree.y);
@@ -2371,6 +2381,46 @@ mod tests {
         c.tick();
         press(&mut c, K::Enter, M::NONE);
         assert_eq!(c.tabs[0].l, ["z", ""]);
+    }
+
+    #[test]
+    fn saving_twice_overwrites_a_file_changed_on_disk() {
+        let (s, mut c) = view("one\n");
+        let p = s.join("a.txt");
+        press(&mut c, K::Char('X'), M::NONE);
+        rewrite(&p, "agent\n");
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "agent\n");
+        press(&mut c, K::Char('w'), M::CONTROL);
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "agent\n");
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Xone\n");
+    }
+
+    #[test]
+    fn closing_asks_for_every_unsaved_tab() {
+        let (s, mut c) = view("one\n");
+        for n in ["b.txt", "c.txt"] {
+            std::fs::write(s.join(n), "x\n").unwrap();
+            c.open(&s.join(n));
+        }
+        for i in 0..3 {
+            c.act = i;
+            press(&mut c, K::Char('A'), M::NONE);
+        }
+        c.act = 0;
+        press(&mut c, K::Char('w'), M::CONTROL);
+        click(&mut c, 12);
+        assert_eq!(c.act, 1);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        c.paste("y");
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert_eq!(c.tabs.len(), 3);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert_eq!(c.tabs.len(), 2);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert_eq!(c.tabs.len(), 2);
     }
 
     #[test]
