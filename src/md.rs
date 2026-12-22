@@ -468,6 +468,8 @@ pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
 }
 
 fn md_uncached(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
+    // a tab has no width of its own and would vanish from the screen
+    let s = &s.replace('\t', "    ");
     let mut o = vec![];
     let mut inf = false;
     let mut tb: Vec<&str> = vec![];
@@ -623,6 +625,12 @@ mod tests {
                 "   - in it"
             ]
         );
+    }
+
+    #[test]
+    fn tabs_in_code_become_spaces() {
+        let ls = md("```go\nif x {\n\treturn\t1\n}\n```", 60, &mdt());
+        assert_eq!(text(&ls[1]), "  |     return    1");
     }
 
     #[test]

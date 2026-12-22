@@ -79,9 +79,10 @@ pub(crate) fn indent(s: &str, w: usize) -> (String, &str) {
 }
 
 /// Word-wraps `s` to width `w`, keeping existing line breaks and the indentation of each line.
+/// A tab becomes four spaces.
 pub fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut o = vec![];
-    for para in s.split('\n') {
+    for para in s.replace('\t', "    ").split('\n') {
         let (ind, t) = indent(para, w);
         for l in wsegs(&[(t.to_string(), Style::default())], w - ind.len()) {
             o.push(l.iter().fold(ind.clone(), |s, x| s + &x.content));
@@ -377,6 +378,7 @@ mod tests {
             wrap("list:\n  one two three\n\nend", 9),
             ["list:", "  one two", "  three", "", "end"]
         );
+        assert_eq!(wrap("if x:\n\treturn", 20), ["if x:", "    return"]);
         assert!(
             wrap(&format!("{}a b c", " ".repeat(50)), 10)
                 .iter()
