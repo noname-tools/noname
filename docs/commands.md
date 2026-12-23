@@ -182,6 +182,8 @@ The engine flags of older versions are gone: `--native`, `--codex`, `--opencode`
 noname: --codex is gone: start noname and pick the engine with /model, or set one under /noname -> default engine
 ```
 
+The variable `NONAME_ENGINE` is gone too. If it still names an engine, noname says so in the chat and starts on your default engine.
+
 When you close noname, it prints how to come back to the session:
 
 ```text
