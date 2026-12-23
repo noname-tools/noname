@@ -4864,6 +4864,9 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             "{f} is gone: start noname and pick the engine with /model, or set one under /noname -> default engine"
         )));
     }
+    if let Some(m) = gone_env(std::env::var("NONAME_ENGINE").ok().as_deref()) {
+        report(m);
+    }
     let (eng, emodel) = engine_pick(&mut args);
     let args = profarg(strip_engine_flags(args))?;
     // `noname code` stays the code view; an env named code needs `--env code`
@@ -6033,6 +6036,14 @@ fn gone_flag(args: &[String]) -> Option<String> {
             )
         })
         .map(String::from)
+}
+
+/// What to tell a user whose `NONAME_ENGINE` still names an engine, which older versions started on.
+fn gone_env(v: Option<&str>) -> Option<String> {
+    v.filter(|v| matches!(*v, "codex" | "opencode" | "agy" | "antigravity"))
+        .map(|v| {
+            format!("NONAME_ENGINE={v} has no effect anymore  ·  pick the engine with /model, or set one under /noname -> default engine")
+        })
 }
 
 /// `args` without noname's own flags, which the engine CLIs would not understand.
@@ -7443,6 +7454,14 @@ mod fix_tests {
         assert_eq!(gone_flag(&v(&["-m", "x"])), None);
         assert_eq!(gone_flag(&v(&["--codex"])).as_deref(), Some("--codex"));
         assert_eq!(gone_flag(&v(&["--acp=goose"])).as_deref(), Some("--acp"));
+    }
+
+    #[test]
+    fn the_engine_variable_of_an_older_noname_is_named() {
+        assert_eq!(gone_env(None), None);
+        assert_eq!(gone_env(Some("")), None);
+        assert_eq!(gone_env(Some("claude")), None);
+        assert!(gone_env(Some("codex")).is_some_and(|m| m.starts_with("NONAME_ENGINE=codex ")));
     }
 
     #[test]
