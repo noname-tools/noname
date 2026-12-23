@@ -3,11 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 /// Folders that are never listed.
 const SKIP: &[&str] = &[".git", ".hg", ".svn", ".DS_Store"];
 /// Most files the quick-open list collects when git cannot list them.
 const MAXF: usize = 30_000;
+/// How long a new listing is waited for before the view goes on with the old rows.
+const NOW: Duration = Duration::from_millis(60);
 
 /// One visible row of the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +44,11 @@ pub struct Tree {
     /// First row shown.
     pub top: usize,
     open: HashSet<PathBuf>,
+    rx: Option<Receiver<Vec<Row>>>,
+    /// A listing nobody waits for, made to pick up what other programs changed.
+    bg: Option<Receiver<Vec<Row>>>,
+    /// A path to select once the listing has it, unless the selection moved from this row.
+    want: Option<(PathBuf, usize)>,
 }
 
 fn list(d: &Path) -> Vec<(PathBuf, bool)> {
@@ -51,15 +60,17 @@ fn list(d: &Path) -> Vec<(PathBuf, bool)> {
         .filter(|e| !SKIP.contains(&e.file_name().to_string_lossy().as_ref()))
         .map(|e| {
             let p = e.path();
-            let dir = p.is_dir();
+            // only a link needs another look at the disk
+            let dir = match e.file_type() {
+                Ok(t) if !t.is_symlink() => t.is_dir(),
+                _ => p.is_dir(),
+            };
             (p, dir)
         })
         .collect();
-    v.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            let n = |p: &Path| p.file_name().map(|x| x.to_string_lossy().to_lowercase());
-            n(&a.0).cmp(&n(&b.0))
-        })
+    v.sort_by_cached_key(|(p, dir)| {
+        let n = p.file_name().map(|x| x.to_string_lossy().to_lowercase());
+        (!dir, n)
     });
     v
 }
@@ -73,15 +84,59 @@ impl Tree {
             sel: 0,
             top: 0,
             open: HashSet::new(),
+            rx: None,
+            bg: None,
+            want: None,
         };
         t.build();
         t
     }
 
-    /// Lists the visible rows again, keeping the selected path selected when it still exists.
+    /// Lists the visible rows again, keeping the selected path selected when it still exists. A slow
+    /// listing is left to its thread and taken in by [`Tree::poll`].
     pub fn build(&mut self) {
-        let keep = self.rows.get(self.sel).map(|r| r.path.clone());
-        self.rows = flat(&self.root, &self.open);
+        // one that is still on its way says that the folder is slow to list
+        let slow = self.rx.is_some();
+        self.bg = None;
+        let (root, open) = (self.root.clone(), self.open.clone());
+        let rx = crate::job(move || flat(&root, &open));
+        if !slow && let Ok(rows) = rx.recv_timeout(NOW) {
+            self.show(rows);
+        } else {
+            self.rx = Some(rx);
+        }
+    }
+
+    /// Lists the rows again without waiting, for changes other programs make.
+    pub fn refresh(&mut self) {
+        if self.rx.is_none() && self.bg.is_none() {
+            let (root, open) = (self.root.clone(), self.open.clone());
+            self.bg = Some(crate::job(move || flat(&root, &open)));
+        }
+    }
+
+    /// Takes in a listing that has arrived and returns whether there was one.
+    pub fn poll(&mut self) -> bool {
+        let rx = self.rx.as_ref().or(self.bg.as_ref());
+        let Some(Ok(rows)) = rx.map(Receiver::try_recv) else {
+            return false;
+        };
+        self.show(rows);
+        true
+    }
+
+    /// Whether the rows are still being listed.
+    pub fn loading(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    fn show(&mut self, rows: Vec<Row>) {
+        self.rx = None;
+        // one still on its way was started before this listing and may show closed folders
+        self.bg = None;
+        let want = self.want.take().filter(|w| w.1 == self.sel).map(|w| w.0);
+        let keep = want.or_else(|| self.rows.get(self.sel).map(|r| r.path.clone()));
+        self.rows = rows;
         self.sel = keep
             .and_then(|k| self.rows.iter().position(|r| r.path == k))
             .unwrap_or(self.sel)
@@ -126,11 +181,14 @@ impl Tree {
 
     /// Opens the folders `v` that still exist, as saved with [`Tree::opened`].
     pub fn set_opened(&mut self, v: impl IntoIterator<Item = PathBuf>) {
-        self.open = v
+        let open: HashSet<PathBuf> = v
             .into_iter()
             .filter(|p| p.is_dir() && p.starts_with(&self.root))
             .collect();
-        self.build();
+        if open != self.open {
+            self.open = open;
+            self.build();
+        }
     }
 
     /// Opens every folder on the way to `p` and selects it.
@@ -146,6 +204,9 @@ impl Tree {
         self.build();
         if let Some(i) = self.rows.iter().position(|r| r.path == p) {
             self.sel = i;
+        }
+        if self.loading() {
+            self.want = Some((p.to_path_buf(), self.sel));
         }
     }
 }
@@ -172,9 +233,15 @@ fn flat(root: &Path, open: &HashSet<PathBuf>) -> Vec<Row> {
     out
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
+/// Output of a git command that only reads. The commands used here run nothing the repository names
+/// in its own config, except the filters of `git status`, see [`status`].
+fn git(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Option<String> {
     let o = crate::sys::guard(
         Command::new("git")
+            // A partial clone fetches missing objects from the remote in its config. The second
+            // variable stops that in git versions that do not know the first.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
             .arg("-C")
             .arg(root)
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -241,17 +308,46 @@ pub fn files(root: &Path) -> Vec<String> {
     v
 }
 
+/// Git options that turn off every filter program configured for `root`, or `None` when one cannot be turned off.
+fn no_filters(root: &Path) -> Option<Vec<String>> {
+    let s = git(root, &["config", "--list", "--name-only", "-z"])?;
+    let mut v = Vec::new();
+    for k in s.split('\0').filter(|k| k.starts_with("filter.")) {
+        // `-c` takes the name up to the first `=`, and a name that is not UTF-8 did not survive the decoding.
+        if k.contains(['=', char::REPLACEMENT_CHARACTER]) {
+            return None;
+        }
+        let off = if k.ends_with(".required") {
+            "false"
+        } else {
+            ""
+        };
+        v.extend(["-c".to_string(), format!("{k}={off}")]);
+    }
+    Some(v)
+}
+
 /// Git marks for changed and new files under `root`, by absolute path; folders get the mark of what they contain.
-pub fn status(root: &Path) -> HashMap<PathBuf, Git> {
+/// Git compares contents through filter programs that the repository can name, so they only run when `trust` is set.
+pub fn status(root: &Path, trust: bool) -> HashMap<PathBuf, Git> {
     let mut m = HashMap::new();
     let Some(top) = git(root, &["rev-parse", "--show-toplevel"]) else {
         return m;
     };
     let top = PathBuf::from(top.trim());
-    let Some(s) = git(
-        root,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
-    ) else {
+    let mut args = Vec::new();
+    if !trust {
+        let Some(off) = no_filters(root) else {
+            return m;
+        };
+        args = off;
+    }
+    args.extend(["status", "--porcelain", "-z", "--untracked-files=all"].map(String::from));
+    if !trust {
+        // Looking into a submodule starts another git with the filters of that repository.
+        args.push("--ignore-submodules=dirty".into());
+    }
+    let Some(s) = git(root, &args) else {
         return m;
     };
     let mut it = s.split('\0').filter(|x| x.len() > 3);
@@ -278,7 +374,9 @@ pub fn status(root: &Path) -> HashMap<PathBuf, Git> {
 pub fn head(p: &Path) -> Option<Vec<String>> {
     let dir = p.parent()?;
     let name = p.file_name()?.to_str()?;
-    let s = git(dir, &["show", &format!("HEAD:./{name}")])?;
+    // Unlike `show`, this never prints a commit, whose diff would go through the repository's own programs.
+    let s = git(dir, &["cat-file", "blob", &format!("HEAD:./{name}")])?;
+    let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
     Some(s.lines().map(str::to_string).collect())
 }
 
@@ -307,10 +405,22 @@ pub struct Hit {
 const MAXH: usize = 300;
 
 /// Lines under `root` that contain `q`, ignoring case, using ripgrep or `git grep`.
-pub fn grep(root: &Path, q: &str) -> Vec<Hit> {
-    let out = if crate::sys::which("rg").is_some() {
-        let mut c = Command::new("rg");
-        c.current_dir(root).args([
+///
+/// # Errors
+///
+/// Says why it could not search, which is not the same as finding nothing.
+pub fn grep(root: &Path, q: &str) -> Result<Vec<Hit>, String> {
+    let rg = crate::sys::which("rg").is_some();
+    grep_with(root, q, rg)
+}
+
+fn grep_with(root: &Path, q: &str, rg: bool) -> Result<Vec<Hit>, String> {
+    let mut c = Command::new(if rg { "rg" } else { "git" });
+    c.current_dir(root);
+    if rg {
+        c.args([
+            // a folder that cannot be read is not a search that failed
+            "--no-messages",
             "--line-number",
             "--no-heading",
             "--color=never",
@@ -321,19 +431,34 @@ pub fn grep(root: &Path, q: &str) -> Vec<Hit> {
             "--",
             q,
         ]);
-        crate::sys::guard(&mut c)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
-        git(
-            root,
-            &["grep", "-n", "-I", "-F", "-i", "--untracked", "-e", q],
-        )
-    };
-    out.map_or_else(Vec::new, |o| hits(&o))
+        // the message below is only known in English
+        c.env("LC_ALL", "C")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+            .args(["grep", "-n", "-I", "-F", "-i", "--untracked", "-e", q]);
+    }
+    let o = crate::sys::guard(&mut c)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "could not search: {}  ·  install ripgrep (rg)",
+                crate::sys::why(&e)
+            )
+        })?;
+    // both end with 1 when nothing matched; rg also ends with 2 when only some files failed
+    if matches!(o.status.code(), Some(0 | 1)) || !o.stdout.is_empty() || (rg && o.stderr.is_empty())
+    {
+        return Ok(hits(&String::from_utf8_lossy(&o.stdout)));
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    if !rg && err.contains("not a git repository") {
+        return Err("could not search: not a git folder  ·  install ripgrep (rg)".into());
+    }
+    let l = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Err(format!("could not search: {}", l.trim()))
 }
 
 /// Parses `path:line:text` lines from ripgrep or `git grep`.
@@ -385,6 +510,51 @@ pub fn score(p: &str, q: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn one_locked_folder_is_not_a_failed_search() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::sys::which("rg").is_none() {
+            return; // lint-allow(test-cannot-fail): without ripgrep there is no such search to test
+        }
+        let s = crate::scratch::Scratch::new("code-lock");
+        std::fs::write(s.join("a.txt"), "needle").unwrap();
+        let l = s.join("locked");
+        std::fs::create_dir(&l).unwrap();
+        std::fs::set_permissions(&l, PermissionsExt::from_mode(0o000)).unwrap();
+        let r = grep_with(s.path(), "nothing like it", true).map(|v| v.len());
+        std::fs::set_permissions(&l, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(r, Ok(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_search_that_cannot_run_says_so() {
+        let s = crate::scratch::Scratch::new("code-grep");
+        std::fs::write(s.join("a.txt"), "needle").unwrap();
+        let e = grep_with(s.path(), "needle", /* rg = */ false).unwrap_err();
+        assert!(e.starts_with("could not search: not a git folder"), "{e}");
+    }
+
+    #[test]
+    fn a_late_listing_selects_what_was_revealed() {
+        let s = crate::scratch::Scratch::new("code-late");
+        std::fs::write(s.join("a"), "").unwrap();
+        std::fs::write(s.join("b"), "").unwrap();
+        let mut t = Tree::new(s.path());
+        t.rows.clear();
+        // a listing still on its way, so the next one is not waited for
+        t.rx = Some(std::sync::mpsc::channel().1);
+        t.reveal(&s.join("b"));
+        assert!(t.loading() && t.rows.is_empty());
+        let t0 = std::time::Instant::now();
+        while !t.poll() {
+            assert!(t0.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(t.rows[t.sel].path, s.join("b"));
+    }
+
     #[test]
     fn tree_opens_and_closes_folders() {
         let s = crate::scratch::Scratch::new("code-tree");
@@ -409,6 +579,100 @@ mod tests {
         assert_eq!(t.rows.len(), 2);
         t.reveal(&s.join("src/inner"));
         assert_eq!(t.rows[t.sel].path, s.join("src/inner"));
+    }
+
+    fn run(d: &Path, a: &[&str]) {
+        let o = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("-C")
+            .arg(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{a:?}: {o:?}");
+    }
+
+    /// A repository at `d` with `a.txt` committed.
+    fn repo(d: &Path) {
+        std::fs::create_dir_all(d).unwrap();
+        run(d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        run(d, &["add", "."]);
+        run(d, &["commit", "-qm", "x"]);
+    }
+
+    /// Changes `a.txt` in the repository at `d` and gives it a filter that leaves the file `ran` behind.
+    fn filter(d: &Path, name: &[u8], kind: &str) {
+        let add = |f: &str, parts: &[&[u8]]| {
+            let p = d.join(f);
+            let mut b = std::fs::read(&p).unwrap_or_default();
+            b.extend(parts.concat());
+            std::fs::write(p, b).unwrap();
+        };
+        let cmd = format!("\"]\n\t{kind} = \"touch ran; cat\"\n");
+        add(".git/config", &[b"[filter \"", name, cmd.as_bytes()]);
+        add(".gitattributes", &[b"*.txt filter=", name, b"\n"]);
+        std::fs::write(d.join("a.txt"), "two\n").unwrap();
+    }
+
+    #[test]
+    fn filters_wait_for_trust() {
+        for (name, kind, marks) in [
+            (&b"x"[..], "clean", true),
+            (b"x", "process", true),
+            (b"a=b", "clean", false),
+            (b"\xff", "clean", false),
+        ] {
+            let s = crate::scratch::Scratch::new("code-filter");
+            let d = s.path().canonicalize().unwrap();
+            repo(&d);
+            filter(&d, name, kind);
+            let m = status(&d, /* trust = */ false);
+            assert!(!d.join("ran").exists(), "{name:?} {kind}");
+            assert_eq!(m.values().any(|g| *g == Git::Mod), marks, "{name:?} {kind}");
+            status(&d, /* trust = */ true);
+            assert!(d.join("ran").exists(), "{name:?} {kind}");
+        }
+    }
+
+    #[test]
+    fn filters_of_a_submodule_wait_for_trust() {
+        let s = crate::scratch::Scratch::new("code-sub");
+        let (d, sub) = (s.path(), s.join("sub"));
+        repo(&sub);
+        repo(d);
+        filter(&sub, b"x", "clean");
+        status(d, /* trust = */ false);
+        assert!(!sub.join("ran").exists());
+        status(d, /* trust = */ true);
+        assert!(sub.join("ran").exists());
+    }
+
+    #[test]
+    fn head_reads_files_only() {
+        let s = crate::scratch::Scratch::new("code-head");
+        let d = s.path();
+        repo(d);
+        assert_eq!(head(&d.join("a.txt")), Some(vec!["one".to_string()]));
+        let c = git(d, &["rev-parse", "HEAD"]).unwrap();
+        let link = format!("160000,{},a.txt", c.trim());
+        run(d, &["update-index", "--cacheinfo", &link]);
+        run(d, &["commit", "-qm", "y"]);
+        assert_eq!(head(&d.join("a.txt")), None);
+    }
+
+    #[test]
+    fn missing_objects_are_not_fetched() {
+        let s = crate::scratch::Scratch::new("code-partial");
+        let (a, b) = (s.join("a"), s.join("b"));
+        repo(&a);
+        run(&a, &["config", "uploadpack.allowFilter", "true"]);
+        let args = "clone -q --no-local --no-checkout --filter=blob:none a b";
+        run(s.path(), &args.split(' ').collect::<Vec<_>>());
+        assert_eq!(branch(&b), branch(&a));
+        assert_eq!(head(&b.join("a.txt")), None);
     }
 
     #[test]

@@ -3,21 +3,23 @@
 //! The binary in `main.rs` draws the interface; this library holds the application state ([`App`]),
 //! the engines that talk to the CLIs, and the platform helpers.
 
-mod agy;
+mod at;
 pub mod bg;
 mod cm;
 pub mod code;
-mod codex;
+mod engine;
 pub mod free;
 pub mod img;
-mod live;
-mod opencode;
+mod md;
+mod own;
+pub mod perms;
 mod phone;
 mod proj;
 #[cfg(test)]
 pub(crate) mod scratch;
 pub mod sweep;
 pub mod sys;
+mod text;
 #[cfg(unix)]
 mod tty;
 pub mod upd;
@@ -27,12 +29,26 @@ mod voice;
 
 /// One entry of the model list: value, display name, description and effort levels.
 pub type ModelEntry = (String, String, String, Vec<String>);
+/// A rewind running in the background: user message, option, session before it, and the id of the cut session.
+type Rwq = (
+    usize,
+    usize,
+    Option<String>,
+    std::sync::mpsc::Receiver<Result<Option<String>, String>>,
+);
+
+/// An image that fits and its media type, or the size of one that does not (0: not an image).
+type Shrunk = Result<(Vec<u8>, &'static str), usize>;
+/// The content of image files read in the background, or why there is none.
+type Images = Vec<Result<Vec<u8>, String>>;
+
 /// One rewind choice as shown in the rewind picker.
 pub type RewindItem = (String, String, String);
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -49,13 +65,18 @@ use ratatui::crossterm::terminal::{
 use ratatui::prelude::*;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use engine::claude;
+pub use md::*;
 pub use ratatui::crossterm::event::{KeyCode as K, KeyEvent as Ke, KeyModifiers as M};
+pub use text::*;
+use text::{PSEN, PTAG, tokend};
 
 /// Colour themes: the built-in ones, user `.theme` files, and the colour accessors the UI draws with.
 #[allow(non_snake_case)]
 pub mod pal {
     use ratatui::style::Color;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{OnceLock, PoisonError, RwLock};
 
     /// One colour theme: a name, a short description and twelve colours.
     #[derive(Clone, Copy)]
@@ -111,7 +132,13 @@ pub mod pal {
     ];
 
     static CUR: AtomicUsize = AtomicUsize::new(0);
-    static ALL: std::sync::OnceLock<Vec<Theme>> = std::sync::OnceLock::new();
+    static ALL: OnceLock<RwLock<Loaded>> = OnceLock::new();
+
+    /// The themes in use and the theme files they were built from.
+    struct Loaded {
+        files: Vec<(String, String)>,
+        all: &'static [Theme],
+    }
 
     const KEYS: [&str; 12] = [
         "fg", "bright", "muted", "faint", "accent", "accent2", "soft", "cyan", "green", "red",
@@ -150,8 +177,9 @@ pub mod pal {
             if k.starts_with('#') {
                 continue;
             }
+            let v = crate::strip_note(v);
             if k == "desc" {
-                desc = v.trim().to_string();
+                desc = v.to_string();
             } else if let (Some(i), Some(x)) = (KEYS.iter().position(|n| *n == k), hx(v)) {
                 c[i] = x;
             }
@@ -163,37 +191,91 @@ pub mod pal {
         }
     }
 
-    fn user() -> Vec<Theme> {
+    pub(crate) fn is_theme(p: &std::path::Path) -> bool {
+        p.extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| x.eq_ignore_ascii_case("theme"))
+    }
+
+    /// The text of theme file `p`, or `None` when it is unreadable or over 64 KB.
+    pub(crate) fn themefile(p: &std::path::Path) -> Option<String> {
+        // lint-allow(swallowed-error): a theme file that cannot be inspected is skipped like one that is not there
+        if std::fs::metadata(p).ok()?.len() > 64 << 10 {
+            return None;
+        }
+        // lint-allow(swallowed-error): the caller reports the skipped file by name, on screen while the UI runs
+        std::fs::read_to_string(p).ok()
+    }
+
+    /// The user's theme files as sorted (name, text) pairs, and the names of those that could not be used.
+    fn files() -> (Vec<(String, String)>, Vec<String>) {
+        let (mut v, mut bad) = (Vec::new(), Vec::new());
         let Ok(rd) = std::fs::read_dir(dir()) else {
-            return Vec::new();
+            return (v, bad);
         };
-        let mut v: Vec<(String, String)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.extension()?.to_str()? != "theme" {
-                    return None;
-                }
-                let n = p.file_stem()?.to_str()?.to_lowercase();
-                Some((n, crate::readopt(&p)?))
-            })
-            .collect();
+        for p in rd.flatten().map(|e| e.path()).filter(|p| is_theme(p)) {
+            let Some(n) = p.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            match themefile(&p) {
+                Some(s) => v.push((n.to_lowercase(), s)),
+                None => bad.push(n.to_string()),
+            }
+        }
         v.sort();
-        v.iter().map(|(n, s)| parse(n, s)).collect()
+        (v, bad)
+    }
+
+    /// The built-in themes plus those in `files`, where a file named like a built-in theme replaces it.
+    fn merge(files: &[(String, String)]) -> Vec<Theme> {
+        let mut v = BUILTIN.to_vec();
+        for (n, s) in files {
+            let t = parse(n, s);
+            match v.iter().position(|b| b.name == t.name) {
+                Some(i) => v[i] = t,
+                None => v.push(t),
+            }
+        }
+        v
+    }
+
+    fn loaded() -> &'static RwLock<Loaded> {
+        ALL.get_or_init(|| {
+            let (files, bad) = files();
+            for n in bad {
+                crate::report(format!(
+                    "theme file {n} was skipped: it cannot be read or is over 64 KB  ·  fix or remove it"
+                ));
+            }
+            let all = merge(&files).leak();
+            RwLock::new(Loaded { files, all })
+        })
     }
 
     /// All themes: the built-in ones plus the user's, where a user theme with the same name replaces a built-in one.
     pub fn all() -> &'static [Theme] {
-        ALL.get_or_init(|| {
-            let mut v = BUILTIN.to_vec();
-            for t in user() {
-                match v.iter().position(|b| b.name == t.name) {
-                    Some(i) => v[i] = t,
-                    None => v.push(t),
-                }
-            }
-            v
-        })
+        loaded().read().unwrap_or_else(PoisonError::into_inner).all
+    }
+
+    /// Reads the theme files again and keeps the active theme by name; the default theme takes over
+    /// when its file is gone. Returns the names of files that could not be used.
+    pub(crate) fn reload() -> Vec<String> {
+        let (files, bad) = files();
+        let mut l = loaded().write().unwrap_or_else(PoisonError::into_inner);
+        // the old list stays in memory for whoever still holds it, so only build a new one on a change
+        if l.files != files {
+            let all = merge(&files).leak();
+            CUR.store(moved(l.all, cur(), all), Ordering::Relaxed);
+            *l = Loaded { files, all };
+        }
+        bad
+    }
+
+    /// The index in `new` of the theme at `i` in `old`, or 0 when it is gone.
+    fn moved(old: &[Theme], i: usize, new: &[Theme]) -> usize {
+        old.get(i)
+            .and_then(|o| new.iter().position(|t| t.name == o.name))
+            .unwrap_or(0)
     }
 
     /// Index of the active theme in `all`.
@@ -225,13 +307,13 @@ pub mod pal {
     }
     /// Selects the theme named in `NONAME_THEME` or in the saved theme file, if there is one.
     pub fn load() {
-        if let Some(i) = std::env::var("NONAME_THEME")
-            .ok()
-            .or_else(|| crate::readopt(file()))
-            .and_then(|x| find(&x))
-        {
+        if let Some(i) = pick(std::env::var("NONAME_THEME").ok(), crate::readopt(file())) {
             set(i);
         }
+    }
+    pub(crate) fn pick(env: Option<String>, saved: Option<String>) -> Option<usize> {
+        env.and_then(|x| find(&x))
+            .or_else(|| saved.and_then(|x| find(&x)))
     }
     /// Saves the active theme's name to the theme file.
     pub fn save() {
@@ -262,7 +344,7 @@ pub mod pal {
     pub fn LI() -> Color {
         c(4)
     }
-    /// Second accent colour.
+    /// Second accent colour, also used for numbers in the code editor.
     pub fn L2() -> Color {
         c(5)
     }
@@ -282,7 +364,7 @@ pub mod pal {
     pub fn RD() -> Color {
         c(9)
     }
-    /// Pink, used for numbers and task or question highlights.
+    /// Pink, used for numbers in the chat and for tasks, questions and permission prompts.
     pub fn PK() -> Color {
         c(10)
     }
@@ -308,6 +390,27 @@ pub mod pal {
             assert_eq!(t.c[9], 0xff0000);
             assert_eq!(t.c[10], BUILTIN[0].c[10]);
             assert_eq!(t.c[11], BUILTIN[0].c[11]);
+        }
+
+        fn file(n: &str, s: &str) -> (String, String) {
+            (n.to_string(), s.to_string())
+        }
+
+        #[test]
+        fn theme_files_add_to_the_built_in_themes_or_replace_them() {
+            let v = merge(&[file("mocha", "accent = #010203"), file("mine", "")]);
+            assert_eq!(v.len(), BUILTIN.len() + 1);
+            assert_eq!(v[3].c[4], 0x010203);
+            assert_eq!(v[5].name, "mine");
+        }
+
+        #[test]
+        fn the_active_theme_keeps_its_name_when_files_change() {
+            let old = merge(&[file("mine", "")]);
+            let new = merge(&[file("another", ""), file("mine", "")]);
+            assert_eq!(new[moved(&old, 5, &new)].name, "mine");
+            assert_eq!(moved(&new, 5, &old), 0);
+            assert_eq!(moved(&old, 3, &new), 3);
         }
     }
 }
@@ -363,7 +466,7 @@ pub const MID_ALL: [(&str, &str); 13] = [
 /// Permission modes in the order Shift+Tab cycles them, as in Claude Code: manual (`default`), accept edits, plan, auto.
 /// Bypass comes last and only joins the cycle when the session started in it.
 pub const MODES: [&str; 5] = ["default", "accept edits", "plan", "auto", "bypass"];
-/// Slash commands of the mock engine as (name, description), for the command menu.
+/// Built-in slash commands as (name, description): the mock engine's list, and the command menu's list while a Claude session has not reported its own yet.
 pub const CMDS: [(&str, &str); 12] = [
     ("btw", "side question, main chat keeps going"),
     ("clear", "new session, empty context"),
@@ -378,6 +481,32 @@ pub const CMDS: [(&str, &str); 12] = [
     ("stats", "your Claude Code usage over time"),
     ("help", "keys and commands"),
 ];
+
+/// Why a copied text is only inside noname.
+const NOCLIP: &str = if cfg!(any(windows, target_os = "macos")) {
+    "the system clipboard did not take it"
+} else {
+    "no wl-copy/xclip"
+};
+
+/// The answer to `noname --help`.
+const USAGE: &str = "\
+Usage: noname [NAME] [OPTIONS]
+       noname code [PATH]
+
+  NAME                  start in the environment NAME, like --env NAME
+  -c, --continue        continue the last chat in this folder
+  -r, --resume ID       resume a session, ENGINE:ID for another engine
+  --env NAME            start in the environment NAME
+  --profile NAME        use the Claude config folder ~/.claude-NAME
+  --codemode            turn Code Mode on for this run
+  -V, --version         print the version
+  -h, --help            print this help
+
+Everything else goes to the engine: `claude --help` lists what Claude Code takes.";
+
+/// noname's keys, the answer to `/help`.
+pub(crate) const HELP: &str = "enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]";
 
 /// The tab names of the settings panel (`/status`, `/config`, `/usage`, `/stats`).
 pub fn usage_tabs() -> &'static [&'static str] {
@@ -418,7 +547,7 @@ impl Tk {
 }
 
 /// State of a tool call.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum St {
     /// Still running.
     Run,
@@ -429,7 +558,7 @@ pub enum St {
 }
 
 /// One output line of a tool call.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Ln {
     /// Plain output text.
     P(String),
@@ -442,7 +571,7 @@ pub enum Ln {
 }
 
 /// One tool call shown in the chat.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Tool {
     /// Kind of tool.
     pub k: Tk,
@@ -463,16 +592,18 @@ pub struct Tool {
 }
 
 /// A permission question for a command, shown in the chat.
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct Ask {
     /// The command that needs permission.
     pub cmd: String,
     /// The answer given: `y` yes, `n` no, `a` yes and always; `None` while waiting.
     pub ans: Option<char>,
+    /// What `a` allows from now on, one entry per line; empty when the engine does not say.
+    pub grant: Vec<String>,
 }
 
 /// One question of a question dialog.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Qq {
     /// The question text.
     pub q: String,
@@ -485,6 +616,7 @@ pub struct Qq {
 }
 
 /// State of an open question dialog (a question set from Claude or a plan approval).
+#[derive(Debug)]
 pub struct Qa {
     /// Id of the request to answer when the dialog closes.
     pub id: String,
@@ -502,9 +634,14 @@ pub struct Qa {
     pub ans: Vec<(String, String)>,
     /// Whether this is a plan approval dialog instead of a question set.
     pub plan: bool,
+    /// Whether the question is on the screen of a Code Mode session and gets its answer there.
+    pub code: bool,
+    /// Whether a typed answer is possible besides the options.
+    pub other: bool,
 }
 
 /// One block of the chat.
+#[derive(Debug)]
 pub enum B {
     /// An answered question: the question and the chosen answer.
     Qa(String, String),
@@ -520,8 +657,20 @@ pub enum B {
     Ask(Ask),
     /// A system line, such as `interrupted` or a command result.
     Sys(String),
+    /// What did not work, why, and what to do about it.
+    Err(String),
     /// End-of-turn recap line (time, tokens, cost) and the tick it was added at.
     Rc(String, u64),
+}
+
+/// The last search of the find bar.
+struct Found {
+    q: String,
+    /// The text searched, as `App::btv`.
+    v: u64,
+    at: Instant,
+    took: Duration,
+    hits: Rc<Vec<(usize, usize, usize)>>,
 }
 
 enum Sp {
@@ -559,8 +708,9 @@ pub struct App {
     pub inp: String,
     /// Cursor position in the input box, counted in characters.
     pub cur: usize,
-    /// Chat scroll offset in lines from the bottom (0 = showing the newest).
-    pub scr: usize,
+    /// Chat scroll offset in lines from the bottom (0 = showing the newest). The drawing code
+    /// moves it along when lines below the view come or go.
+    pub scr: Cell<usize>,
     /// Whether tool output is shown unfolded (Ctrl+O).
     pub open: bool,
     q: VecDeque<Sp>,
@@ -585,6 +735,8 @@ pub struct App {
     pub cwd: String,
     /// Git branch of the working directory (empty when there is none).
     pub br: String,
+    /// The branch while git looks it up in the background.
+    brq: Option<std::sync::mpsc::Receiver<String>>,
     /// The `/btw` side question being shown, if any.
     pub btw: Option<Btw>,
     /// Todo list as (status, text); status 0 is pending, 1 in progress, 2 done.
@@ -612,12 +764,6 @@ pub struct App {
     pub toast: Option<(String, u64)>,
     /// Tick at which the current turn started.
     pub t0: u64,
-    /// Index in `bs` of the latest started tool block; the engines set it and nothing reads it.
-    pub sel: Option<usize>,
-    /// Session names of the mock engine; set in `App::new` and not read anywhere in `src`.
-    pub ses: Vec<&'static str>,
-    /// Index into `ses`; set in `App::new` and not read anywhere in `src`.
-    pub si: usize,
     /// Where the text cursor was placed in the last drawn frame, if anywhere.
     pub cp: Cell<Option<(u16, u16)>>,
     /// Largest valid value of `scr`, set by the drawing code from the chat height.
@@ -635,26 +781,52 @@ pub struct App {
     pub mname: String,
     /// Current effort level as text.
     pub effs: String,
-    lv: Option<live::Lv>,
-    cx: Option<codex::Cx>,
+    /// Index in `bs` where the running turn's output begins.
+    tb: usize,
+    /// Weekly limit usage when the turn began, or below 0 before the first turn.
+    w0: f32,
+    /// Where the prompt sent during a running turn starts its own turn, with the weekly use
+    /// then: it becomes `tb` and `w0` when the running turn ends.
+    tq: Option<(usize, f32)>,
+    /// The chat so far, for the first message to an engine `/model` switched to.
+    carry: Option<String>,
+    /// [`engine::models::version`] when the model picker last read the lists.
+    mver: u64,
+    /// The engine: Claude or another one.
+    en: Option<Box<dyn engine::Engine>>,
+    /// Chat block of each key the engine reported, for updating it in place.
+    keys: engine::Keys,
     /// Name of the active animated background, if any.
     pub bgw: Option<&'static str>,
     /// Whether the work account (token from the keyring) is in use.
     pub work: bool,
-    /// `Some` when a work token exists in the keyring, so the work account can be switched to.
-    pub wk: Option<()>,
+    /// `/switch` waiting for the work token from the keyring.
+    wtq: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// Rewind picker: selected user message and the chosen option (0 code and conversation, 1 conversation, 2 code), if open.
     pub rw: Option<(usize, Option<usize>)>,
+    /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
+    rwq: Option<Rwq>,
+    /// Pasted images being scaled down in the background.
+    imq: Vec<std::sync::mpsc::Receiver<Shrunk>>,
+    /// Image files still being read, with the content or the reason why there is none for each.
+    iq: Vec<std::sync::mpsc::Receiver<Images>>,
+    /// The window opacity still to set, and the command that sets one right now.
+    opw: Option<u8>,
+    opq: Option<std::sync::mpsc::Receiver<bool>>,
     /// Suggested next prompt, shown as ghost text in an empty input box.
     pub sug: Option<String>,
     /// Highlighted row of the `/` command menu or the `@` file menu.
     pub ms: usize,
     /// Resume picker: the session list and the selected row, if open.
     pub rs: Option<(Vec<RewindItem>, usize)>,
+    /// The sessions still coming in for the open resume picker, read in the background; `None` ends them.
+    pub rsq: Option<std::sync::mpsc::Receiver<Result<Option<RewindItem>, String>>>,
     /// Filter text typed in the resume picker.
     pub rq: String,
     /// Background picker: selected row and the background to restore on Esc, if open.
     pub bp: Option<(usize, Option<&'static str>)>,
+    /// The `/permissions` window, if open.
+    pub prm: Option<perms::Panel>,
     /// Theme picker: selected theme and the theme to restore on Esc, if open.
     pub tp: Option<(usize, usize)>,
     /// Default permission picker: selected mode, if open.
@@ -685,7 +857,11 @@ pub struct App {
     /// `/phone`: this window receives text spoken on the phone.
     ph: Option<phone::Ph>,
     /// Move or delete of the session files `/clear` left behind, running in the background.
-    pub swr: Option<std::sync::mpsc::Receiver<String>>,
+    pub swr: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Commands of Claude Code that noname runs in the background.
+    own: Vec<own::Later>,
+    /// Stats tab of the settings panel: the session log scan, running in the background.
+    pub sts: Option<std::sync::mpsc::Receiver<serde_json::Value>>,
     /// Clipboard read for a paste, running in the background (PowerShell or osascript can take a second).
     pub clq: Option<std::sync::mpsc::Receiver<img::Clip>>,
     /// Last Claude token total.
@@ -694,12 +870,14 @@ pub struct App {
     le: u64,
     /// Tick of the last Ctrl+C press (0 = none): a second press within CC_WIN ticks exits.
     cc: u64,
+    /// Tick at which quitting was held back for unsaved changes in the editor (0 = never).
+    qw: u64,
     /// Attached images as (media type, bytes); `[image #N]` in the input refers to entry N.
     pub imgs: Vec<(&'static str, Vec<u8>)>,
     /// Pasted blocks folded into `[pasted #N]` tokens in the input; entry N holds the full text.
     pub pst: Vec<String>,
-    /// Find bar (Ctrl+F): the search text and the index of the current match, if open.
-    pub fs: Option<(String, usize)>,
+    /// Find bar (Ctrl+F): the search text and where the current match starts (line, column), if open.
+    pub fs: Option<(String, (usize, usize))>,
     /// Chat size of the last frame as (total lines, visible lines).
     pub bv: Cell<(usize, usize)>,
     /// Whether the last turn has finished, shown as a check mark in the terminal title until the next key.
@@ -727,8 +905,12 @@ pub struct App {
     /// The `@` query that `fsug` was built for.
     pub fq: Option<String>,
     fqt: u64,
+    /// The files `@` offers when the engine has no search of its own, and how many `fsug` was built from.
+    fidx: Option<(at::Index, usize)>,
     /// The `@` query whose menu was dismissed with Esc, so it stays hidden.
     pub fhide: Option<String>,
+    /// Input text for which `esc` closed the slash-command menu; the menu stays hidden until the text changes.
+    pub mhide: Option<String>,
     /// Set when Ctrl+G asks to edit the input in an external editor.
     pub edit: bool,
     /// Slash command that only works in interactive Claude Code; the loop hands the terminal to it.
@@ -741,6 +923,12 @@ pub struct App {
     pub stitle: String,
     /// Project this chat works on (named in the first prompt or set with `/project`), shown in the window title.
     pub proj: String,
+    /// Set by `/project off`: the chat keeps having no project.
+    noproj: bool,
+    /// Set by `/project`: the user chose, which counts more than what was saved.
+    pown: bool,
+    /// The engine session the project was last saved for.
+    psid: String,
     /// Models offered by the engine.
     pub models: Vec<ModelEntry>,
     /// Clickable regions of the last frame as (row, first column, end column, target), where the target is a URL or a file path.
@@ -763,8 +951,16 @@ pub struct App {
     pub csel: Option<((usize, u16), (usize, u16))>,
     /// Chat text geometry of the last frame as (top row, visible lines, first visible line, left column).
     pub cg: Cell<(u16, usize, usize, u16)>,
-    /// Plain text of every chat line of the last frame, for selecting and finding text.
-    pub btx: std::cell::RefCell<Vec<String>>,
+    /// Plain text of every chat line drawn so far, for selecting and finding text.
+    pub btx: std::cell::RefCell<VecDeque<String>>,
+    /// Number of the first line in `btx`. Older lines come in above it later and lower it, so the
+    /// numbers of the lines already there stay.
+    pub org: Cell<usize>,
+    /// Goes up whenever a line in `btx` changes.
+    pub btv: Cell<u64>,
+    /// Whether older messages are still to be drawn.
+    pub prep: Cell<bool>,
+    fc: std::cell::RefCell<Option<Found>>,
     /// Last mouse position as (column, row).
     pub my: (u16, u16),
     /// Last left click as (time, column, row, click count), to detect double and triple clicks.
@@ -774,7 +970,7 @@ pub struct App {
 /// State of a list picker.
 #[derive(Clone, Default)]
 pub struct Pk {
-    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile.
+    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider), 8 the same picker saving the engine to start with, 9 a list of a command in `own`.
     pub kind: u8,
     /// Title of the picker.
     pub title: String,
@@ -796,10 +992,15 @@ pub struct Pk {
     pub range: usize,
     /// Settings panel, Stats tab: Overview (0) or Models (1).
     pub view: usize,
+    /// Model picker across engines (kind 7): each tab's title and rows; `tab` is the open one.
+    pub groups: Vec<ModelTab>,
 }
 
+/// One tab of the model picker: its title and its rows as (label, note, `ENGINE\tMODEL`).
+pub type ModelTab = (String, Vec<(String, String, String)>);
+
 /// A background task: shell, monitor, agent or workflow.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Task {
     /// Task id.
     pub id: String,
@@ -862,37 +1063,6 @@ fn tl(k: Tk, a: &str, sum: &str, body: Vec<Ln>) -> Tool {
 fn p(s: &str) -> Ln {
     Ln::P(s.into())
 }
-
-/// Sample Rust source that the mock engine shows when it reads `feed.rs`.
-pub const FEED_RS: &str = "use std::time::Instant;
-
-pub struct Feed {
-    pub off: f32,
-    pub tgt: f32,
-    items: Vec<Card>,
-    last: Instant,
-}
-
-impl Feed {
-    #[must_use]
-    pub fn new(items: Vec<Card>) -> Self {
-        Self { off: 0.0, tgt: 0.0, items, last: Instant::now() }
-    }
-
-    pub fn next(&mut self) {
-        self.tgt = (self.tgt + 1.0).min(self.items.len() as f32 - 1.0);
-    }
-
-    pub fn tick(&mut self, dt: f32) {
-        let k = 1.0 - (-14.0 * dt).exp();
-        self.off += (self.tgt - self.off) * k;
-        self.clamp();
-    }
-
-    fn clamp(&mut self) {
-        self.off = self.off.clamp(0.0, self.items.len() as f32);
-    }
-}";
 
 fn edit1() -> Vec<Ln> {
     vec![
@@ -989,7 +1159,7 @@ impl App {
             bs: hist0(),
             inp: String::new(),
             cur: 0,
-            scr: 0,
+            scr: Cell::new(0),
             open: false,
             q: VecDeque::new(),
             busy: false,
@@ -1022,9 +1192,6 @@ impl App {
             quit: false,
             toast: None,
             t0: 0,
-            sel: None,
-            ses: vec!["rusttok", "wargame", "hivemind"],
-            si: 0,
             cp: Cell::new(None),
             smax: Cell::new(usize::MAX),
             tc: 0,
@@ -1033,17 +1200,30 @@ impl App {
             tm: 0,
             mname: MODELS[0].into(),
             effs: EFF[2].into(),
-            lv: None,
-            cx: None,
+            tb: 0,
+            w0: -1.0,
+            tq: None,
+            carry: None,
+            mver: 0,
+            en: None,
+            keys: engine::Keys::new(),
             bgw: None,
             work: false,
-            wk: None,
+            wtq: None,
             rw: None,
             sug: None,
             ms: 0,
             rs: None,
+            rsq: None,
+            brq: None,
+            rwq: None,
+            imq: vec![],
+            iq: vec![],
+            opw: None,
+            opq: None,
             rq: String::new(),
             bp: None,
+            prm: None,
             tp: None,
             pp: None,
             ns: None,
@@ -1061,11 +1241,14 @@ impl App {
             clr: None,
             ph: None,
             swr: None,
+            own: vec![],
+            sts: None,
             clq: None,
             clv: None,
             clat: None,
             le: 0,
             cc: 0,
+            qw: 0,
             imgs: vec![],
             pst: vec![],
             fs: None,
@@ -1087,13 +1270,18 @@ impl App {
             fsug: vec![],
             fq: None,
             fqt: 0,
+            fidx: None,
             fhide: None,
+            mhide: None,
             edit: false,
             ext: None,
             retry: None,
             hooks: vec![],
             stitle: String::new(),
             proj: String::new(),
+            noproj: false,
+            pown: false,
+            psid: String::new(),
             models: MID_ALL
                 .iter()
                 .map(|(v, d)| {
@@ -1115,10 +1303,38 @@ impl App {
             txt: std::cell::RefCell::new(None),
             csel: None,
             cg: Cell::new((0, 0, 0, 0)),
-            btx: std::cell::RefCell::new(vec![]),
+            btx: Default::default(),
+            org: Cell::new(0),
+            btv: Cell::new(0),
+            prep: Cell::new(false),
+            fc: Default::default(),
             my: (0, 0),
             lc: (Instant::now(), u16::MAX, u16::MAX, 0),
             tf: false,
+        }
+    }
+
+    /// Puts the new session `n` into this window. What belongs to the window and not to the chat stays: the
+    /// input and its history, the open editor, `/phone` and the jobs running in the background.
+    pub(crate) fn adopt(&mut self, mut n: App) {
+        let back = self.unheld();
+        macro_rules! keep {
+            ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut n.$f);)* };
+        }
+        keep!(
+            t, inp, cur, und, red, uk, hist, pst, imgs, imq, iq, clq, clip
+        );
+        keep!(open, stodo, code, cv, bgw, ph, wtq, swr, own, upr, ups, upf);
+        keep!(frr, frv, frat, clr, clv, clat);
+        #[cfg(feature = "voice")]
+        keep!(vrec, vjob);
+        if n.brq.is_some() {
+            // the old branch stands until the new one is known
+            keep!(br);
+        }
+        *self = n;
+        if back {
+            self.toast("the message that waited is back in the input");
         }
     }
 
@@ -1152,8 +1368,9 @@ impl App {
     /// noname window already works on it.
     pub fn setproj(&mut self, p: &str) {
         self.proj = p.to_string();
+        self.noproj = false;
         proj::announce(p);
-        proj::save_session(&self.session_id(), p);
+        proj::save_session(&self.proj_key(), p);
         let n = proj::others(p);
         if n > 0 {
             self.bs.push(B::Sys(format!(
@@ -1161,6 +1378,47 @@ impl App {
                 n,
                 if n == 1 { "" } else { "s" }
             )));
+        }
+    }
+
+    /// The session id the project is saved under, empty while there is none.
+    fn proj_key(&self) -> String {
+        match &self.en {
+            Some(e) if !self.claude() => e.session().unwrap_or_default(),
+            _ => self.session_id(),
+        }
+    }
+
+    /// Saves the project once an engine has named its session, which is after the first message.
+    pub(crate) fn keep_proj(&mut self) {
+        if self.claude() {
+            return;
+        }
+        let sid = self.proj_key();
+        if !sid.is_empty() && sid != self.psid {
+            // the first id of a continued chat (`-c`) may already have a project
+            let saved = (self.psid.is_empty() && !self.pown)
+                .then(|| proj::of_session(&sid))
+                .flatten();
+            self.psid = sid.clone();
+            if let Some(p) = saved {
+                self.setproj(&p);
+            } else if !self.proj.is_empty() {
+                proj::save_session(&sid, &self.proj);
+            }
+        }
+    }
+
+    /// Brings back the project saved for engine session `sid`, which is now the chat's.
+    pub(crate) fn proj_of(&mut self, sid: &str) {
+        self.psid = sid.to_string();
+        self.noproj = false;
+        match proj::of_session(sid) {
+            Some(p) => self.setproj(&p),
+            None => {
+                self.proj.clear();
+                proj::announce("");
+            }
         }
     }
 
@@ -1181,11 +1439,14 @@ impl App {
             )));
         } else if a == "off" || a == "-" {
             self.proj.clear();
+            self.noproj = true;
+            self.pown = true;
             proj::announce("");
-            proj::save_session(&self.session_id(), "");
+            proj::save_session(&self.proj_key(), "");
             self.toast("project  off");
         } else {
             let (p, new) = proj::learn(a);
+            self.pown = true;
             self.setproj(&p);
             self.toast(if new {
                 format!("project  {p}  (new, added to the list)")
@@ -1200,12 +1461,46 @@ impl App {
         self.toast = Some((s.into(), self.t + 60));
     }
 
+    /// Puts a line into the chat that says what did not work, why and what to do. The same line
+    /// is not written twice before the next message, the footer says it again instead.
+    pub(crate) fn fail(&mut self, m: impl Into<String>) {
+        let m = m.into();
+        let said = self.said(&m);
+        // a line that is covered, scrolled away or already there is not noticed
+        let unseen = said || self.over() || self.scr.get() > 0;
+        let short = m.split("  ·  ").next().unwrap_or_default().to_string();
+        match &mut self.code {
+            Some(c) if self.cv => c.say(short),
+            _ if unseen => self.toast(short),
+            _ => {}
+        }
+        if !said {
+            self.bs.push(B::Err(m));
+        }
+    }
+
+    fn said(&self, m: &str) -> bool {
+        self.bs
+            .iter()
+            .rev()
+            .take_while(|b| !matches!(b, B::U(..)))
+            .any(|b| matches!(b, B::Err(x) if x == m))
+    }
+
+    /// Shows what was reported from places that have no chat to write into.
+    fn complaints(&mut self) {
+        let v = std::mem::take(&mut *errs());
+        for m in v {
+            // what fails on every tick is said once
+            if !self.said(&m) {
+                self.fail(m);
+            }
+        }
+    }
+
     /// Advances one tick: runs background polls, timers and update checks, then plays the next scripted step or pumps the live engine.
     pub fn step(&mut self) {
         self.t += 1;
-        if let Some(e) = cfgerr() {
-            self.toast(e);
-        }
         self.dlgsync();
         self.fpoll();
         if let Some((s, true)) = self.tk
@@ -1216,11 +1511,43 @@ impl App {
         }
         self.frpoll();
         self.clpoll();
+        self.rspoll();
+        self.ownpoll();
+        if let Some(Ok(b)) = self.brq.as_ref().map(|r| r.try_recv()) {
+            self.br = b;
+            self.brq = None;
+        }
+        self.lpoll();
+        self.rwpoll();
+        self.impoll();
+        self.oppoll();
+        self.swpoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {
             self.swr = None;
-            self.toast(m);
+            match m {
+                Ok(m) => self.toast(m),
+                Err(m) => self.fail(m),
+            }
+        }
+        if let Some(r) = &self.sts {
+            match r.try_recv() {
+                Ok(st) => {
+                    self.sts = None;
+                    if let Some(k) = &mut self.pk
+                        && k.kind == 5
+                    {
+                        k.st = st;
+                    }
+                    self.spages();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sts = None;
+                    self.spages();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         if let Some(r) = &self.clq {
             match r.try_recv() {
@@ -1254,11 +1581,18 @@ impl App {
                         "noname updated to {r}  ·  restart to use it"
                     )));
                 }
-                upd::Up::Skip(m) | upd::Up::Fail(m) => {
+                upd::Up::Skip(m) => {
                     if f {
                         self.toast(format!("update  {m}"));
                     }
                     self.ups = m;
+                }
+                upd::Up::Fail(m) => {
+                    // the menu row has room for the first part only
+                    self.ups = m.split("  ·  ").next().unwrap_or_default().to_string();
+                    if f {
+                        self.fail(format!("update did not work: {m}"));
+                    }
                 }
             }
         }
@@ -1274,12 +1608,9 @@ impl App {
         {
             self.toast = None;
         }
-        if self.lv.is_some() {
-            self.pump();
-            return;
-        }
-        if self.cx.is_some() {
-            self.cpump();
+        self.mrefresh();
+        if self.en.is_some() {
+            self.epump();
             return;
         }
         if self.ask.is_some() {
@@ -1320,7 +1651,6 @@ impl App {
                 t.st = St::Run;
                 self.bs.push(B::Tl(t));
                 self.ti = Some(self.bs.len() - 1);
-                self.sel = self.ti;
                 self.wait = d;
                 self.q.push_front(Sp::Fin);
             }
@@ -1336,7 +1666,10 @@ impl App {
                 self.ctx = (self.ctx + 1.5).min(99.0);
             }
             Sp::Ask(c) => {
-                self.bs.push(B::Ask(Ask { cmd: c, ans: None }));
+                self.bs.push(B::Ask(Ask {
+                    cmd: c,
+                    ..Default::default()
+                }));
                 self.ask = Some(self.bs.len() - 1);
             }
             Sp::Todo(v) => self.todo = v,
@@ -1370,8 +1703,8 @@ impl App {
 
     /// Answers the pending permission question with `y` (yes), `n` (no) or `a` (yes and always).
     pub fn answer(&mut self, c: char) {
-        if self.lv.is_some() {
-            self.lanswer(c);
+        if self.en.is_some() {
+            self.eanswer(c);
             return;
         }
         let Some(i) = self.ask.take() else { return };
@@ -1403,12 +1736,8 @@ impl App {
 
     /// Interrupts the running turn and clears what was queued.
     pub fn stop(&mut self) {
-        if self.cx.is_some() {
-            self.cstop();
-            return;
-        }
-        if self.lv.is_some() {
-            self.lstop();
+        if self.en.is_some() {
+            self.estop();
             return;
         }
         self.q.clear();
@@ -1435,6 +1764,18 @@ impl App {
         if self.inp.trim().is_empty() {
             return;
         }
+        if self.rwq.is_some() || claude::clr(&self.en).is_some_and(|l| l.rewinding()) {
+            self.toast("still rewinding, one moment");
+            return;
+        }
+        if !self.iq.is_empty() {
+            self.toast("still reading the image, esc gives it up");
+            return;
+        }
+        if !self.imq.is_empty() {
+            self.toast("still shrinking the image, one moment");
+            return;
+        }
         let d = if self.hi.is_some() {
             self.drf.take().filter(|d| !d.is_empty())
         } else {
@@ -1456,13 +1797,16 @@ impl App {
         let s = self.inp.trim().to_string();
         self.inp.clear();
         self.cur = 0;
-        self.scr = 0;
+        self.scr.set(0);
         self.sug = None;
         self.ts = self.t.max(1);
         self.hist.push(s.clone());
         self.hi = None;
         self.drf = None;
+        // only the first message of a chat names its project
         if self.proj.is_empty()
+            && !self.noproj
+            && !self.bs.iter().any(|b| matches!(b, B::U(..)))
             && !s.starts_with("/project")
             && let Some(p) = proj::find(&s).or_else(|| proj::find(&self.cwd))
         {
@@ -1472,16 +1816,15 @@ impl App {
             self.setbg(Some(k));
             return;
         }
-        if let Some(r) = s.strip_prefix('/') {
+        if let Some(r) = s
+            .strip_prefix('/')
+            .filter(|r| !is_path(&s) && !self.top_path(r))
+        {
             self.cmd(r);
             return;
         }
-        if self.lv.is_some() {
-            self.lsubmit(s);
-            return;
-        }
-        if self.cx.is_some() {
-            self.csubmit(s);
+        if self.en.is_some() {
+            self.esubmit(s);
             return;
         }
         if !self.busy {
@@ -1493,6 +1836,27 @@ impl App {
         let sc = script(self.n);
         self.n += 1;
         self.q.extend(sc);
+    }
+
+    fn copied(&mut self, t: String, sys: bool) {
+        let n = t.chars().count();
+        self.clip = t;
+        self.toast(if sys {
+            format!("copied {n} chars")
+        } else {
+            format!(
+                "copied {n} chars · {NOCLIP}{}",
+                if rclick() {
+                    ", right-click pastes here"
+                } else {
+                    ""
+                }
+            )
+        });
+    }
+
+    fn saves(&self) -> bool {
+        self.en.is_some() || self.solo
     }
 
     /// Selects the animated background `k` (`None` turns it off) and saves the choice.
@@ -1508,7 +1872,7 @@ impl App {
             None => self.toast("background  off"),
         }
         self.bgw = k;
-        if self.lv.is_some() || self.cx.is_some() {
+        if self.saves() {
             let f = bgfile();
             wcfg(&f, k.unwrap_or("off"));
         }
@@ -1516,6 +1880,8 @@ impl App {
 
     fn dlgsync(&mut self) {
         let k = match (&self.qa, self.ask) {
+            // the keys go to what lies on top; closing it starts the wait again
+            _ if self.over() => None,
             (Some(q), _) => Some(format!("q{}#{}", q.id, q.i)),
             (None, Some(i)) => Some(format!("a{i}")),
             _ => None,
@@ -1525,6 +1891,20 @@ impl App {
         }
     }
 
+    /// Whether a picker, menu or bar is open that takes the keys before a question does.
+    pub fn over(&self) -> bool {
+        self.fs.is_some()
+            || self.rw.is_some()
+            || self.pk.is_some()
+            || self.tk.is_some()
+            || self.ns.is_some()
+            || self.pp.is_some()
+            || self.tp.is_some()
+            || self.bp.is_some()
+            || self.prm.is_some()
+            || self.rs.is_some()
+    }
+
     fn armed(&self) -> bool {
         self.dlg.as_ref().is_some_and(|d| self.t >= d.1 + QGRACE)
     }
@@ -1532,11 +1912,13 @@ impl App {
     fn qkey(&mut self, k: KeyEvent) -> bool {
         let armed = self.armed();
         let idle = self.inp.is_empty();
+        let pic = self.content(&self.inp).is_some();
         let nav = self.dlg.as_ref().is_some_and(|d| d.2);
         let Some(q) = &mut self.qa else { return false };
         let cur = &q.qs[q.i];
         let n = cur.opts.len();
         let other = q.sel == n;
+        let last = if q.other { n } else { n - 1 };
         match k.code {
             KeyCode::Esc if !armed => {
                 if !idle {
@@ -1552,7 +1934,7 @@ impl App {
                 q.sel = if k.code == KeyCode::Up {
                     q.sel.saturating_sub(1)
                 } else {
-                    (q.sel + 1).min(n)
+                    (q.sel + 1).min(last)
                 };
                 if let Some(d) = &mut self.dlg {
                     d.2 = true;
@@ -1580,6 +1962,10 @@ impl App {
             KeyCode::Enter if other => {
                 let t = self.inp.trim().to_string();
                 if t.is_empty() {
+                    return true;
+                }
+                if pic {
+                    self.toast("an answer cannot carry an image, send it as a message");
                     return true;
                 }
                 self.inp.clear();
@@ -1639,6 +2025,11 @@ impl App {
 
     fn qdone(&mut self, ok: bool) {
         let Some(q) = self.qa.take() else { return };
+        #[cfg(unix)]
+        if q.code {
+            self.cdone(q, ok);
+            return;
+        }
         if ok {
             for (a, b) in &q.ans {
                 self.bs.push(B::Qa(a.clone(), b.clone()));
@@ -1709,21 +2100,8 @@ impl App {
         let mut a = App::new();
         a.solo = true;
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let p = p.map_or_else(|| cwd.clone(), |x| cwd.join(x));
+        let (p, root, file) = solo_at(&cwd, p);
         let missing = !p.exists();
-        let (root, file) = if p.is_file() && p.starts_with(&cwd) {
-            (cwd.clone(), Some(p.clone()))
-        } else if p.is_file() {
-            (
-                p.parent()
-                    .map_or_else(|| cwd.clone(), std::path::Path::to_path_buf),
-                Some(p.clone()),
-            )
-        } else if p.is_dir() {
-            (p.clone(), None)
-        } else {
-            (cwd, None)
-        };
         let mut c = code::Code::new(&root, /* solo = */ true);
         c.restore();
         if let Some(f) = file {
@@ -1772,6 +2150,9 @@ impl App {
             return false;
         }
         if ce && !self.solo {
+            if let Some(c) = &mut self.code {
+                c.leave();
+            }
             self.cv = false;
             return true;
         }
@@ -1793,10 +2174,18 @@ impl App {
 
     /// Rows of the `/noname` settings menu as (label, current value), in the order of [`SETTINGS`].
     pub fn nrows(&self) -> Vec<(&'static str, String)> {
-        SETTINGS
-            .iter()
-            .map(|&r| (r.label(), self.nval(r)))
+        self.settings()
+            .into_iter()
+            .map(|r| (r.label(), self.nval(r)))
             .collect()
+    }
+
+    /// The `/noname` rows that apply here: the token count rows only show up when their command is installed or the row is already on.
+    pub fn settings(&self) -> Vec<Setting> {
+        shown_settings(
+            free::available() || free::enabled(),
+            free::claude_available() || free::claude_enabled(),
+        )
     }
 
     /// Current value of settings row `r`, as shown in the `/noname` menu.
@@ -1808,6 +2197,9 @@ impl App {
                 None => upd::track().name().into(),
             },
             Setting::Theme => pal::all()[pal::cur()].name.into(),
+            Setting::DefaultEngine => {
+                engine::reg::default_pick().map_or("claude".into(), |k| engine::reg::pick_label(&k))
+            }
             Setting::DefaultPermission => MODES[defmode().unwrap_or(0)].into(),
             Setting::DefaultEffort => defeff().unwrap_or("claude").into(),
             Setting::Background => self.bgw.unwrap_or("off").into(),
@@ -1834,13 +2226,14 @@ impl App {
             }
             .into(),
             Setting::SessionFiles => match sweep::mode() {
+                m if sweep::halted() => format!("{}, but off in this window", m.name()),
                 sweep::Mode::Off => "off, kept by claude".into(),
                 sweep::Mode::Move => "move to the folder below".into(),
                 sweep::Mode::Delete => "delete".into(),
             },
             Setting::MoveFolder => sweep::folder(),
-            Setting::CodeMode => on(live::defcode()),
-            Setting::Profile => live::defprofile().unwrap_or_else(|| "default".into()),
+            Setting::CodeMode => on(claude::defcode()),
+            Setting::Profile => claude::defprofile().unwrap_or_else(|| "default".into()),
             Setting::CheckUpdates => {
                 if self.ups.is_empty() {
                     format!("{}  {}", upd::short(), upd::DATE)
@@ -1851,16 +2244,41 @@ impl App {
         }
     }
 
+    /// Steps the update track. With `NONAME_NO_UPDATE` (`held`) the row shows off and the saved
+    /// choice stays.
+    fn stepupd(&mut self, up: bool, held: bool) {
+        if upd::managed().is_some() {
+            return;
+        }
+        if held {
+            self.toast("updates are off while NONAME_NO_UPDATE is set");
+            return;
+        }
+        let t = upd::track();
+        let t = if up { t.next() } else { t.prev() };
+        match upd::set_track(t) {
+            Ok(()) => self.toast(format!("updates  {}", t.name())),
+            Err(e) => self.fail(format!(
+                "the update choice was not saved: {}  ·  check your config folder",
+                sys::why(&e)
+            )),
+        }
+    }
+
     /// Steps settings row `r` back one value (left arrow). Only rows with an ordered list of values react.
     fn nback(&mut self, r: Setting) {
         match r {
+            Setting::Updates => self.stepupd(/* up = */ false, upd::no_update_env()),
+            Setting::DefaultEngine => {
+                engine::reg::set_default_pick(None);
+                self.toast("default engine  claude");
+            }
             Setting::DefaultEffort => self.cycleff(/* up = */ false),
             Setting::Profile => self.cycprof(/* up = */ false),
             Setting::Layout(j) => {
                 let n = LAYOUT[j].1.len();
                 setlay(j, (lay(j) + n - 1) % n);
             }
-            Setting::Opacity => self.setopac(/* less = */ false),
             _ => {}
         }
     }
@@ -1869,12 +2287,13 @@ impl App {
     fn nrun(&mut self, r: Setting) {
         let on = |b: bool| if b { "on" } else { "off" };
         match r {
-            Setting::Updates if upd::managed().is_some() => {}
-            Setting::Updates => {
-                let t = upd::track().next();
-                match upd::set_track(t) {
-                    Ok(()) => self.toast(format!("updates  {}", t.name())),
-                    Err(e) => self.toast(format!("updates not saved: {e}")),
+            Setting::Updates => self.stepupd(/* up = */ true, upd::no_update_env()),
+            Setting::DefaultEngine => {
+                self.ns = None;
+                self.allmodels();
+                if let Some(p) = &mut self.pk {
+                    p.kind = 8;
+                    p.title = "default engine".into();
                 }
             }
             Setting::Theme => {
@@ -1919,17 +2338,26 @@ impl App {
             }
             Setting::SessionFiles => {
                 let m = sweep::mode().next();
-                sweep::set_mode(m);
-                self.toast(format!("session files on /clear  {}", m.name()));
+                match sweep::set_mode(m) {
+                    Ok(()) => self.toast(format!("session files on /clear  {}", m.name())),
+                    Err(e) => self.fail(e),
+                }
             }
             Setting::MoveFolder => {
                 self.ns = None;
                 self.setinp(format!("/clear-folder {}", sweep::folder()));
             }
             Setting::CodeMode => {
-                let v = !live::defcode();
-                live::setdefcode(v);
-                live::setcodemode(v);
+                let v = !claude::defcode();
+                claude::setdefcode(v);
+                #[cfg(unix)]
+                if self.claude() {
+                    self.lcode(on(v));
+                } else {
+                    claude::setcodemode(v);
+                }
+                #[cfg(not(unix))]
+                claude::setcodemode(v);
                 self.toast(format!("code mode at start  {}", on(v)));
             }
             Setting::Profile => self.cycprof(/* up = */ true),
@@ -1940,11 +2368,14 @@ impl App {
     /// Steps the profile noname starts with through the default and every `~/.claude-<name>` folder.
     pub fn cycprof(&mut self, up: bool) {
         let mut v: Vec<Option<String>> = vec![None];
-        v.extend(live::profiles().into_iter().map(Some));
+        v.extend(claude::profiles().into_iter().map(Some));
         let n = v.len();
-        let i = v.iter().position(|x| *x == live::defprofile()).unwrap_or(0);
+        let i = v
+            .iter()
+            .position(|x| *x == claude::defprofile())
+            .unwrap_or(0);
         let j = if up { (i + 1) % n } else { (i + n - 1) % n };
-        live::setdefprofile(v[j].as_deref());
+        claude::setdefprofile(v[j].as_deref());
         self.toast(format!(
             "profile at start  {}  (next start)",
             v[j].as_deref().unwrap_or("default")
@@ -1973,14 +2404,12 @@ impl App {
 
     /// Sets the default permission mode to index `i` of `MODES`, saves it and applies it to the session.
     pub fn setdefmode(&mut self, i: usize) {
-        if self.lv.is_some() || self.cx.is_some() {
+        if self.saves() {
             let f = modefile();
             wcfg(&f, MODES[i]);
         }
         if self.mode != i {
-            self.mode = i;
-            self.tm = self.t.max(1);
-            self.lmode();
+            self.lmode(i);
         }
         self.toast(format!("default permission  {}", MODES[i]));
     }
@@ -2011,20 +2440,12 @@ impl App {
             return;
         }
         let v = OPAC[i];
-        let ok = if std::env::var("NONAME_MOCK").is_ok() {
-            true
-        } else if v == 100 {
-            sys::opacity_restore();
-            true
-        } else {
-            sys::opacity_apply(v)
-        };
-        if !ok {
-            self.toast("opacity works in kitty, Alacritty, Ptyxis and GNOME Terminal; set it in your terminal's own settings");
-            return;
-        }
         let f = sys::cfgfile("opacity");
         wcfg(&f, v.to_string());
+        if std::env::var("NONAME_MOCK").is_err() {
+            self.opw = Some(v);
+            self.oppoll();
+        }
         let sc = sys::opacity_scope();
         self.toast(if v == 100 || sc.is_empty() {
             format!("opacity  {v}%")
@@ -2033,11 +2454,11 @@ impl App {
         });
     }
 
-    /// Activates theme `i` and saves the choice when a real engine is running.
+    /// Activates theme `i` and saves the choice outside the mock UI.
     pub fn settheme(&mut self, i: usize) {
         pal::set(i);
         self.toast(format!("theme  {}", pal::all()[pal::cur()].name));
-        if self.lv.is_some() || self.cx.is_some() {
+        if self.saves() {
             pal::save();
         }
     }
@@ -2057,16 +2478,24 @@ impl App {
             self.projcmd(a0.trim());
             return;
         }
-        if (c0 == "model" || c0 == "effort")
-            && a0.trim().is_empty()
-            && !self.is_codex()
-            && self.lv.is_none()
-        {
+        // noname's own setting, the same with every engine
+        if c0 == "clear-folder" {
+            match sweep::set_folder(a0) {
+                Ok(f) => self.toast(format!("move folder  {f}")),
+                Err(e) => self.fail(format!("move folder not changed: {e}")),
+            }
+            return;
+        }
+        if (c0 == "model" || c0 == "effort") && a0.trim().is_empty() && self.en.is_none() {
             if c0 == "model" {
                 self.modelpicker()
             } else {
                 self.effortpicker()
             }
+            return;
+        }
+        if c0 == "model" && a0.trim().is_empty() && self.en.is_some() {
+            self.allmodels();
             return;
         }
         if c0 == "tasks" || c0 == "bashes" {
@@ -2090,6 +2519,10 @@ impl App {
         }
         if c0 == "theme" {
             let a0 = a0.trim();
+            let bad = pal::reload();
+            if !bad.is_empty() {
+                self.toast(format!("theme file skipped  {}", bad.join(", ")));
+            }
             if a0.is_empty() {
                 self.tp = Some((pal::cur(), pal::cur()));
             } else if let Some(i) = pal::find(a0) {
@@ -2127,26 +2560,38 @@ impl App {
             self.copylast(a0.trim() == "code");
             return;
         }
-        if self.lv.is_some() {
-            self.lcmd(r);
+        if matches!(c0, "rewind" | "checkpoint") && !self.listed(c0) {
+            self.rwopen();
             return;
         }
-        if self.cx.is_some() {
-            self.ccmd(r);
+        if c0 == "export" && !self.listed(c0) {
+            self.export(a0.trim());
+            return;
+        }
+        if self.en.is_some() {
+            self.ecmd(r);
             return;
         }
         let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
         match c {
             "btw" => {
-                let q = if arg.is_empty() { "what is dt exactly?" } else { arg };
-                self.btw = Some(Btw { q: q.into(), a: String::new(), full: BTW.into(), fin: true })
+                let q = if arg.is_empty() {
+                    "what is dt exactly?"
+                } else {
+                    arg
+                };
+                self.btw = Some(Btw {
+                    q: q.into(),
+                    a: String::new(),
+                    full: BTW.into(),
+                    fin: true,
+                })
             }
             "clear" => {
                 self.tc = self.t;
                 self.bs.clear();
                 self.ctx = 3.0;
                 self.todo.clear();
-                self.sel = None;
                 self.sb = None;
                 self.ti = None;
                 self.ask = None;
@@ -2165,12 +2610,22 @@ impl App {
             "compact" => {
                 let o = self.ctx;
                 self.ctx = 9.0;
-                self.bs.push(B::Sys(format!("compacted  ctx {:.0}% -> 9%", o)))
+                self.bs
+                    .push(B::Sys(format!("compacted  ctx {:.0}% -> 9%", o)))
             }
-            "context" => self.bs.push(B::Sys(format!("context  {:.0}% of 1M used  ·  system 8%  ·  tools 6%  ·  messages {:.0}%", self.ctx, self.ctx - 14.0))),
-            "usage" => self.bs.push(B::Sys(format!("usage  5h {:.0}%  ·  7d {:.0}%  ·  opus 7d 2%", self.h5, self.d7))),
-            "resume" => self.bs.push(B::Sys("resume  (mock) 12 older sessions in ~/projects/rusttok".into())),
-            "help" => self.bs.push(B::Sys("enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]".into())),
+            "context" => self.bs.push(B::Sys(format!(
+                "context  {:.0}% of 1M used  ·  system 8%  ·  tools 6%  ·  messages {:.0}%",
+                self.ctx,
+                self.ctx - 14.0
+            ))),
+            "usage" => self.bs.push(B::Sys(format!(
+                "usage  5h {:.0}%  ·  7d {:.0}%  ·  opus 7d 2%",
+                self.h5, self.d7
+            ))),
+            "resume" => self.bs.push(B::Sys(
+                "resume  (mock) 12 older sessions in ~/projects/rusttok".into(),
+            )),
+            "help" => self.bs.push(B::Sys(HELP.into())),
             _ => self.bs.push(B::Sys(format!("unknown command  /{c}"))),
         }
     }
@@ -2286,9 +2741,18 @@ impl App {
     }
 
     /// The `@` token that ends at the cursor, as (character index of the `@`, text after it).
+    /// In a quoted path `@"…"` the cursor is before the closing quote.
     pub fn attok(&self) -> Option<(usize, String)> {
         let cs: Vec<char> = self.inp.chars().collect();
         let mut j = self.cur.min(cs.len());
+        if cs.get(j) == Some(&'"')
+            && let Some(q) = cs[..j].iter().rposition(|&c| c == '"' || c == '\n')
+            && q > 0
+            && cs[q - 1..=q] == ['@', '"']
+            && (q == 1 || cs[q - 2].is_whitespace())
+        {
+            return Some((q - 1, cs[q + 1..j].iter().collect()));
+        }
         while j > 0 && !cs[j - 1].is_whitespace() {
             j -= 1;
         }
@@ -2313,15 +2777,36 @@ impl App {
             self.fhide = None;
             return;
         };
-        if self.fq.as_ref() == Some(&q) || self.t < self.fqt + 2 {
+        if self.t < self.fqt + 2 {
+            return;
+        }
+        if self.fq.as_ref() == Some(&q) {
+            // the walk goes on while the menu is open
+            if !self.claude()
+                && let Some((x, n)) = &mut self.fidx
+                && x.len() > *n
+            {
+                self.fqt = self.t;
+                *n = x.len();
+                self.fsug = x.find(&q);
+            }
             return;
         }
         self.fqt = self.t;
-        self.fq = Some(q.clone());
-        if !self.fsuggest(&q) {
-            self.fsug = localfiles(&q);
-            self.ms = 0;
+        let new = self.fq.replace(q.clone()).is_none();
+        if self.fsuggest(&q) {
+            return;
         }
+        // every new `@` looks again, but never with two walks at once
+        if self.fidx.as_ref().is_none_or(|(x, _)| new && x.done()) {
+            let root = std::env::current_dir().unwrap_or_default();
+            self.fidx = Some((at::Index::new(root), 0));
+        }
+        if let Some((x, n)) = &mut self.fidx {
+            *n = x.len();
+            self.fsug = x.find(&q);
+        }
+        self.ms = 0;
     }
 
     /// File suggestions for the `@` token at the cursor, or none when the menu is hidden.
@@ -2346,9 +2831,13 @@ impl App {
             },
             if dir { "" } else { " " }
         );
-        let n = ins.chars().count();
+        // the closing quote of a quoted path goes with it
+        let end =
+            self.cur + usize::from(cs.get(j + 1) == Some(&'"') && cs.get(self.cur) == Some(&'"'));
+        // in a quoted folder the cursor stays inside the quotes, to go deeper
+        let n = ins.chars().count() - usize::from(dir && ins.ends_with('"'));
         self.inp =
-            cs[..j].iter().collect::<String>() + &ins + &cs[self.cur..].iter().collect::<String>();
+            cs[..j].iter().collect::<String>() + &ins + &cs[end..].iter().collect::<String>();
         self.cur = j + n;
         self.ms = 0;
         self.fq = None;
@@ -2376,12 +2865,15 @@ impl App {
     /// Start and end (line, column) of the word at chat position `p`.
     pub fn word(&self, p: (usize, u16)) -> Option<((usize, u16), (usize, u16))> {
         let bt = self.btx.borrow();
-        let l = bt.get(p.0)?;
+        let l = bt.get(p.0.checked_sub(self.org.get())?)?;
         let mut cs: Vec<(u16, u16, char)> = vec![];
         let mut x = 0u16;
-        for c in l.chars() {
-            let w = c.width().unwrap_or(0) as u16;
-            cs.push((x, x + w.max(1) - 1, c));
+        for (c, w) in l.chars().zip(charw(l)) {
+            let w = w as u16;
+            match cs.last() {
+                Some(&(a, b, _)) if w == 0 => cs.push((a, b, c)),
+                _ => cs.push((x, x + w.max(1) - 1, c)),
+            }
             x += w;
         }
         let i = cs.iter().position(|c| p.1 >= c.0 && p.1 <= c.1)?;
@@ -2429,19 +2921,32 @@ impl App {
         let (p0, p1) = if a <= b { (a, b) } else { (b, a) };
         let bt = self.btx.borrow();
         let mut ls = vec![];
-        for i in p0.0..=p1.0.min(bt.len().saturating_sub(1)) {
+        let org = self.org.get();
+        for (i, t) in (org..).zip(bt.iter()).skip(p0.0.saturating_sub(org)) {
+            if i > p1.0 {
+                break;
+            }
             let (xa, xb) = (
                 if i == p0.0 { p0.1 } else { 0 },
                 if i == p1.0 { p1.1 } else { u16::MAX },
             );
+            // the lines between the ends come whole, however many they are
+            if (xa, xb) == (0, u16::MAX) {
+                ls.push(t.trim_end().to_string());
+                continue;
+            }
             let mut l = String::new();
             let mut x = 0u16;
-            for c in bt[i].chars() {
-                let w = c.width().unwrap_or(0) as u16;
-                if x >= xa && x <= xb {
+            let mut on = false;
+            for (c, w) in t.chars().zip(charw(t)) {
+                // the rest of a cluster goes where its first character went
+                if w > 0 {
+                    on = x >= xa && x <= xb;
+                }
+                if on {
                     l.push(c);
                 }
-                x += w;
+                x += w as u16;
             }
             ls.push(l.trim_end().to_string());
         }
@@ -2471,7 +2976,13 @@ impl App {
                 .filter(|x| !x.is_empty())
                 .unwrap_or(path)
                 .to_string();
-            if abs.is_dir() {
+            // a network folder that does not answer must not hold up the window
+            let at = abs.clone();
+            let Ok(dir) = job(move || at.is_dir()).recv_timeout(Duration::from_millis(100)) else {
+                self.toast(format!("no answer  {name}"));
+                return;
+            };
+            if dir {
                 sys::open_dir(&abs.to_string_lossy());
                 self.toast(format!("folder  {name}"));
             } else {
@@ -2538,6 +3049,37 @@ impl App {
             }
             return;
         }
+        if p.kind == 7 || p.kind == 8 {
+            let save = p.kind == 8;
+            let nt = p.groups.len().max(1);
+            match k.code {
+                KeyCode::Esc => self.pk = None,
+                KeyCode::Right | KeyCode::Tab | KeyCode::Left | KeyCode::BackTab => {
+                    let back = matches!(k.code, KeyCode::Left | KeyCode::BackTab);
+                    p.tab = if back {
+                        (p.tab + nt - 1) % nt
+                    } else {
+                        (p.tab + 1) % nt
+                    };
+                    p.items = p.groups.get(p.tab).map(|g| g.1.clone()).unwrap_or_default();
+                    p.sel = 0;
+                }
+                KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+                KeyCode::Enter if n > 0 => {
+                    let key = p.items[p.sel].2.clone();
+                    self.pk = None;
+                    if save {
+                        engine::reg::set_default_pick(Some(&key));
+                        self.toast(format!("starts with  {}", engine::reg::pick_label(&key)));
+                    } else {
+                        self.switch(&key);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if p.kind == 4 {
             let h = p.lines.len();
             match k.code {
@@ -2587,6 +3129,7 @@ impl App {
                 self.pk = None;
                 self.lprofile(&key);
             }
+            9 => self.ownpick(&key),
             3 => {
                 let lines = difflines(self.diff.as_ref(), &key);
                 if let Some(p) = &mut self.pk {
@@ -2651,9 +3194,18 @@ impl App {
         });
     }
 
-    /// Attaches image bytes `b` and inserts an `[image #N]` token; returns `false` with a toast when they are not an image or are too large.
-    pub fn attach(&mut self, b: Vec<u8>) -> bool {
-        match img::shrink(b) {
+    /// Attaches image bytes `b` and inserts an `[image #N]` token, or shows why not. An image that is too large is scaled down in the background first.
+    pub fn attach(&mut self, b: Vec<u8>) {
+        if b.len() <= img::MAX {
+            self.attached(img::shrink(b));
+        } else {
+            self.imq.push(job(move || img::shrink(b)));
+            self.toast("shrinking the image...");
+        }
+    }
+
+    fn attached(&mut self, r: Shrunk) {
+        match r {
             Ok((b, m)) => {
                 self.imgs.push((m, b));
                 let pre = self
@@ -2667,32 +3219,122 @@ impl App {
                     self.imgs.len()
                 );
                 self.put(&t);
-                true
             }
-            Err(0) => {
-                self.toast("not an image");
+            Err(0) => self.toast("not an image"),
+            Err(n) => self.toast(format!("image too large  {:.1} MB", n as f32 / 1e6)),
+        }
+    }
+
+    /// Attaches the images that were scaled down in the background.
+    fn impoll(&mut self) {
+        let mut got = vec![];
+        self.imq.retain(|r| match r.try_recv() {
+            Ok(x) => {
+                got.push(x);
                 false
             }
-            Err(n) => {
-                self.toast(format!("image too large  {:.1} MB", n as f32 / 1e6));
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        for x in got {
+            self.attached(x);
+        }
+        let mut read = vec![];
+        self.iq.retain(|r| match r.try_recv() {
+            Ok(x) => {
+                read.extend(x);
                 false
+            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        self.got_files(read);
+    }
+
+    fn files(&mut self, v: Vec<std::path::PathBuf>) {
+        let rx = job(move || {
+            v.into_iter()
+                .map(|p| {
+                    if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAXIMG) {
+                        return Err(format!(
+                            "the image was not attached: {} is too large  ·  attach a smaller one",
+                            shown_path(&p.to_string_lossy())
+                        ));
+                    }
+                    std::fs::read(&p).map_err(|e| {
+                        format!(
+                            "the image was not attached: {}  ·  check {}",
+                            sys::why(&e),
+                            shown_path(&p.to_string_lossy())
+                        )
+                    })
+                })
+                .collect()
+        });
+        // a small file on a local disk is there before the next frame
+        match rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(v) => self.got_files(v),
+            Err(_) => {
+                self.iq.push(rx);
+                self.toast("reading the image...");
             }
         }
     }
 
-    fn files(&mut self, v: Vec<std::path::PathBuf>) {
-        for p in v {
-            match std::fs::read(&p) {
-                Ok(b) => {
-                    self.attach(b);
-                }
-                Err(_) => self.toast(format!("cannot read {}", p.display())),
+    fn got_files(&mut self, v: Images) {
+        for x in v {
+            match x {
+                Ok(b) => self.attach(b),
+                Err(e) => self.fail(e),
             }
+        }
+    }
+
+    /// Sets the window opacity asked for last, one command at a time and in the background.
+    fn oppoll(&mut self) {
+        let ok = match self.opq.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(r) => r == Ok(true),
+            None => true,
+        };
+        self.opq = None;
+        if !ok {
+            self.fail(
+                "the window opacity could not be changed: the terminal refused it  ·  set it in your terminal's own settings",
+            );
+        }
+        let Some(v) = self.opw.take() else { return };
+        let set = move || {
+            if v == 100 {
+                sys::opacity_restore();
+                return true;
+            }
+            sys::opacity_apply(v)
+        };
+        if sys::opacity_runs() {
+            self.opq = Some(job(set));
+        } else if !set() {
+            self.fail(
+                "the window opacity could not be changed: the terminal refused it  ·  set it in your terminal's own settings",
+            );
         }
     }
 
     /// Handles pasted text: image files are attached, long text is folded into a `[pasted #N]` token, short text is typed.
     pub fn paste(&mut self, s: String) {
+        if let Some(p) = &mut self.prm {
+            p.paste(&s);
+            return;
+        }
+        if let Some((q, _)) = &mut self.fs {
+            q.push_str(
+                s.split(['\r', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .replace(PSEN, "")
+                    .as_str(),
+            );
+            self.fgo(0);
+            return;
+        }
         if self.rs.is_none() {
             self.snap((self.inp.clone(), self.cur));
             self.red.clear();
@@ -2714,6 +3356,10 @@ impl App {
         let n = s.trim_end().lines().count();
         let c = s.chars().count();
         if n > 4 || c > 800 {
+            if !self.pstroom(s.len()) {
+                self.toast("too much pasted text, send or clear it first");
+                return;
+            }
             self.pst.push(s);
             let pre = self
                 .inp
@@ -2738,6 +3384,37 @@ impl App {
             return;
         }
         self.put(&s);
+    }
+
+    /// Whether another pasted block of `len` bytes fits. Only the blocks of unsent text can
+    /// fill up the limit; for the others, the oldest ones give way.
+    fn pstroom(&mut self, len: usize) -> bool {
+        let mut used = vec![false; self.pst.len()];
+        let drafts = self.drf.iter().chain(self.hed.iter().map(|x| &x.1));
+        for s in drafts.chain([&self.inp]) {
+            for (i, _) in s.match_indices(PTAG) {
+                if let Some((k, _)) = ptok(&s[i..])
+                    && let Some(u) = k.checked_sub(1).and_then(|k| used.get_mut(k))
+                {
+                    *u = true;
+                }
+            }
+        }
+        let held = self.pst.iter().zip(&used).filter(|x| *x.1);
+        if held.map(|x| x.0.len()).sum::<usize>() + len > MAXPASTE {
+            return false;
+        }
+        let mut all: usize = self.pst.iter().map(String::len).sum();
+        for (p, used) in self.pst.iter_mut().zip(used) {
+            if all + len <= MAXPASTE {
+                break;
+            }
+            if !used && p.len() > PGONE.len() {
+                all -= p.len() - PGONE.len();
+                *p = PGONE.into();
+            }
+        }
+        true
     }
 
     fn clipv(&mut self) {
@@ -2769,13 +3446,14 @@ impl App {
 
     fn clipped(&mut self, c: img::Clip) {
         match c {
-            img::Clip::Img(b) => {
-                self.attach(b);
-            }
+            img::Clip::Img(b) => self.attach(b),
             img::Clip::Files(v) => self.files(v),
             img::Clip::Text(t) => self.paste(t),
             img::Clip::Empty if !self.clip.is_empty() => self.paste(self.clip.clone()),
-            img::Clip::Empty => self.toast("clipboard is empty"),
+            img::Clip::Empty => match img::trouble() {
+                Some(m) => self.fail(m),
+                None => self.toast("clipboard is empty"),
+            },
         }
     }
 
@@ -2821,8 +3499,7 @@ impl App {
         };
         let mut j = st[ty];
         let mut col = 0;
-        for c in ls[ty].chars() {
-            let x = c.width().unwrap_or(0);
+        for x in charw(&ls[ty]) {
             if col + x > cx {
                 break;
             }
@@ -2859,6 +3536,63 @@ impl App {
                 .map(|k| (self.imgs[k - 1].0, self.imgs[k - 1].1.as_slice()))
                 .collect(),
         )
+    }
+
+    /// Opens the resume picker at once and fills it with what `list`, run in the background, comes up with.
+    pub(crate) fn rsopen<I: IntoIterator<Item = RewindItem>>(
+        &mut self,
+        list: impl FnOnce() -> Result<I, String> + Send + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let end = list().map(|v| {
+                for x in v {
+                    // the picker was closed
+                    if tx.send(Ok(Some(x))).is_err() {
+                        break;
+                    }
+                }
+                None
+            });
+            let _ = tx.send(end);
+        });
+        self.rs = Some((vec![], 0));
+        self.rsq = Some(rx);
+    }
+
+    /// Puts the session list into the resume picker once it is in; closing the picker drops it.
+    fn rspoll(&mut self) {
+        let Some(r) = &self.rsq else { return };
+        if self.rs.is_none() {
+            self.rsq = None;
+            return;
+        }
+        let mut new = vec![];
+        let end = loop {
+            match r.try_recv() {
+                Ok(Ok(Some(x))) => new.push(x),
+                Ok(Ok(None)) => break Some(None),
+                Ok(Err(m)) => break Some(Some(m)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break Some(Some("the sessions could not be listed".to_string()));
+                }
+            }
+        };
+        let Some((v, _)) = &mut self.rs else { return };
+        v.append(&mut new);
+        let Some(why) = end else { return };
+        let none = v.is_empty();
+        self.rsq = None;
+        if none {
+            self.rs = None;
+            self.rq.clear();
+        }
+        match why {
+            Some(m) => self.fail(m),
+            None if none => self.toast("no sessions here"),
+            None => {}
+        }
     }
 
     /// Resume picker rows that match the filter in `rq`.
@@ -2913,10 +3647,70 @@ impl App {
 
     /// Rewinds the chat to user message `i`: `mode` 0 is code and conversation, 1 conversation only, 2 code only.
     pub fn rewind(&mut self, i: usize, mode: usize) {
-        if self.lv.is_some() {
+        if self.claude() {
             self.lrewind(i, mode);
             return;
         }
+        let back = self.bs[i.min(self.bs.len())..]
+            .iter()
+            .filter(|b| matches!(b, B::U(..)))
+            .count();
+        let kept = kept_text(&self.bs[..i.min(self.bs.len())]);
+        let was = self.en.as_ref().and_then(|e| e.session());
+        let r = match &mut self.en {
+            Some(e) if mode == 2 => Err(format!("{} cannot rewind files", e.name())),
+            Some(e) => e.rewind(back, &kept),
+            None => Ok(None),
+        };
+        match r {
+            Err(m) => self.fail(format!(
+                "rewind did not work: {m}  ·  the chat is as it was"
+            )),
+            Ok(None) => self.rwcut(i, mode),
+            Ok(Some(cut)) => {
+                // the engine stopped its turn, and nothing is sent until the session is cut
+                self.busy = false;
+                self.rwq = Some((i, mode, was, job(cut)));
+                self.toast("rewinding...");
+            }
+        }
+    }
+
+    /// Cuts the chat once the engine has cut its session in the background.
+    fn rwpoll(&mut self) {
+        let Some((i, mode, was, r)) = &self.rwq else {
+            return;
+        };
+        let got = match r.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("it broke off".to_string()),
+            Ok(x) => x,
+        };
+        let (i, mode) = (*i, *mode);
+        // another session took over in the meantime, and it is not the one that was cut
+        let same = self.en.as_ref().and_then(|e| e.session()) == *was;
+        self.rwq = None;
+        match got {
+            _ if !same => {}
+            Ok(sid) => {
+                self.keepinp();
+                if self.claude() {
+                    self.rcut(i, sid.unwrap_or_default());
+                    return;
+                }
+                if let Some(e) = &mut self.en {
+                    e.rewound(sid);
+                }
+                self.rwcut(i, mode);
+            }
+            Err(m) => self.fail(format!(
+                "rewind did not work: {m}  ·  the chat is as it was"
+            )),
+        }
+    }
+
+    /// Drops the chat from user message `i` on and puts its text back into the input.
+    fn rwcut(&mut self, i: usize, mode: usize) {
         if mode != 2 {
             if let Some(B::U(t, _)) = self.bs.get(i) {
                 self.inp = t.clone();
@@ -2925,8 +3719,15 @@ impl App {
             self.bs.truncate(i);
             self.q.clear();
             self.busy = false;
+            if self.carry.is_some() || self.en.as_ref().is_some_and(|e| e.blank()) {
+                self.carry = engine::carry_text(&kept_text(&self.bs));
+            }
         }
-        self.toast("rewound");
+        self.toast(if self.en.is_some() && mode == 0 {
+            "rewound the conversation, files stay as they are"
+        } else {
+            "rewound"
+        });
     }
 
     /// Handles one key press, and records an undo step when the input text changes.
@@ -2948,6 +3749,15 @@ impl App {
             self.red.clear();
             self.uk = typ;
         } else if !typ {
+            self.uk = false;
+        }
+    }
+
+    /// Makes what is typed an undo step, before something in the background replaces it.
+    pub(crate) fn keepinp(&mut self) {
+        if !self.inp.is_empty() {
+            self.snap((self.inp.clone(), self.cur));
+            self.red.clear();
             self.uk = false;
         }
     }
@@ -3020,36 +3830,24 @@ impl App {
             .rposition(|b| matches!(b, B::U(..)))
             .map(|i| i + 1)
             .unwrap_or(0);
-        let t: Vec<&str> = self.bs[lu..]
-            .iter()
-            .filter_map(|b| {
-                if let B::T(x) = b {
-                    Some(x.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let t: Vec<&str> = self.bs[lu..].iter().filter_map(said).collect();
         let t = if t.is_empty() {
             self.bs
                 .iter()
                 .rev()
-                .find_map(|b| {
-                    if let B::T(x) = b {
-                        Some(x.clone())
-                    } else {
-                        None
-                    }
-                })
+                .find_map(said)
                 .unwrap_or_default()
+                .to_string()
         } else {
             t.join("\n\n")
         };
         let x = if code {
             let mut bl: Vec<String> = vec![];
             let mut cur: Option<String> = None;
+            let mut open = 0;
             for l in t.lines() {
-                if l.trim_start().starts_with("```") {
+                if let Some(n) = md::fence(l.trim_start(), open) {
+                    open = n;
                     match cur.take() {
                         Some(c) => bl.push(c),
                         None => cur = Some(String::new()),
@@ -3073,33 +3871,90 @@ impl App {
             });
             return;
         }
-        copy(&x);
-        self.toast(format!("copied {} lines", x.lines().count()));
+        let sys = copy(&x);
+        self.copied(x, sys);
     }
 
-    /// Matches of the find bar in the chat text as (line, column, width).
-    pub fn fhits(&self) -> Vec<(usize, usize, usize)> {
+    /// Matches of the find bar in the chat text as (line, column, width). A long chat takes a while to
+    /// search, so the matches stay until the text changes, and then for a few times as long as that took.
+    pub fn fhits(&self) -> Rc<Vec<(usize, usize, usize)>> {
         let Some((q, _)) = &self.fs else {
-            return vec![];
+            return Rc::default();
         };
+        let v = self.btv.get();
+        let mut c = self.fc.borrow_mut();
+        if let Some(f) = c.as_ref()
+            && f.q == *q
+            && (f.v == v || f.at.elapsed() < f.took * 8)
+        {
+            return Rc::clone(&f.hits);
+        }
+        let t0 = Instant::now();
+        let hits = Rc::new(self.find(q));
+        *c = Some(Found {
+            q: q.clone(),
+            v,
+            at: Instant::now(),
+            took: t0.elapsed(),
+            hits: Rc::clone(&hits),
+        });
+        hits
+    }
+
+    fn find(&self, q: &str) -> Vec<(usize, usize, usize)> {
         let q: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
         if q.is_empty() {
             return vec![];
         }
+        let raw: String = q.iter().collect();
+        let raw = raw.as_bytes();
+        let ascii = raw.is_ascii();
         let mut o = vec![];
-        for (i, l) in self.btx.borrow().iter().enumerate() {
+        for (i, l) in (self.org.get()..).zip(self.btx.borrow().iter()) {
+            // the bytes of an ASCII query match nothing but ASCII letters, so most lines need no copy;
+            // only two letters outside of ASCII have a small form in it
+            if ascii && (l.is_ascii() || !l.contains(['\u{130}', '\u{212a}'])) {
+                let mut cw = vec![];
+                let mut cells = |a: usize, b: usize| -> usize {
+                    if l.is_ascii() {
+                        return l[a..b].bytes().filter(|c| !c.is_ascii_control()).count();
+                    }
+                    // a character can be part of a wider sign, so the whole line is measured, but
+                    // only one with a hit, as that takes time
+                    if cw.is_empty() {
+                        cw = charw(l);
+                    }
+                    let n = l[..a].chars().count();
+                    cw[n..].iter().take(l[a..b].chars().count()).sum()
+                };
+                let (mut x, mut done) = (0, 0);
+                while let Some(a) = seek(l.as_bytes(), raw, done) {
+                    let (from, b) = (x + cells(done, a), a + raw.len());
+                    let w = cells(a, b);
+                    o.push((i, from, w));
+                    (x, done) = (from + w, b);
+                }
+                continue;
+            }
+            // nothing outside of ASCII is in an ASCII line
+            if !ascii && l.is_ascii() {
+                continue;
+            }
             let cs: Vec<char> = l.chars().collect();
             let (lc, om): (Vec<char>, Vec<usize>) = cs
                 .iter()
                 .enumerate()
                 .flat_map(|(k, c)| c.to_lowercase().map(move |x| (x, k)))
                 .unzip();
+            // most lines hold no hit, and the widths take time
+            let mut cw: Option<Vec<usize>> = None;
             let mut j = 0;
             while j + q.len() <= lc.len() {
                 if lc[j..j + q.len()] == q[..] {
                     let (a, b) = (om[j], om[j + q.len() - 1] + 1);
-                    let x: usize = cs[..a].iter().map(|c| c.width().unwrap_or(0)).sum();
-                    let w: usize = cs[a..b].iter().map(|c| c.width().unwrap_or(0)).sum();
+                    let cw = cw.get_or_insert_with(|| charw(l));
+                    let x: usize = cw[..a].iter().sum();
+                    let w: usize = cw[a..b].iter().sum();
                     o.push((i, x, w));
                     j += q.len();
                 } else {
@@ -3120,23 +3975,28 @@ impl App {
         } else {
             i.saturating_sub(bh / 2)
         };
-        self.scr = (nb - bh).saturating_sub(s0).min(self.smax.get());
+        self.scr
+            .set((nb - bh).saturating_sub(s0).min(self.smax.get()));
+    }
+
+    /// Which of the matches `hits` the find bar is on. More of them can come in above and below it.
+    pub fn fsel(&self, hits: &[(usize, usize, usize)]) -> usize {
+        let at = self.fs.as_ref().map_or((0, 0), |f| f.1);
+        hits.partition_point(|h| (h.0, h.1) <= at).saturating_sub(1)
     }
 
     fn fgo(&mut self, d: i32) {
         let h = self.fhits();
-        let Some((_, ix)) = &mut self.fs else { return };
-        if h.is_empty() {
-            *ix = 0;
-            return;
-        }
-        let n = h.len() as i32;
-        *ix = match d {
-            0 => h.len() - 1,
-            _ => ((*ix as i32 + d).rem_euclid(n)) as usize,
+        let ix = match d {
+            0 => h.len().saturating_sub(1),
+            _ => (self.fsel(&h) as i32 + d).rem_euclid(h.len().max(1) as i32) as usize,
         };
-        let l = h[*ix].0;
-        self.showline(l, /* top = */ false);
+        let Some((_, at)) = &mut self.fs else { return };
+        let Some(&(l, x, _)) = h.get(ix) else {
+            return;
+        };
+        *at = (l, x);
+        self.showline(l.saturating_sub(self.org.get()), /* top = */ false);
     }
 
     fn fskey(&mut self, k: KeyEvent) {
@@ -3167,7 +4027,7 @@ impl App {
         if nb <= bh {
             return;
         }
-        let s0 = (nb - bh).saturating_sub(self.scr.min(self.smax.get())) + 1;
+        let s0 = (nb - bh).saturating_sub(self.scr.get().min(self.smax.get())) + 1;
         let ps: Vec<usize> = self
             .btx
             .borrow()
@@ -3183,8 +4043,8 @@ impl App {
         };
         match t {
             Some(p) => self.showline(p, /* top = */ true),
-            None if up => self.scr = self.smax.get(),
-            None => self.scr = 0,
+            None if up => self.scr.set(self.smax.get()),
+            None => self.scr.set(0),
         }
     }
 
@@ -3232,7 +4092,10 @@ impl App {
                 self.drf.take().unwrap_or_default()
             }
         };
-        self.cur = self.nch()
+        self.cur = self.nch();
+        // the menus of a recalled `/` or `@` stay shut until it is changed: they take the arrows
+        self.mhide = Some(self.inp.clone());
+        self.fhide = self.attok().map(|x| x.1);
     }
 
     fn setinp(&mut self, t: String) {
@@ -3245,11 +4108,24 @@ impl App {
         self.cur = self.nch();
     }
 
+    /// Quits. With unsaved changes in the editor the first request only says so, and one that follows soon
+    /// goes through.
+    pub(crate) fn leave(&mut self) {
+        let sure = self.qw > 0 && self.t.saturating_sub(self.qw) <= QUIT_WIN;
+        if !sure && self.code.as_ref().is_some_and(|c| c.dirty()) {
+            self.qw = self.t.max(1);
+            self.toast("unsaved changes in the editor  ·  again quits without saving");
+            return;
+        }
+        self.quit = true;
+    }
+
     /// Ctrl+C as in Claude Code: the first press interrupts a running turn or clears the
     /// input and shows a hint; a second press within CC_WIN ticks (~2 s) exits.
     fn ctrlc(&mut self) {
         if self.cc > 0 && self.t.saturating_sub(self.cc) <= CC_WIN {
-            self.quit = true;
+            self.cc = self.t.max(1);
+            self.leave();
             return;
         }
         self.cc = self.t.max(1);
@@ -3262,6 +4138,7 @@ impl App {
             || self.pp.is_some()
             || self.tp.is_some()
             || self.bp.is_some()
+            || self.prm.is_some()
             || self.rs.is_some();
         if !menu {
             if self.busy {
@@ -3288,11 +4165,17 @@ impl App {
             self.rwkey(k);
             return;
         }
-        if self.qa.is_some() && self.qkey(k) {
+        if self.qa.is_some() && !self.over() && self.qkey(k) {
             return;
         }
         if self.pk.is_some() {
             self.pkkey(k);
+            return;
+        }
+        if let Some(p) = &mut self.prm {
+            if !p.key(k) {
+                self.prm = None;
+            }
             return;
         }
         if let Some((sel, det)) = self.tk {
@@ -3322,13 +4205,21 @@ impl App {
             return;
         }
         if let Some(sel) = self.ns {
-            let n = SETTINGS.len();
+            let rows = self.settings();
+            let n = rows.len();
+            let sel = sel.min(n - 1);
             match k.code {
                 KeyCode::Esc => self.ns = None,
                 KeyCode::Up => self.ns = Some(sel.saturating_sub(1)),
                 KeyCode::Down => self.ns = Some((sel + 1).min(n - 1)),
-                KeyCode::Left => self.nback(SETTINGS[sel]),
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.nrun(SETTINGS[sel]),
+                KeyCode::Left | KeyCode::Right if rows[sel] == Setting::Opacity => {
+                    self.opacstep(
+                        /* less = */ k.code == KeyCode::Left,
+                        /* wrap = */ false,
+                    )
+                }
+                KeyCode::Left => self.nback(rows[sel]),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.nrun(rows[sel]),
                 _ => {}
             }
             return;
@@ -3414,6 +4305,7 @@ impl App {
                     self.rq.push(c);
                     *sel = 0
                 }
+                KeyCode::Enter if self.rsq.is_some() && hits.is_empty() => {}
                 KeyCode::Enter => {
                     let id = hits.get(*sel).map(|x| x.0.clone());
                     self.rs = None;
@@ -3429,15 +4321,21 @@ impl App {
         match k.code {
             KeyCode::Up if k.modifiers.contains(Km::ALT) => self.jump(/* up = */ true),
             KeyCode::Down if k.modifiers.contains(Km::ALT) => self.jump(/* up = */ false),
-            KeyCode::Char('f') if ct => self.fs = Some((String::new(), 0)),
-            KeyCode::Char('d') if ct && self.inp.is_empty() => self.quit = true,
+            KeyCode::Char('f') if ct => self.fs = Some((String::new(), (0, 0))),
+            KeyCode::Char('d') if ct && self.inp.is_empty() => self.leave(),
             KeyCode::Esc => {
                 let dbl = self.t.saturating_sub(self.le) < 18;
                 self.le = self.t;
                 if self.btw.is_some() {
                     self.btw = None
+                } else if !self.iq.is_empty() {
+                    // a drive that hangs must not hold back the message
+                    self.iq.clear();
+                    self.toast("the image was given up, it did not come")
                 } else if self.busy {
                     self.stop()
+                } else if self.loading().is_some() {
+                    self.lskip()
                 } else if !self.inp.is_empty() {
                     self.clearinp()
                 } else if dbl && !self.users().is_empty() {
@@ -3485,7 +4383,6 @@ impl App {
             }
             KeyCode::Char('t') if ct => self.stodo = !self.stodo,
             KeyCode::Char('a') if ct => self.cur = 0,
-            KeyCode::Char('e') if ct => self.cur = self.nch(),
             KeyCode::Char('u') if ct => {
                 let i = self.bi();
                 self.inp.drain(..i);
@@ -3526,10 +4423,13 @@ impl App {
                 self.cut(j, self.cur)
             }
             KeyCode::BackTab => {
-                self.mode = self.nextmode();
-                self.tm = self.t.max(1);
-                self.lmode();
-                self.toast(format!("mode  {}", MODES[self.mode]))
+                self.lmode(self.nextmode());
+                let when = if self.busy && self.code_on() {
+                    "  ·  from the next turn on"
+                } else {
+                    ""
+                };
+                self.toast(format!("mode  {}{when}", MODES[self.mode]))
             }
             KeyCode::Char(c) if !ct => self.ins(c),
             KeyCode::Backspace if self.tokl().is_some() => {
@@ -3595,8 +4495,8 @@ impl App {
                     self.hgo((i + 1 < self.hist.len()).then_some(i + 1));
                 }
             }
-            KeyCode::PageUp => self.scr = (self.scr + 10).min(self.smax.get()),
-            KeyCode::PageDown => self.scr = self.scr.saturating_sub(10),
+            KeyCode::PageUp => self.scr.set((self.scr.get() + 10).min(self.smax.get())),
+            KeyCode::PageDown => self.scr.set(self.scr.get().saturating_sub(10)),
             _ => {}
         }
     }
@@ -3640,6 +4540,25 @@ pub fn altgr(mut k: KeyEvent) -> KeyEvent {
     k
 }
 
+/// Where `b` first reads the lower case ASCII text `q` in any case, from byte `from` on.
+fn seek(b: &[u8], q: &[u8], from: usize) -> Option<usize> {
+    let end = (b.len() + 1).saturating_sub(q.len());
+    let (lo, up) = (q[0], q[0].to_ascii_uppercase());
+    for (n, c) in b.get(from..end)?.chunks(32).enumerate() {
+        // without an early exit the compiler looks at many bytes at once
+        if !c.iter().fold(false, |f, &x| f | (x == lo) | (x == up)) {
+            continue;
+        }
+        let at = from + 32 * n;
+        let hit = (at..at + c.len())
+            .find(|&i| (b[i] == lo || b[i] == up) && b[i..i + q.len()].eq_ignore_ascii_case(q));
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
 fn one_line(s: &str, n: usize) -> String {
     let l = s.lines().next().unwrap_or("").trim();
     if l.chars().count() > n {
@@ -3649,71 +4568,15 @@ fn one_line(s: &str, n: usize) -> String {
     }
 }
 
-/// Up to 12 files and folders under the current directory that fuzzy-match `q`, best first; hidden entries and build folders are skipped.
-pub fn localfiles(q: &str) -> Vec<String> {
-    let root = std::env::current_dir().unwrap_or_default();
-    let mut all = vec![];
-    let mut st = vec![root.clone()];
-    while let Some(d) = st.pop() {
-        // lint-allow(swallowed-error): folders that cannot be read are skipped in the file picker
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with('.')
-                || matches!(
-                    n.as_str(),
-                    "target" | "node_modules" | "dist" | "build" | "__pycache__"
-                )
-            {
-                continue;
-            }
-            let rel = p
-                .strip_prefix(&root)
-                .map(|x| x.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                all.push(format!("{rel}/"));
-                if all.len() < 20000 {
-                    st.push(p);
-                }
-            } else {
-                all.push(rel);
-            }
-        }
-        if all.len() > 20000 {
-            break;
-        }
-    }
-    let ql = q.to_lowercase();
-    let mut hits: Vec<(i64, String)> = all
-        .into_iter()
-        .filter_map(|p| {
-            let pl = p.to_lowercase();
-            let mut it = pl.chars();
-            if !ql.chars().all(|c| it.any(|x| x == c)) {
-                return None;
-            }
-            let base = pl
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let sc = if base.starts_with(&ql) {
-                0
-            } else if pl.contains(&ql) {
-                1000
-            } else {
-                3000
-            } + p.len() as i64;
-            Some((sc, p))
-        })
-        .collect();
-    hits.sort();
-    hits.into_iter().take(12).map(|x| x.1).collect()
+/// Runs `f` on its own thread; the receiver gets its result, or disconnects when it panicked.
+pub(crate) fn job<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
 }
 
 /// Diff text of `path` from the workspace diff `d` as (marker character, text), hunk headers included.
@@ -3743,760 +4606,6 @@ pub fn difflines(d: Option<&serde_json::Value>, path: &str) -> Vec<(char, String
         o.push((' ', "no diff text".into()));
     }
     o
-}
-
-fn tokend(cs: &[char]) -> Option<usize> {
-    if cs.last() != Some(&']') {
-        return None;
-    }
-    let o = cs.iter().rposition(|&c| c == '[')?;
-    let t: String = cs[o..].iter().collect();
-    atok(&t).filter(|&(_, l)| l == t.chars().count()).map(|_| o)
-}
-
-/// Reads a `[pasted #N]` token at the start of `s` as (N, length in characters).
-pub fn ptok(s: &str) -> Option<(usize, usize)> {
-    let r = s.strip_prefix(PTAG)?;
-    let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if d.is_empty() {
-        return None;
-    }
-    let e = r[d.len()..]
-        .chars()
-        .take(32)
-        .position(|c| c == ']' || c == '[' || c == '\n')?;
-    if r[d.len()..].chars().nth(e) != Some(']') {
-        return None;
-    }
-    Some((d.parse().ok()?, PTAG.chars().count() + d.len() + e + 1))
-}
-
-const PSEN: char = '\u{2060}';
-const PTAG: &str = "[\u{2060}pasted #";
-
-/// Reads an image or pasted token at the start of `s` as (N, length in characters).
-pub fn atok(s: &str) -> Option<(usize, usize)> {
-    imgtok(s).or_else(|| ptok(s))
-}
-
-/// Reads an `[image #N]` token at the start of `s` as (N, length in characters).
-pub fn imgtok(s: &str) -> Option<(usize, usize)> {
-    let r = s.strip_prefix("[image #")?;
-    let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if d.is_empty() || !r[d.len()..].starts_with(']') {
-        return None;
-    }
-    Some((d.parse().ok()?, 9 + d.len()))
-}
-
-/// Splits `s` into spans, using `hi` for image and pasted tokens and `base` for the rest.
-pub fn imgspans(s: &str, base: Style, hi: Style) -> Vec<Span<'static>> {
-    let mut v = vec![];
-    let mut cur = String::new();
-    let mut rest = s;
-    while !rest.is_empty() {
-        if let Some((_, l)) = atok(rest) {
-            if !cur.is_empty() {
-                v.push(Span::styled(std::mem::take(&mut cur), base));
-            }
-            let b: usize = rest.chars().take(l).map(char::len_utf8).sum();
-            v.push(Span::styled(rest[..b].replace(PSEN, ""), hi));
-            rest = &rest[b..];
-        } else {
-            let Some(c) = rest.chars().next() else { break };
-            cur.push(c);
-            rest = &rest[c.len_utf8()..];
-        }
-    }
-    if !cur.is_empty() {
-        v.push(Span::styled(cur, base));
-    }
-    v
-}
-
-/// Word-wraps `s` to width `w`, keeping existing line breaks.
-pub fn wrap(s: &str, w: usize) -> Vec<String> {
-    let mut o = vec![];
-    for para in s.split('\n') {
-        for l in wsegs(&[(para.to_string(), Style::default())], w) {
-            o.push(l.iter().map(|x| x.content.to_string()).collect::<String>());
-        }
-    }
-    o
-}
-
-fn words(s: &str) -> Vec<String> {
-    let mut v: Vec<String> = vec![];
-    let mut sp = None;
-    for c in s.chars() {
-        let isp = c == ' ';
-        match v.last_mut() {
-            Some(last) if sp == Some(isp) => last.push(c),
-            _ => {
-                v.push(c.to_string());
-                sp = Some(isp);
-            }
-        }
-    }
-    v
-}
-
-/// Word-wraps styled text segments to width `w` into lines of spans.
-pub fn wsegs(segs: &[(String, Style)], w: usize) -> Vec<Vec<Span<'static>>> {
-    wsegs2(segs, w, w)
-}
-
-/// Word-wraps styled text segments into lines of spans: the first line `w0` wide, the
-/// others `w`. Text that touches across segments (no space between, as in a highlighted
-/// `https://...`) stays one word, so a line never breaks inside it except at the edge.
-pub fn wsegs2(segs: &[(String, Style)], w0: usize, w: usize) -> Vec<Vec<Span<'static>>> {
-    let (w0, w) = (w0.max(4), w.max(4));
-    // words across segments: (is space, pieces with their style)
-    let mut wds: Vec<(bool, Vec<(String, Style)>)> = vec![];
-    for (t, st) in segs {
-        for wd in words(t) {
-            let sp = wd.starts_with(' ');
-            match wds.last_mut() {
-                Some((s, p)) if *s == sp => p.push((wd, *st)),
-                _ => wds.push((sp, vec![(wd, *st)])),
-            }
-        }
-    }
-    let lim = |ls: &Vec<Vec<Span<'static>>>| if ls.is_empty() { w0 } else { w };
-    let mut ls = vec![];
-    let mut cur: Vec<Span<'static>> = vec![];
-    let mut cw = 0;
-    for (sp, ps) in wds {
-        let ww: usize = ps.iter().map(|p| p.0.width()).sum();
-        if sp {
-            if cw == 0 {
-                continue;
-            }
-            if cw + ww > lim(&ls) {
-                ls.push(std::mem::take(&mut cur));
-                cw = 0;
-                continue;
-            }
-            cur.extend(ps.into_iter().map(|(t, s)| Span::styled(t, s)));
-            cw += ww;
-            continue;
-        }
-        if cw + ww > lim(&ls) && cw > 0 {
-            while let Some(l) = cur.last() {
-                if l.content.trim().is_empty() {
-                    cur.pop();
-                } else {
-                    break;
-                }
-            }
-            ls.push(std::mem::take(&mut cur));
-            cw = 0;
-        }
-        if ww > lim(&ls) {
-            for (t, st) in ps {
-                let mut b = String::new();
-                for c in t.chars() {
-                    let x = c.width().unwrap_or(0);
-                    if cw + x > lim(&ls) {
-                        if !b.is_empty() {
-                            cur.push(Span::styled(std::mem::take(&mut b), st));
-                        }
-                        ls.push(std::mem::take(&mut cur));
-                        cw = 0;
-                    }
-                    b.push(c);
-                    cw += x;
-                }
-                if !b.is_empty() {
-                    cur.push(Span::styled(b, st));
-                }
-            }
-            continue;
-        }
-        cur.extend(ps.into_iter().map(|(t, s)| Span::styled(t, s)));
-        cw += ww;
-    }
-    if !cur.is_empty() || ls.is_empty() {
-        ls.push(cur);
-    }
-    ls
-}
-
-/// Styles for rendering markdown and code in the chat.
-pub struct Md {
-    /// Normal text.
-    pub t: Style,
-    /// Bold text and table headings.
-    pub b: Style,
-    /// Inline code.
-    pub c: Style,
-    /// Identifiers in code blocks.
-    pub fe: Style,
-    /// Keywords in code blocks.
-    pub kw: Style,
-    /// String literals in code blocks.
-    pub st: Style,
-    /// Comments in code blocks.
-    pub cm: Style,
-    /// Numbers in code blocks.
-    pub nu: Style,
-    /// Bullet prefix of list items.
-    pub bul: &'static str,
-    /// Style of the bullet prefix.
-    pub bs: Style,
-    /// Prefix of each line in a code block.
-    pub fpre: &'static str,
-    /// Style of the code block prefix and of table cells after the first column.
-    pub fps: Style,
-}
-
-/// A markdown link `[label](target)` that starts at cs[i]: (label, target, index after it).
-fn mdlink(cs: &[char], i: usize) -> Option<(String, String, usize)> {
-    let mut j = i + 1;
-    while j < cs.len() && cs[j] != ']' && cs[j] != '[' {
-        j += 1;
-    }
-    if j >= cs.len() || cs[j] != ']' || j == i + 1 || cs.get(j + 1) != Some(&'(') {
-        return None;
-    }
-    let mut k = j + 2;
-    let mut d = 0;
-    while k < cs.len() && !cs[k].is_whitespace() {
-        match cs[k] {
-            '(' => d += 1,
-            ')' if d == 0 => break,
-            ')' => d -= 1,
-            _ => {}
-        }
-        k += 1;
-    }
-    if k >= cs.len() || cs[k] != ')' || k == j + 2 {
-        return None;
-    }
-    let lb: String = cs[i + 1..j].iter().collect();
-    let u: String = cs[j + 2..k].iter().collect();
-    let u = u
-        .strip_prefix('<')
-        .and_then(|x| x.strip_suffix('>'))
-        .map(str::to_string)
-        .unwrap_or(u);
-    Some((lb.replace('`', ""), u, k + 1))
-}
-
-static LINKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn lkey(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn note_link(lb: &str, u: &str) {
-    if let Ok(mut m) = LINKS.lock() {
-        if m.len() > 4096 {
-            m.clear();
-        }
-        m.insert(lkey(lb), u.to_string());
-    }
-}
-
-/// The target of a markdown link drawn as its label alone (underlined), found by the label text.
-pub fn link_target(label: &str) -> Option<String> {
-    LINKS.lock().ok()?.get(&lkey(label)).cloned()
-}
-
-fn inl(s: &str, base: Style, m: &Md) -> Vec<(String, Style)> {
-    let mut v = vec![];
-    let mut cur = String::new();
-    let (mut code, mut bold) = (false, false);
-    let cs: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    let sty = |c: bool, b: bool| {
-        if c {
-            m.c
-        } else if b {
-            m.b
-        } else {
-            base
-        }
-    };
-    while i < cs.len() {
-        if cs[i] == '`' {
-            v.push((std::mem::take(&mut cur), sty(code, bold)));
-            code = !code;
-            i += 1;
-            continue;
-        }
-        if !code
-            && cs[i] == '['
-            && let Some((lb, u, e)) = mdlink(&cs, i)
-        {
-            v.push((std::mem::take(&mut cur), sty(code, bold)));
-            note_link(&lb, &u);
-            v.push((lb, sty(false, bold).add_modifier(Modifier::UNDERLINED)));
-            i = e;
-            continue;
-        }
-        if !code && cs[i] == '*' && i + 1 < cs.len() && cs[i + 1] == '*' {
-            v.push((std::mem::take(&mut cur), sty(code, bold)));
-            bold = !bold;
-            i += 2;
-            continue;
-        }
-        cur.push(cs[i]);
-        i += 1;
-    }
-    v.push((cur, sty(code, bold)));
-    v.retain(|x| !x.0.is_empty());
-    v
-}
-
-const KW: [&str; 16] = [
-    "fn", "let", "mut", "pub", "self", "Self", "impl", "struct", "use", "for", "in", "if", "else",
-    "match", "return", "as",
-];
-
-/// Byte index of a `//` comment that is not inside a string literal.
-fn cmt_at(s: &str) -> Option<usize> {
-    let mut q = false;
-    let mut esc = false;
-    for (i, c) in s.char_indices() {
-        if esc {
-            esc = false
-        } else if q && c == '\\' {
-            esc = true
-        } else if c == '"' {
-            q = !q
-        } else if !q && s[i..].starts_with("//") {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Syntax-highlights one line of code into spans.
-pub fn hl(s: &str, m: &Md) -> Vec<Span<'static>> {
-    let mut v = vec![];
-    let (code, cmt) = match cmt_at(s) {
-        Some(i) => (&s[..i], Some(&s[i..])),
-        None => (s, None),
-    };
-    let mut w = String::new();
-    let mut ins = false;
-    let flush = |w: &mut String, v: &mut Vec<Span<'static>>| {
-        if w.is_empty() {
-            return;
-        }
-        let t = std::mem::take(w);
-        let st = if KW.contains(&t.as_str()) {
-            m.kw
-        } else if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            m.nu
-        } else {
-            m.fe
-        };
-        v.push(Span::styled(t, st));
-    };
-    for c in code.chars() {
-        if ins {
-            w.push(c);
-            if c == '"' {
-                v.push(Span::styled(std::mem::take(&mut w), m.st));
-                ins = false;
-            }
-            continue;
-        }
-        if c == '"' {
-            flush(&mut w, &mut v);
-            ins = true;
-            w.push(c);
-            continue;
-        }
-        if c.is_alphanumeric()
-            || c == '_'
-            || (c == '.' && w.chars().next().is_some_and(|x| x.is_ascii_digit()))
-        {
-            w.push(c);
-        } else {
-            flush(&mut w, &mut v);
-            v.push(Span::styled(c.to_string(), m.fe));
-        }
-    }
-    if ins {
-        v.push(Span::styled(w, m.st));
-    } else {
-        flush(&mut w, &mut v);
-    }
-    if let Some(c) = cmt {
-        v.push(Span::styled(c.to_string(), m.cm));
-    }
-    v
-}
-
-fn tcols(nat: &[usize], av: usize) -> Vec<usize> {
-    let n = nat.len();
-    if nat.iter().sum::<usize>() <= av {
-        return nat.to_vec();
-    }
-    let mut cw = vec![0; n];
-    let mut left: Vec<usize> = (0..n).collect();
-    let mut rem = av;
-    loop {
-        let sh = rem / left.len().max(1);
-        let (fit, big): (Vec<usize>, Vec<usize>) = left.iter().partition(|&&j| nat[j] <= sh);
-        if fit.is_empty() {
-            for (k, &j) in big.iter().enumerate() {
-                cw[j] = (sh + usize::from(k < rem % big.len().max(1))).max(4);
-            }
-            return cw;
-        }
-        for &j in &fit {
-            cw[j] = nat[j].max(1);
-            rem = rem.saturating_sub(cw[j]);
-        }
-        left = big;
-        if left.is_empty() {
-            return cw;
-        }
-    }
-}
-
-fn tbl(rows: &[&str], w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
-    let issep =
-        |r: &str| r.trim().chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && r.contains('-');
-    let al: Vec<bool> = rows
-        .iter()
-        .find(|r| issep(r))
-        .map(|r| {
-            r.trim()
-                .trim_matches('|')
-                .split('|')
-                .map(|x| {
-                    let x = x.trim();
-                    x.ends_with(':') && !x.starts_with(':')
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let rows: Vec<&str> = rows.iter().copied().filter(|r| !issep(r)).collect();
-    let rows = &rows[..];
-    let rs: Vec<Vec<Vec<(String, Style)>>> = rows
-        .iter()
-        .map(|r| {
-            r.trim()
-                .trim_matches('|')
-                .split('|')
-                .map(|x| x.trim())
-                .collect::<Vec<_>>()
-        })
-        .enumerate()
-        .map(|(i, cs)| {
-            cs.iter()
-                .enumerate()
-                .map(|(j, c)| {
-                    inl(
-                        c,
-                        if i == 0 {
-                            m.b
-                        } else if j == 0 {
-                            m.t
-                        } else {
-                            m.fps
-                        },
-                        m,
-                    )
-                })
-                .collect()
-        })
-        .collect();
-    let n = rs.iter().map(|r| r.len()).max().unwrap_or(0);
-    if n == 0 {
-        return;
-    }
-    let sep = 3;
-    let cwid = |c: &Vec<(String, Style)>| c.iter().map(|x| x.0.width()).sum::<usize>();
-    let nat: Vec<usize> = (0..n)
-        .map(|j| {
-            rs.iter()
-                .filter_map(|r| r.get(j))
-                .map(cwid)
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let av = w.saturating_sub(sep * (n - 1));
-    if av < n * 6 {
-        let hd: Vec<String> = rs[0]
-            .iter()
-            .map(|c| c.iter().map(|x| x.0.clone()).collect())
-            .collect();
-        for r in rs.iter().skip(1) {
-            for (j, c) in r.iter().enumerate() {
-                let mut sg = vec![];
-                if let Some(h) = hd.get(j).filter(|h| !h.is_empty()) {
-                    sg.push((format!("{h}: "), m.b));
-                }
-                sg.extend(c.iter().cloned());
-                let pre = if j == 0 {
-                    m.bul.to_string()
-                } else {
-                    " ".repeat(m.bul.width())
-                };
-                for (k, l) in wsegs(&sg, w.saturating_sub(pre.width()))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut v = vec![Span::styled(
-                        if k == 0 {
-                            pre.clone()
-                        } else {
-                            " ".repeat(pre.width())
-                        },
-                        m.bs,
-                    )];
-                    v.extend(l);
-                    o.push(Line::from(v));
-                }
-            }
-        }
-        return;
-    }
-    let cw = tcols(&nat, av);
-    for (i, r) in rs.iter().enumerate() {
-        let cells: Vec<Vec<Vec<Span<'static>>>> = (0..n)
-            .map(|j| r.get(j).map(|c| wsegs(c, cw[j])).unwrap_or_default())
-            .collect();
-        let h = cells.iter().map(|c| c.len()).max().unwrap_or(1).max(1);
-        for k in 0..h {
-            let mut sp = vec![];
-            for j in 0..n {
-                if j > 0 {
-                    sp.push(Span::styled(" │ ", m.fps));
-                }
-                let l = cells[j].get(k).cloned().unwrap_or_default();
-                let lw = sw(&l);
-                let gap = Span::raw(" ".repeat(cw[j].saturating_sub(lw)));
-                if al.get(j).copied().unwrap_or(false) {
-                    sp.push(gap);
-                    sp.extend(l);
-                } else {
-                    sp.extend(l);
-                    if j + 1 < n {
-                        sp.push(gap);
-                    }
-                }
-            }
-            o.push(Line::from(sp));
-        }
-        if i == 0 && rs.len() > 1 {
-            let ru: Vec<String> = cw.iter().map(|&x| "─".repeat(x)).collect();
-            o.push(Line::from(Span::styled(ru.join("─┼─"), m.fps)));
-        }
-    }
-}
-
-/// One code line, word-wrapped to `w` behind the code prefix; wrapped parts keep the indent plus two spaces.
-fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
-    let body = raw.trim_start_matches(' ');
-    let ind = " ".repeat(raw.len() - body.len());
-    let segs: Vec<(String, Style)> = hl(body, m)
-        .into_iter()
-        .map(|x| (x.content.into_owned(), x.style))
-        .collect();
-    let room = w.saturating_sub(m.fpre.width() + ind.len());
-    // the first line uses the full room and the wrapped parts the room after their two
-    // extra spaces, so a long word cut at the edge ends at the right edge on every line
-    // and a link in it is joined back whole (see `links` in main.rs)
-    let ls = wsegs2(&segs, room, room.saturating_sub(2).max(room / 2));
-    if ls.is_empty() {
-        o.push(Line::from(vec![
-            Span::styled(m.fpre.to_string(), m.fps),
-            Span::raw(ind),
-        ]));
-        return;
-    }
-    for (i, l) in ls.into_iter().enumerate() {
-        let lead = if i == 0 {
-            ind.clone()
-        } else {
-            format!("{ind}  ")
-        };
-        let mut sp = vec![Span::styled(m.fpre.to_string(), m.fps), Span::raw(lead)];
-        sp.extend(l);
-        o.push(Line::from(sp));
-    }
-}
-
-/// Renders markdown text `s` into lines for width `w`.
-pub fn md(s: &str, w: usize, m: &Md) -> Vec<Line<'static>> {
-    let mut o = vec![];
-    let mut inf = false;
-    let mut tb: Vec<&str> = vec![];
-    for raw in s.lines() {
-        if !inf && raw.trim_start().starts_with('|') {
-            tb.push(raw);
-            continue;
-        }
-        if !tb.is_empty() {
-            tbl(&tb, w, m, &mut o);
-            tb.clear();
-        }
-        if raw.trim_start().starts_with("```") {
-            inf = !inf;
-            continue;
-        }
-        if inf {
-            code(raw, w, m, &mut o);
-            continue;
-        }
-        if raw.trim().is_empty() {
-            o.push(Line::default());
-            continue;
-        }
-        let (pre, body) = match raw.strip_prefix("- ") {
-            Some(r) => (m.bul.to_string(), r),
-            None => (String::new(), raw),
-        };
-        let pw = pre.width();
-        let ind = " ".repeat(pw);
-        for (i, l) in wsegs(&inl(body, m.t, m), w.saturating_sub(pw))
-            .into_iter()
-            .enumerate()
-        {
-            let mut v = vec![Span::styled(
-                if i == 0 { pre.clone() } else { ind.clone() },
-                m.bs,
-            )];
-            v.extend(l);
-            o.push(Line::from(v));
-        }
-    }
-    if !tb.is_empty() {
-        tbl(&tb, w, m, &mut o);
-    }
-    let mut r: Vec<Line<'static>> = vec![];
-    for l in o {
-        let e = l.spans.iter().all(|x| x.content.trim().is_empty());
-        if e && r
-            .last()
-            .is_none_or(|p: &Line| p.spans.iter().all(|x| x.content.trim().is_empty()))
-        {
-            continue;
-        }
-        r.push(l);
-    }
-    while r
-        .last()
-        .is_some_and(|l| l.spans.iter().all(|x| x.content.trim().is_empty()))
-    {
-        r.pop();
-    }
-    r
-}
-
-/// The last `h` lines of `v`, moved up by the scroll offset `scr`, which is clamped to what fits.
-pub fn tail(v: Vec<Line<'static>>, h: usize, scr: &mut usize) -> Vec<Line<'static>> {
-    let n = v.len();
-    if n <= h {
-        *scr = 0;
-        return v;
-    }
-    *scr = (*scr).min(n - h);
-    let s = n - h - *scr;
-    v.into_iter().skip(s).take(h).collect()
-}
-
-/// Input box layout for width `w` as (start, end) character indices of each visual line.
-pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
-    let w = w.max(2);
-    let cs: Vec<char> = s.chars().collect();
-    let mut tk = vec![false; cs.len()];
-    let mut i = 0;
-    while i < cs.len() {
-        if cs[i] == '[' {
-            let t: String = cs[i..].iter().take(48).collect();
-            if let Some((_, l)) = atok(&t) {
-                for x in tk.iter_mut().take(i + l).skip(i + 1) {
-                    *x = true;
-                }
-                i += l;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    let cw = |c: char| c.width().unwrap_or(0);
-    let mut st = vec![0];
-    let mut en = vec![];
-    let mut col = 0;
-    let mut brk: Option<usize> = None;
-    for i in 0..cs.len() {
-        let c = cs[i];
-        if c == '\n' {
-            en.push(i);
-            st.push(i + 1);
-            col = 0;
-            brk = None;
-            continue;
-        }
-        let x = cw(c);
-        if c == ' ' && !tk[i] {
-            if col + x > w {
-                en.push(i + 1);
-                st.push(i + 1);
-                col = 0;
-                brk = None;
-            } else {
-                col += x;
-                brk = Some(i + 1);
-            }
-            continue;
-        }
-        if col + x > w {
-            let s0 = st.last().copied().unwrap_or(0);
-            let b = brk.filter(|&b| b > s0 && b <= i).unwrap_or(i);
-            en.push(b);
-            st.push(b);
-            col = cs[b..i].iter().map(|&c| cw(c)).sum();
-            brk = None;
-        }
-        col += x;
-    }
-    en.push(cs.len());
-    (st, en)
-}
-
-/// Wraps the input `s` to width `w`: the visual lines and the cursor as (column, line) for character index `cur`.
-pub fn inwrap(s: &str, cur: usize, w: usize) -> (Vec<String>, (usize, usize)) {
-    let w = w.max(2);
-    let cs: Vec<char> = s.chars().collect();
-    let (st, en) = inlay(s, w);
-    let mut ls: Vec<String> = st
-        .iter()
-        .zip(&en)
-        .map(|(&a, &b)| {
-            cs[a..b]
-                .iter()
-                .collect::<String>()
-                .trim_end_matches(' ')
-                .to_string()
-        })
-        .collect();
-    let cur = cur.min(cs.len());
-    let mut cy = st.iter().rposition(|&a| a <= cur).unwrap_or(0);
-    let mut cx: usize = cs[st[cy]..cur]
-        .iter()
-        .map(|&c| c.width().unwrap_or(0))
-        .sum();
-    if cx >= w {
-        if cur == cs.len() {
-            ls.push(String::new());
-            cy = ls.len() - 1;
-            cx = 0;
-        } else {
-            cx = w - 1;
-        }
-    }
-    (ls, (cx, cy))
 }
 
 /// Splits a bar of `n` cells for `p` percent into the filled part (`on`) and the empty part (`off`).
@@ -4571,12 +4680,16 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         println!("noname {} ({})", upd::VERSION, upd::short());
         return Ok(());
     }
+    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     if args.len() > 1 && args[1] == "--dump" {
         return dump(&mut v, &args[2..]);
     }
     sys::on_close(bye);
     #[cfg(unix)]
-    sys::on_hard(live::killnow);
+    sys::on_hard(claude::killnow);
     sys::title_keep();
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4601,9 +4714,8 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         hook(p)
     }));
     if std::env::var("NONAME_MOCK").is_err() {
-        if opac() < 100 {
-            sys::opacity_apply(opac());
-        } else {
+        // a lower opacity is set from the running interface, see `App::oppoll`
+        if opac() >= 100 {
             sys::opacity_back();
         }
     }
@@ -4611,6 +4723,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     let r = lp(&mut term, &mut v);
     restore()?;
     sys::opacity_back();
+    claude::buried();
     match r {
         Err(e) => {
             warn(format_args!("noname: {e}"));
@@ -4618,14 +4731,31 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         }
         Ok(sid) => {
             if !sid.is_empty() {
-                println!("resume this session:  noname -r {sid}");
+                println!("{}", resume_line(&sid, engine::reg::default_pick()));
             }
             Ok(())
         }
     }
 }
 
-/// Runs the UI; returns the Claude session id (empty when there is none) so it can be shown after exit.
+/// Empties the screen, which may have another size now, so the next frame draws all of it. `Terminal` can do
+/// both, but first asks the terminal where its cursor is and waits up to two seconds for the answer.
+fn blank(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    let area = Rect::from((ratatui::layout::Position::ORIGIN, term.size()?));
+    // the frame that follows ends the update, so nobody sees the empty screen
+    execute!(
+        io::stdout(),
+        ratatui::crossterm::terminal::BeginSynchronizedUpdate,
+        ratatui::crossterm::terminal::Clear(ratatui::crossterm::terminal::ClearType::All)
+    )?;
+    let viewport = ratatui::Viewport::Fixed(area);
+    *term = Terminal::with_options(
+        CrosstermBackend::new(io::stdout()),
+        ratatui::TerminalOptions { viewport },
+    )?;
+    Ok(())
+}
+
 struct Fx(u64);
 
 impl std::hash::Hasher for Fx {
@@ -4673,60 +4803,86 @@ fn profarg(args: Vec<String>) -> io::Result<Vec<String>> {
         }
     }
     if let Some(v) = val {
-        let Ok(n) = live::profname(&v) else {
+        let Ok(n) = claude::profname(&v) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("bad profile name {v:?}: use letters, digits, - and _"),
             ));
         };
         if let Some(n) = &n {
-            std::fs::create_dir_all(live::profdir(n))?;
+            std::fs::create_dir_all(claude::profdir(n))?;
         }
-        live::setprofile(n);
+        claude::setprofile(n);
     }
     Ok(o)
 }
 
-fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let oc = args.iter().any(|x| x == "--opencode")
-        || std::env::var("NONAME_ENGINE").is_ok_and(|x| x == "opencode");
-    let ag = !oc
-        && (args.iter().any(|x| x == "--agy" || x == "--antigravity")
-            || std::env::var("NONAME_ENGINE").is_ok_and(|x| x == "agy" || x == "antigravity"));
-    let cx = oc
-        || ag
-        || args.iter().any(|x| x == "--codex")
-        || std::env::var("NONAME_ENGINE").is_ok_and(|x| x == "codex");
-    if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
-        live::setcodemode(/* on = */ true);
+/// What `noname code [x]` opens from folder `cwd`: the path meant, the folder of the view and the
+/// file to open in it.
+fn solo_at(
+    cwd: &std::path::Path,
+    x: Option<&str>,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Option<std::path::PathBuf>,
+) {
+    let mut p = x.map_or_else(|| cwd.to_path_buf(), |x| cwd.join(x));
+    // a `..` is followed first, or `cwd/../x` would count as inside `cwd`; Windows drops it by the
+    // name, unix from where a link leads
+    if p.components().any(|c| c == std::path::Component::ParentDir) {
+        #[cfg(windows)]
+        let real = std::path::absolute(&p);
+        #[cfg(not(windows))]
+        let real = p.canonicalize();
+        // a path that does not resolve is missing, which the view says
+        if let Ok(r) = real {
+            p = r;
+        }
     }
-    let args = profarg(args)?;
+    let (root, file) = if p.is_file() && p.starts_with(cwd) {
+        (cwd.to_path_buf(), Some(p.clone()))
+    } else if p.is_file() {
+        let dir = p.parent().unwrap_or(cwd).to_path_buf();
+        (dir, Some(p.clone()))
+    } else if p.is_dir() {
+        (p.clone(), None)
+    } else {
+        (cwd.to_path_buf(), None)
+    };
+    (p, root, file)
+}
+
+/// Runs the UI; returns the arguments that resume the session (empty when there is none) so they can be shown after exit.
+fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io::Result<String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|x| x == "--codemode" || x == "--code-mode") {
+        claude::setcodemode(/* on = */ true);
+    }
+    if let Some(f) = gone_flag(&args) {
+        return Err(io::Error::other(format!(
+            "{f} is gone: start noname and pick the engine with /model, or set one under /noname -> default engine"
+        )));
+    }
+    if let Some(m) = gone_env(std::env::var("NONAME_ENGINE").ok().as_deref()) {
+        report(m);
+    }
+    let (eng, emodel) = engine_pick(&mut args);
+    let args = profarg(strip_engine_flags(args))?;
     // `noname code` stays the code view; an env named code needs `--env code`
-    let (asked, args) = take_env(args, |w| {
+    let (asked, mut args) = take_env(args, |w| {
         w != "code"
+            && plain_name(w)
             && std::path::Path::new(&sys::cfgfile(&format!("envs/{w}")))
                 .join(".claude")
                 .is_dir()
     })?;
-    let mut args: Vec<String> = args
-        .into_iter()
-        .filter(|x| {
-            !matches!(
-                x.as_str(),
-                "--codex" | "--opencode" | "--agy" | "--antigravity" | "--codemode" | "--code-mode"
-            )
-        })
-        .collect();
     let solo = args.first().is_some_and(|x| x == "code");
-    let env = pick_env(asked, std::env::var("NONAME_ENV").ok(), solo, cx)?;
+    let env = pick_env(asked, std::env::var("NONAME_ENV").ok(), solo);
+    let mut envdir = None;
     if let Some(e) = env {
         // only plain names, so the value can never walk out of the envs folder
-        if e.is_empty()
-            || !e
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !plain_name(&e) {
             return Err(io::Error::other(format!(
                 "environment {e:?}: use letters, digits, - or _"
             )));
@@ -4737,23 +4893,35 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                 "environment {e}: no {d}/.claude folder (put its skills in {d}/.claude/skills)"
             )));
         }
-        // claude loads .claude/skills from every --add-dir folder, so the env's skills come along
-        args.push(format!("--add-dir={d}"));
+        // claude loads .claude/skills from every --add-dir folder, so the env's skills come along;
+        // the other engines get them through Engine::set_env
+        if eng.is_none() {
+            args.push(format!("--add-dir={d}"));
+        }
+        envdir = Some(std::path::PathBuf::from(d));
         ENV.get_or_init(|| e);
     }
     let mut a = if solo {
         App::solo(args.get(1).map(String::as_str))
     } else if std::env::var("NONAME_MOCK").is_ok() {
         App::new()
-    } else if oc {
-        App::opencode(args)?
-    } else if ag {
-        App::agy(args)?
-    } else if cx {
-        App::codex(args)?
+    } else if let Some(n) = eng {
+        let mut args = args;
+        saved_model(&mut args, emodel, /* claude = */ false);
+        let mut e = engine::by_name(&n, args)
+            .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
+        e.set_env(envdir.into_iter().collect());
+        App::with_engine(e)?
     } else {
+        let mut args = args;
+        saved_model(&mut args, emodel, /* claude = */ true);
         App::live(args)?
     };
+    // a terminal that has no opacity keeps quiet about it unless the user asks for one
+    if std::env::var("NONAME_MOCK").is_err() && opac() < 100 && sys::opacity_ok() {
+        a.opw = Some(opac());
+        a.oppoll();
+    }
     let mut lt = String::new();
     let mut pb = false;
     let mut pv: Option<u64> = None;
@@ -4774,9 +4942,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     let mut shape = None;
     while !a.quit {
         a.cp.set(None);
-        term.autoresize()?;
-        if std::mem::take(&mut rz) {
-            term.clear()?;
+        if std::mem::take(&mut rz) || term.size()? != term.get_frame().area().as_size() {
+            blank(term)?;
             pv = None;
         }
         if a.cv {
@@ -4794,6 +4961,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             let tx = a.txt.borrow();
             selhl(f.buffer_mut(), a.msel.or_else(|| a.cvis()), tx.as_ref());
         }
+        text::defang_buf(term.current_buffer_mut());
         let cp = a.cp.get();
         let bar = a.cv.then(|| a.code.as_ref().map(code::Code::bar)).flatten();
         let hs = {
@@ -4861,17 +5029,23 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         }
         if a.edit {
             a.edit = false;
-            if let Some(t) = editor(&a.inp) {
-                a.setinp(t.trim_end_matches('\n').to_string());
+            match editor(&a.inp) {
+                Ok(t) => a.setinp(t.trim_end_matches('\n').to_string()),
+                Err(m) => a.fail(m),
             }
-            term.clear()?;
+            blank(term)?;
             pv = None;
         }
-        if let Some(c) = a.ext.take() {
-            let args = a.lhandoff();
-            let r = handoff(|| live::interactive(&c, &args));
+        if let Some(c) = a.ext.take()
+            && let Some(args) = a.lhandoff(&c, claude::trusted())
+        {
+            let r = handoff(|| {
+                // both work on the same session file
+                claude::buried();
+                claude::interactive(&c, &args)
+            });
             a.lback(&c, r);
-            term.clear()?;
+            blank(term)?;
             pv = None;
         }
         if sys::ctrlc() {
@@ -4994,21 +5168,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                                 if t.trim().is_empty() {
                                     a.csel = None;
                                 } else {
-                                    let n = t.chars().count();
                                     let sys = copy(&t);
-                                    a.clip = t;
-                                    a.toast(if sys {
-                                        format!("copied {n} chars")
-                                    } else {
-                                        format!(
-                                            "copied {n} chars · no wl-copy/xclip{}",
-                                            if rclick() {
-                                                ", right-click pastes here"
-                                            } else {
-                                                ""
-                                            }
-                                        )
-                                    });
+                                    a.copied(t, sys);
                                 }
                             }
                         } else {
@@ -5027,8 +5188,8 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                                     if t.trim().is_empty() {
                                         a.msel = None;
                                     } else {
-                                        copy(&t);
-                                        a.toast("copied");
+                                        let sys = copy(&t);
+                                        a.copied(t, sys);
                                     }
                                 }
                                 None => {}
@@ -5072,11 +5233,11 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
                     }
                     MouseEventKind::ScrollUp => {
                         a.msel = None;
-                        a.scr = (a.scr + 3).min(a.smax.get())
+                        a.scr.set((a.scr.get() + 3).min(a.smax.get()))
                     }
                     MouseEventKind::ScrollDown => {
                         a.msel = None;
-                        a.scr = a.scr.saturating_sub(3)
+                        a.scr.set(a.scr.get().saturating_sub(3))
                     }
                     _ => {}
                 },
@@ -5090,10 +5251,10 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
             let (yt, n, _, _) = a.cg.get();
             let y = a.my.1;
             let out = y < yt || (n > 0 && (y - yt) as usize >= n);
-            if y < yt && a.scr < a.smax.get() {
-                a.scr += 1;
-            } else if out && y >= yt && a.scr > 0 {
-                a.scr -= 1;
+            if y < yt && a.scr.get() < a.smax.get() {
+                a.scr.update(|n| n + 1);
+            } else if out && y >= yt && a.scr.get() > 0 {
+                a.scr.update(|n| n - 1);
             }
             if out {
                 let h = a.cclamp(a.my.0, a.my.1);
@@ -5112,9 +5273,10 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         for _ in 0..due.saturating_sub(done).min(10) {
             a.step();
         }
+        a.complaints();
         done = due;
         if std::env::var("NONAME_MOCK").is_err() {
-            let sid = a.session_id();
+            let sid = a.resume_args();
             if let Ok(mut s) = SID.lock()
                 && *s != sid
             {
@@ -5129,7 +5291,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
     Ok(if std::env::var("NONAME_MOCK").is_ok() {
         String::new()
     } else {
-        a.session_id()
+        a.resume_args()
     })
 }
 
@@ -5160,7 +5322,8 @@ fn burst(
             }
         }
     }
-    if n >= 3 {
+    let typed_line = s.find('\n') == Some(s.len() - 1);
+    if n >= 3 && !typed_line {
         nx.extend(end);
         return Ok(Event::Paste(s));
     }
@@ -5190,21 +5353,69 @@ fn pkey(e: &Event) -> Option<Option<char>> {
 /// Session id for the exit message, also when noname is ended by a signal.
 static SID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// The line that says how to resume with `args`, such as `-r ID`. A Claude session is named as one
+/// when another engine is the saved default `pick`, which would otherwise get its id.
+fn resume_line(args: &str, pick: Option<String>) -> String {
+    let other = pick.is_some_and(|k| !k.starts_with("claude\t"));
+    // another engine's id already carries its name
+    let args = match args.strip_prefix("-r ") {
+        Some(id) if other && !id.contains(':') => format!("-r claude:{id}"),
+        _ => args.to_string(),
+    };
+    format!("resume this session:  noname {args}")
+}
+
+/// Set while another program has the terminal: it may leave its own modes on.
+static HANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when a signal ends noname, so the main loop does not take the terminal back.
+static DYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns off what a program that ran in the terminal turned on, when noname ends before it could.
+fn take_back() {
+    if let Err(e) = disable_raw_mode() {
+        warn(format_args!("noname: could not leave raw mode: {e}"));
+    }
+    // focus reports and keyboard flags, as tty::relay turns them off after Claude Code
+    if let Err(e) = execute!(
+        io::stdout(),
+        ratatui::crossterm::style::Print("\x1b[?1004l\x1b[<u"),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        ratatui::crossterm::event::DisableBracketedPaste,
+        ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        ratatui::crossterm::cursor::Show
+    ) {
+        warn(format_args!("noname: could not reset the terminal: {e}"));
+    }
+}
+
 /// Signal handler (ctrl+c as a real SIGINT, SIGTERM, terminal closed): restore the
 /// terminal first, otherwise mouse tracking stays on and the shell fills with mouse codes.
 fn bye() {
+    DYING.store(true, std::sync::atomic::Ordering::SeqCst);
     // the children go first and on their own thread: giving back a terminal that was just closed
     // can block in the write, and the two second exit timer would end noname before they are killed
-    let k = std::thread::spawn(live::killall);
+    let k = std::thread::spawn(|| {
+        claude::killall();
+        sys::rmtmp(&std::env::temp_dir());
+    });
     // hold stdout until the process exits, so the drawing loop cannot paint over the shell
     let o = io::stdout();
     let _g = o.lock();
     restore_logged();
+    if HANDED.load(std::sync::atomic::Ordering::SeqCst) {
+        take_back();
+    }
     sys::opacity_back();
     if let Ok(s) = SID.lock()
         && !s.is_empty()
     {
-        let _ = writeln!(io::stdout(), "resume this session:  noname -r {s}");
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            resume_line(&s, engine::reg::default_pick())
+        );
     }
     if k.join().is_err() {
         warn(format_args!("noname: stopping the engines panicked"));
@@ -5305,6 +5516,10 @@ fn tidy(ls: Vec<String>) -> String {
 }
 
 fn copy(t: &str) -> bool {
+    // lint-allow(cfg-test-in-production): the skipped part is only the write to the real terminal and clipboard, which a test run must never do; callers handle both results
+    if cfg!(test) {
+        return false;
+    }
     let t = t.replace(PSEN, "");
     let _ = write!(io::stdout(), "\x1b]52;c;{}\x07", img::b64(t.as_bytes()));
     // lint-allow(drop-call-result): the OSC 52 copy is best effort and setclip below reports whether the copy worked
@@ -5325,6 +5540,8 @@ pub enum Setting {
     Updates,
     /// Color theme, opens the theme picker.
     Theme,
+    /// Engine and model at start, opens the model picker.
+    DefaultEngine,
     /// Permission mode at start, opens its picker.
     DefaultPermission,
     /// Effort level at start.
@@ -5361,6 +5578,7 @@ impl Setting {
         match self {
             Setting::Updates => "updates",
             Setting::Theme => "theme",
+            Setting::DefaultEngine => "default engine",
             Setting::DefaultPermission => "default permission",
             Setting::DefaultEffort => "default effort",
             Setting::Background => "background",
@@ -5379,10 +5597,23 @@ impl Setting {
     }
 }
 
-/// The rows of the `/noname` settings menu, top to bottom. The menu selection is an index into this list.
-pub const SETTINGS: [Setting; 23] = [
+fn shown_settings(free_tokens: bool, claude_tokens: bool) -> Vec<Setting> {
+    SETTINGS
+        .iter()
+        .copied()
+        .filter(|r| match r {
+            Setting::FreeTokens => free_tokens,
+            Setting::ClaudeTokens => claude_tokens,
+            _ => true,
+        })
+        .collect()
+}
+
+/// All rows of the `/noname` settings menu, top to bottom; [`App::settings`] leaves out the ones that do not apply.
+pub const SETTINGS: [Setting; 24] = [
     Setting::Updates,
     Setting::Theme,
+    Setting::DefaultEngine,
     Setting::DefaultPermission,
     Setting::DefaultEffort,
     Setting::Background,
@@ -5535,44 +5766,98 @@ pub fn setlay(i: usize, v: usize) {
     wcfg(&f, body);
 }
 
-/// Reads a text file; `None` when it is missing (the normal case) and, after a message on stderr, when it cannot be read.
-fn readopt(p: impl AsRef<std::path::Path>) -> Option<String> {
+/// Reads a text file; `None` when it is missing (the normal case) and, after a report, when it cannot be read.
+pub(crate) fn readopt(p: impl AsRef<std::path::Path>) -> Option<String> {
     let p = p.as_ref();
     match std::fs::read_to_string(p) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
-            eprintln!("noname: cannot read {}: {e}", p.display());
+            report(format!(
+                "a file could not be read: {}  ·  check {}",
+                sys::why(&e),
+                shown_path(&p.to_string_lossy())
+            ));
             None
         }
     }
 }
 
-/// Removes a file; a file that is already gone is fine, any other failure is reported on stderr.
-fn rmfile(p: impl AsRef<std::path::Path>) {
+/// Removes a file; a file that is already gone is fine, any other failure is reported.
+pub(crate) fn rmfile(p: impl AsRef<std::path::Path>) {
     let p = p.as_ref();
     if let Err(e) = std::fs::remove_file(p)
         && e.kind() != io::ErrorKind::NotFound
     {
-        eprintln!("noname: cannot remove {}: {e}", p.display());
+        report(format!(
+            "a file could not be removed: {}  ·  delete {} by hand",
+            sys::why(&e),
+            shown_path(&p.to_string_lossy())
+        ));
     }
 }
 
-static CFGERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Errors that wait for the window to show them. An `eprintln!` would write into the picture.
+static ERRS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-fn wcfg(f: &str, b: impl AsRef<[u8]>) {
-    let r = match std::path::Path::new(f).parent() {
-        Some(d) => std::fs::create_dir_all(d).and_then(|()| sys::save(f, b)),
+pub(crate) fn errs() -> std::sync::MutexGuard<'static, Vec<String>> {
+    ERRS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Held by the tests that look into the queue, so none takes away what another one put there.
+#[cfg(test)]
+pub(crate) static ERRS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `act` until it says that it found its report: the window of any other test may take one out
+/// of the queue first, and then the next try puts it there again.
+#[cfg(test)]
+pub(crate) fn heard(mut act: impl FnMut() -> bool) -> bool {
+    (0..100).any(|_| act())
+}
+
+/// Keeps `m` for the chat; without a window it also goes to stderr.
+pub(crate) fn report(m: String) {
+    let mut v = errs();
+    if !v.contains(&m) {
+        if !TERM_ON.load(std::sync::atomic::Ordering::SeqCst) {
+            warn(format_args!("noname: {m}"));
+        }
+        v.push(m);
+    }
+}
+
+/// `p` as the user writes it: the home folder as `~`.
+pub(crate) fn shown_path(p: &str) -> String {
+    sys::tilde(p, &sys::home()).unwrap_or_else(|| p.to_string())
+}
+
+pub(crate) fn strip_note(v: &str) -> &str {
+    let v = v.trim();
+    v.char_indices()
+        .find(|&(i, c)| c == '#' && v[..i].ends_with(char::is_whitespace))
+        .map_or(v, |(i, _)| v[..i].trim_end())
+}
+
+/// Writes the setting file `f`, or says why that did not work.
+pub(crate) fn scfg(f: &str, b: impl AsRef<[u8]>) -> Result<(), String> {
+    match std::path::Path::new(f).parent() {
+        Some(d) => sys::private_dir(d).and_then(|()| sys::save(f, b)),
         None => sys::save(f, b),
-    };
-    if let Err(e) = r {
-        let mut g = CFGERR.lock().unwrap_or_else(|p| p.into_inner());
-        *g = Some(format!("setting not saved ({f}): {e}"));
     }
+    .map_err(|e| {
+        format!(
+            "setting not saved: {}  ·  check that you may write {}",
+            sys::why(&e),
+            shown_path(f)
+        )
+    })
 }
 
-fn cfgerr() -> Option<String> {
-    CFGERR.lock().unwrap_or_else(|p| p.into_inner()).take()
+/// `scfg` for callers that go on either way: the failure is reported.
+pub(crate) fn wcfg(f: &str, b: impl AsRef<[u8]>) {
+    if let Err(m) = scfg(f, b) {
+        report(m);
+    }
 }
 
 /// Path of the file that stores the default permission mode.
@@ -5589,6 +5874,26 @@ pub fn modeidx(s: &str) -> Option<usize> {
         "auto" => Some(3),
         "bypass" | "bypasspermissions" | "yolo" => Some(4),
         _ => None,
+    }
+}
+
+/// Whether `s` starts with a file path rather than a slash command.
+/// Command names never contain `/` or `.` (`plugin:skill` and `-` are fine).
+pub(crate) fn is_path(s: &str) -> bool {
+    s.starts_with('/')
+        && s[1..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.contains(['/', '.', '~']))
+}
+
+impl App {
+    /// Whether `r` (the text after the leading `/`) starts with a top-level path such as `/tmp` that
+    /// exists and names no command, so `/tmp what's in here` goes out as a message.
+    fn top_path(&self, r: &str) -> bool {
+        r.split_whitespace().next().is_some_and(|w| {
+            !self.cmds().iter().any(|c| c.0 == w) && std::path::Path::new("/").join(w).exists()
+        })
     }
 }
 
@@ -5641,6 +5946,22 @@ pub fn bgfile() -> String {
     sys::cfgfile("background")
 }
 
+/// Whether `e` is a plain environment name (letters, digits, `-`, `_`) that cannot walk out of the envs folder.
+fn plain_name(e: &str) -> bool {
+    !e.is_empty()
+        && e.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The largest image file, in bytes, that is read from a pasted path.
+const MAXIMG: u64 = 64 << 20;
+
+/// The most pasted text, in bytes, kept for one message.
+const MAXPASTE: usize = 32 << 20;
+
+/// What a `[pasted #N]` token of the history stands for once its block made room for newer ones.
+const PGONE: &str = "[pasted text no longer kept]";
+
 fn ttl(a: &App) -> String {
     let d = match (a.proj.is_empty(), a.stitle.is_empty()) {
         (true, true) => a.cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string(),
@@ -5657,10 +5978,17 @@ fn ttl(a: &App) -> String {
     } else {
         ""
     };
+    let d = text::untitled(&d);
     match ENV.get() {
         Some(e) => format!("{st}noname {e} · {d}"),
         None => format!("{st}noname · {d}"),
     }
+}
+
+/// The folder of the environment this window runs in, if any.
+fn env_dir() -> Option<std::path::PathBuf> {
+    ENV.get()
+        .map(|e| std::path::PathBuf::from(sys::cfgfile(&format!("envs/{e}"))))
 }
 
 /// The environment this window runs in (`--env NAME` or `NONAME_ENV`), shown in the title.
@@ -5697,37 +6025,112 @@ fn take_env(
     Ok((env, out))
 }
 
-/// The environment to start in: the asked one, else `fallback` (NONAME_ENV).
-/// The code view never uses one, and other engines ignore NONAME_ENV.
-///
-/// # Errors
-///
-/// Returns an error when an environment is asked for with an engine other than claude.
-fn pick_env(
-    asked: Option<String>,
-    fallback: Option<String>,
-    solo: bool,
-    other: bool,
-) -> io::Result<Option<String>> {
-    if solo {
-        return Ok(None);
-    }
-    if other {
-        return match asked {
-            Some(e) => Err(io::Error::other(format!(
-                "environment {e}: environments need the claude engine"
-            ))),
-            None => Ok(None),
-        };
-    }
-    Ok(asked.or(fallback.filter(|x| !x.is_empty())))
+/// The engine flag of an older noname that `args` still carries, if any.
+fn gone_flag(args: &[String]) -> Option<String> {
+    args.iter()
+        .map(|x| x.split_once('=').map_or(x.as_str(), |(f, _)| f))
+        .find(|x| {
+            matches!(
+                *x,
+                "--native" | "--codex" | "--opencode" | "--agy" | "--antigravity" | "--acp"
+            )
+        })
+        .map(String::from)
 }
 
-fn editor(s: &str) -> Option<String> {
+/// What to tell a user whose `NONAME_ENGINE` still names an engine, which older versions started on.
+fn gone_env(v: Option<&str>) -> Option<String> {
+    v.filter(|v| matches!(*v, "codex" | "opencode" | "agy" | "antigravity"))
+        .map(|v| {
+            format!("NONAME_ENGINE={v} has no effect anymore  ·  pick the engine with /model, or set one under /noname -> default engine")
+        })
+}
+
+/// `args` without noname's own flags, which the engine CLIs would not understand.
+fn strip_engine_flags(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|x| !matches!(x.as_str(), "--codemode" | "--code-mode"))
+        .collect()
+}
+
+/// Adds the saved default model `emodel` to `args`, unless they already name a model. The other
+/// engines only know `--model NAME`, so `--model=NAME` is split for them.
+fn saved_model(args: &mut Vec<String>, emodel: String, claude: bool) {
+    if !claude {
+        *args = std::mem::take(args)
+            .into_iter()
+            .flat_map(|x| match x.strip_prefix("--model=") {
+                Some(m) => vec!["--model".to_string(), m.to_string()],
+                None => vec![x],
+            })
+            .collect();
+    }
+    let (flag, names): (_, &[&str]) = if claude {
+        ("--model", &["--model"])
+    } else {
+        ("-m", &["-m", "--model"])
+    };
+    if !emodel.is_empty() && claude::fval(args, names).is_none() {
+        args.extend([flag.to_string(), emodel]);
+    }
+}
+
+/// Splits a `-r` value that names its engine, as `codex:ID` or `acp:gemini:ID`.
+fn resumed_engine(v: &str) -> Option<(String, String)> {
+    let (e, id) = v.rsplit_once(':')?;
+    let known = e == "native"
+        || e == "claude"
+        || engine::reg::CLIS.contains(&e)
+        || e.strip_prefix("acp:")
+            .is_some_and(|n| engine::reg::acp_cmd(n).is_some())
+        || engine::reg::get(e).is_some();
+    (known && !id.is_empty()).then(|| (e.to_string(), id.to_string()))
+}
+
+/// The engine this run starts with, and the model to start it on: the one a `-r ENGINE:ID`
+/// resumes, else the saved default. `None` means Claude. The `-r` value loses its engine part,
+/// which only noname understands.
+fn engine_pick(args: &mut [String]) -> (Option<String>, String) {
+    let at = args
+        .iter()
+        .position(|x| x == "-r" || x == "--resume")
+        .map(|i| i + 1)
+        .filter(|i| *i < args.len());
+    if let Some(i) = at
+        && let Some((e, id)) = resumed_engine(&args[i])
+    {
+        args[i] = id;
+        return (
+            Some(engine::reg::canon(&e)).filter(|e| e != "claude"),
+            String::new(),
+        );
+    }
+    let Some(k) = engine::reg::default_pick() else {
+        return (None, String::new());
+    };
+    let (e, m) = k.split_once('\t').unwrap_or((k.as_str(), ""));
+    (
+        Some(engine::reg::canon(e)).filter(|e| e != "claude"),
+        m.to_string(),
+    )
+}
+
+/// The environment to start in: the asked one, else `fallback` (NONAME_ENV).
+/// The code view never uses one.
+fn pick_env(asked: Option<String>, fallback: Option<String>, solo: bool) -> Option<String> {
+    if solo {
+        return None;
+    }
+    asked.or(fallback.filter(|x| !x.is_empty()))
+}
+
+/// Opens the text `s` in the user's editor and returns it as it was saved there.
+fn editor(s: &str) -> Result<String, String> {
     let f = sys::tmp_write(
         &format!("noname-prompt-{}.md", std::process::id()),
         s.as_bytes(),
-    )?;
+    )
+    .ok_or("your editor did not open: no file could be made in the temporary folder  ·  check that the disk is not full")?;
     let ed = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| {
@@ -5739,24 +6142,76 @@ fn editor(s: &str) -> Option<String> {
                 "vi".into()
             }
         });
+    let p = ed.split_whitespace().next().unwrap_or("vi");
+    let r = handoff(|| editor_cmd(&ed, &f).status());
+    edited(p, &f, s, r)
+}
+
+/// The command that edits `f` with `ed`, a program and its arguments. The program is looked up as
+/// `which` does, so `code --wait` finds `code.cmd` on Windows.
+fn editor_cmd(ed: &str, f: &std::path::Path) -> std::process::Command {
     let mut v = ed.split_whitespace();
-    let ok = handoff(|| {
-        std::process::Command::new(v.next().unwrap_or("vi"))
-            .args(v)
-            .arg(&f)
-            .status()
-            .is_ok_and(|x| x.success())
-    });
-    let r = if ok { readopt(&f) } else { None };
-    rmfile(&f);
-    r
+    let mut c = std::process::Command::new(sys::bin(v.next().unwrap_or("vi")));
+    c.args(v).arg(f);
+    c
+}
+
+/// The text in `f` after the editor `p` ended with `r`. When that went wrong and the text is no longer
+/// the old one, it stays in a file.
+fn edited(
+    p: &str,
+    f: &std::path::Path,
+    old: &str,
+    r: io::Result<std::process::ExitStatus>,
+) -> Result<String, String> {
+    let bad = match r {
+        Ok(x) if x.success() => None,
+        Ok(x) => Some(format!("your editor {p} ended with an error ({x})")),
+        Err(e) => Some(format!(
+            "your editor {p} did not start: {}  ·  set VISUAL or EDITOR to one you have",
+            sys::why(&e)
+        )),
+    };
+    let now = std::fs::read_to_string(f);
+    let bad = match (bad, now) {
+        (None, Ok(t)) => {
+            rmfile(f);
+            return Ok(t);
+        }
+        (Some(m), Ok(t)) if t == old => {
+            rmfile(f);
+            return Err(format!("{m}  ·  the input is as it was"));
+        }
+        (Some(m), _) => m,
+        (None, Err(e)) => format!(
+            "the text of your editor could not be read: {}",
+            sys::why(&e)
+        ),
+    };
+    if !f.exists() {
+        return Err(format!("{bad}  ·  the input is as it was"));
+    }
+    // the next edit starts with a new file of this name
+    let kept = f.with_file_name(format!("noname-kept-{}.md", cm::uuid()));
+    let at = if std::fs::rename(f, &kept).is_ok() {
+        kept.as_path()
+    } else {
+        f
+    };
+    Err(format!("{bad}  ·  what you wrote is in {}", at.display()))
 }
 
 /// Gives the terminal to `f` (an editor or interactive Claude Code) and takes it back afterwards.
 fn handoff<R>(f: impl FnOnce() -> R) -> R {
     sys::hold_int(/* on = */ true);
     restore_logged();
+    HANDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let r = f();
+    // the signal handler killed the program and gives the terminal back; it ends the process
+    while DYING.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::park();
+    }
+    HANDED.store(false, std::sync::atomic::Ordering::SeqCst);
     // a Ctrl+C pressed in the child belongs to the child, not to noname
     let _ = sys::ctrlc();
     let _ = enable_raw_mode();
@@ -5778,6 +6233,9 @@ fn handoff<R>(f: impl FnOnce() -> R) -> R {
 /// Ticks (~33 ms) in which a second Ctrl+C exits: as long as the "press again" toast shows.
 const CC_WIN: u64 = 60;
 
+/// Ticks in which quitting again drops unsaved changes in the editor.
+const QUIT_WIN: u64 = 300;
+
 const QGRACE: u64 = 15;
 
 impl App {
@@ -5797,7 +6255,7 @@ impl App {
                     "phone  on: what you say on the phone lands here  ·  /phone off to stop",
                 );
             }
-            Err(e) => self.toast(format!("phone  {e}")),
+            Err(e) => self.fail(format!("/phone did not start: {e}")),
         }
     }
 
@@ -5825,6 +6283,32 @@ impl App {
             }
         }
     }
+}
+
+/// The text of a reply. A reply the engine gave up is empty and does not count.
+fn said(b: &B) -> Option<&str> {
+    match b {
+        B::T(x) if !x.trim().is_empty() => Some(x),
+        _ => None,
+    }
+}
+
+/// The user messages and replies in `bs` as a plain transcript, at most the last 40,000
+/// characters, for an engine that starts a new session after a rewind.
+fn kept_text(bs: &[B]) -> String {
+    let mut t = String::new();
+    for b in bs {
+        match b {
+            B::U(x, _) => t.push_str(&format!("User: {x}\n\n")),
+            B::T(x) if !x.trim().is_empty() => t.push_str(&format!("Assistant: {x}\n\n")),
+            _ => {}
+        }
+    }
+    let n = t.chars().count();
+    if n > 40_000 {
+        t = t.chars().skip(n - 40_000).collect();
+    }
+    t.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -5886,10 +6370,37 @@ mod five_fix_tests {
     }
 
     #[test]
+    fn stats_tab_loads_without_blocking_the_panel() {
+        let mut a = App::new();
+        a.pk = Some(Pk {
+            kind: 5,
+            pages: vec![vec![]; usage::TABS.len()],
+            ..Default::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.sts = Some(rx);
+        a.spages();
+        let p3 = |a: &App| {
+            a.pk.as_ref()
+                .map(|p| p.pages[3].clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(p3(&a), [('m', "loading…".to_string())]);
+        tx.send(serde_json::json!({})).unwrap();
+        a.step();
+        assert!(a.sts.is_none());
+        assert_eq!(
+            a.pk.as_ref().map(|p| p.st.clone()),
+            Some(serde_json::json!({}))
+        );
+        assert_ne!(p3(&a), [('m', "loading…".to_string())]);
+    }
+
+    #[test]
     fn slashes_in_strings_are_not_comments() {
-        assert_eq!(cmt_at(r#"let u = "https://x.com"; // c"#), Some(25));
-        assert_eq!(cmt_at(r#"let u = "a\"//b";"#), None);
-        assert_eq!(cmt_at("x // y"), Some(2));
+        assert_eq!(md::cmt_at(r#"let u = "https://x.com"; // c"#), Some(25));
+        assert_eq!(md::cmt_at(r#"let u = "a\"//b";"#), None);
+        assert_eq!(md::cmt_at("x // y"), Some(2));
     }
 }
 
@@ -5899,6 +6410,62 @@ mod ctrlc_tests {
 
     fn cc(a: &mut App) {
         a.key(KeyEvent::new(KeyCode::Char('c'), Km::CONTROL));
+    }
+
+    /// An editor with unsaved text in the file `a.txt` of `s`.
+    fn unsaved(s: &crate::scratch::Scratch) -> code::Code {
+        std::fs::write(s.join("a.txt"), "one\n").expect("scratch is writable");
+        let mut c = code::Code::new(s.path(), /* solo = */ false);
+        c.open(&s.join("a.txt"));
+        c.paste("edit ");
+        assert!(c.dirty());
+        c
+    }
+
+    #[test]
+    fn unsaved_editor_text_holds_back_every_way_to_quit() {
+        let s = crate::scratch::Scratch::new("quit");
+        for ways in [
+            ["ctrl+c", "ctrl+c"],
+            ["ctrl+d", "ctrl+d"],
+            ["/exit", "/quit"],
+        ] {
+            let mut a = App::with_engine(engine::by_name("codex", vec![]).unwrap()).unwrap();
+            a.code = Some(unsaved(&s));
+            a.t = 100;
+            if ways[0] == "ctrl+c" {
+                cc(&mut a);
+            }
+            for (i, w) in ways.iter().enumerate() {
+                match *w {
+                    "ctrl+c" => cc(&mut a),
+                    "ctrl+d" => a.key(KeyEvent::new(KeyCode::Char('d'), Km::CONTROL)),
+                    w => {
+                        a.inp = w.into();
+                        a.submit();
+                    }
+                }
+                assert_eq!(a.quit, i == 1, "{w}");
+                a.t += 20;
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_session_keeps_the_window() {
+        let s = crate::scratch::Scratch::new("adopt");
+        let mut a = App::new();
+        (a.t, a.inp, a.hist, a.pst) = (9, "draft".into(), vec!["old".into()], vec!["p".into()]);
+        a.imgs = vec![("image/png", vec![1])];
+        a.code = Some(unsaved(&s));
+        a.busy = true;
+        let mut n = App::new();
+        n.bs.clear();
+        a.adopt(n);
+        assert!(a.bs.is_empty() && !a.busy);
+        assert_eq!((a.t, a.inp.as_str(), a.hist.len()), (9, "draft", 1));
+        assert_eq!((a.pst.len(), a.imgs.len()), (1, 1));
+        assert!(a.code.is_some_and(|c| c.dirty()));
     }
 
     #[test]
@@ -5963,6 +6530,17 @@ mod settings_tests {
     use super::*;
 
     #[test]
+    fn left_steps_the_updates_row_and_the_env_variable_keeps_the_saved_choice() {
+        let mut a = App::new();
+        a.nback(Setting::Updates);
+        assert!(a.toast.take().is_some_and(|t| t.0.starts_with("updates")));
+        a.stepupd(/* up = */ true, /* held = */ true);
+        assert!(a.toast.is_some_and(|t| t.0.contains("NONAME_NO_UPDATE")));
+        assert_eq!(upd::Track::Stable.prev(), upd::Track::Off);
+        assert_eq!(upd::Track::Nightly.prev(), upd::Track::Stable);
+    }
+
+    #[test]
     fn menu_rows_keep_their_order_and_labels() {
         let l: Vec<&str> = SETTINGS.iter().map(|r| r.label()).collect();
         assert_eq!(
@@ -5970,6 +6548,7 @@ mod settings_tests {
             [
                 "updates",
                 "theme",
+                "default engine",
                 "default permission",
                 "default effort",
                 "background",
@@ -5993,13 +6572,18 @@ mod settings_tests {
                 "check for updates",
             ]
         );
-        assert_eq!(App::new().nrows().len(), SETTINGS.len());
+        assert_eq!(App::new().nrows().len(), App::new().settings().len());
+        assert_eq!(shown_settings(true, true).len(), SETTINGS.len());
+        let few = shown_settings(false, false);
+        assert_eq!(few.len(), SETTINGS.len() - 2);
+        assert!(!few.contains(&Setting::FreeTokens) && !few.contains(&Setting::ClaudeTokens));
     }
 
     #[test]
     fn enter_runs_the_selected_row() {
         let mut a = App::new();
-        let i = SETTINGS
+        let i = a
+            .settings()
             .iter()
             .position(|&r| r == Setting::MoveFolder)
             .unwrap();
@@ -6012,9 +6596,10 @@ mod settings_tests {
     #[test]
     fn selection_stays_inside_the_menu() {
         let mut a = App::new();
-        a.ns = Some(SETTINGS.len() - 1);
+        let last = a.settings().len() - 1;
+        a.ns = Some(last);
         a.key(Ke::new(K::Down, M::NONE));
-        assert_eq!(a.ns, Some(SETTINGS.len() - 1));
+        assert_eq!(a.ns, Some(last));
         a.ns = Some(0);
         a.key(Ke::new(K::Up, M::NONE));
         assert_eq!(a.ns, Some(0));
@@ -6082,10 +6667,11 @@ fn restore() -> io::Result<()> {
 fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
     if let Some((x, n)) = s.split_once('+') {
         setup(v, a, x);
-        for _ in 0..n
-            .parse::<u32>()
-            .expect("the step count after + is a number")
-        {
+        let k = n.parse::<u32>().unwrap_or_else(|e| {
+            eprintln!("noname: bad step count {n:?}: {e}");
+            0
+        });
+        for _ in 0..k {
             a.step()
         }
         return;
@@ -6203,7 +6789,7 @@ fn setup<T: V>(v: &mut T, a: &mut App, s: &str) {
         }
         "find" => {
             a.bs.push(B::T("docs are at https://docs.rs/ratatui/latest/ratatui/ and (see https://example.com/a?b=1).".into()));
-            a.fs = Some(("frame".into(), 1));
+            a.fs = Some(("frame".into(), (0, 0)));
         }
         "links" => {
             a.bs.push(B::T("Hier die Schienen, siehe [StarTech Rack-Schienen fuer 19 Zoll Serverschraenke](https://www.digitec.ch/de/s1/product/startech-2he-16688428):\n\n| Modell | Preis |\n|---|---|\n| [StarTech Server Rack Rails (UNIRAILS1UB)](https://www.digitec.ch/de/s1/product/startech-com-server-rack-rails-serverschrank-zubehoer-14569487) | 30 |\n| https://www.digitec.ch/de/s1/product/startech-com-2he-tiefenvestellbare-4830cm-19-server-rack-schienen | 40 |".into()));
@@ -6683,82 +7269,130 @@ mod key_tests {
 }
 
 #[cfg(test)]
-mod md_tests {
-    use super::*;
-
-    fn mdt() -> Md {
-        let s = Style::default();
-        Md {
-            t: s,
-            b: s,
-            c: s,
-            fe: s,
-            kw: s,
-            st: s,
-            cm: s,
-            nu: s,
-            bul: "- ",
-            bs: s,
-            fpre: "  | ",
-            fps: s,
-        }
-    }
-
-    fn text(l: &Line) -> String {
-        l.spans.iter().map(|x| x.content.as_ref()).collect()
-    }
-
-    #[test]
-    fn long_code_lines_wrap() {
-        let s = "```\n    gamescope -W 3440 -H 1440 -w 1920 -h 1080 -r 175 -f -S stretch --force-grab-cursor -- %command%\n```";
-        let ls = md(s, 40, &mdt());
-        assert!(ls.len() > 1);
-        for l in &ls {
-            assert!(text(l).width() <= 40, "too wide: {:?}", text(l));
-            assert!(text(l).starts_with("  |     "));
-        }
-        let joined: Vec<String> = ls
-            .iter()
-            .map(|l| text(l).trim_start_matches("  | ").trim().to_string())
-            .collect();
-        assert_eq!(
-            joined.join(" "),
-            "gamescope -W 3440 -H 1440 -w 1920 -h 1080 -r 175 -f -S stretch --force-grab-cursor -- %command%"
-        );
-    }
-
-    #[test]
-    fn touching_segments_wrap_as_one_word() {
-        let s = Style::default();
-        let segs = vec![
-            ("ab ".to_string(), s),
-            ("https".to_string(), s),
-            ("://".to_string(), s),
-            ("x.io/abc".to_string(), s),
-        ];
-        let t: Vec<String> = wsegs(&segs, 12)
-            .iter()
-            .map(|l| l.iter().map(|x| x.content.as_ref()).collect())
-            .collect();
-        assert_eq!(t, ["ab", "https://x.io", "/abc"]);
-        // first line wider than the rest
-        let t: Vec<String> = wsegs2(&[("aaaa bbbb cccc".to_string(), s)], 9, 4)
-            .iter()
-            .map(|l| l.iter().map(|x| x.content.as_ref()).collect())
-            .collect();
-        assert_eq!(t, ["aaaa bbbb", "cccc"]);
-    }
-
-    #[test]
-    fn short_code_lines_stay_whole() {
-        let ls = md("```\n  let x = 1;\n\n```", 80, &mdt());
-        assert_eq!(text(&ls[0]), "  |   let x = 1;");
-    }
-}
-
-#[cfg(test)]
 mod fix_tests {
     use super::*;
+
+    #[test]
+    fn the_move_folder_can_be_set_on_another_engine() {
+        let mut a = App::with_engine(engine::by_name("codex", vec![]).unwrap()).unwrap();
+        // without a folder nothing is saved, so other tests keep their setting
+        a.cmd("clear-folder");
+        assert!(matches!(a.bs.last(), Some(B::Err(m)) if m.starts_with("move folder not changed")));
+        assert!(a.cmds().iter().any(|c| c.0 == "clear-folder"));
+    }
+
+    #[test]
+    fn the_resume_line_names_claude_when_another_engine_is_the_default() {
+        let line = |args, pick: Option<&str>| {
+            let mut a: Vec<String> = resume_line(args, pick.map(String::from))
+                .split_whitespace()
+                .skip(4)
+                .map(String::from)
+                .collect();
+            let shown = a.join(" ");
+            (shown, engine_pick(&mut a).0)
+        };
+        let codex = Some("codex\t");
+        assert_eq!(line("-r abc", codex), ("-r claude:abc".into(), None));
+        assert_eq!(line("-r abc", None).0, "-r abc");
+        assert_eq!(line("-r abc", Some("claude\topus")).0, "-r abc");
+        assert_eq!(line("-r codex:abc", codex).0, "-r codex:abc");
+    }
+
+    #[test]
+    fn only_the_first_message_names_the_project_and_off_stays_off() {
+        // the current folder names no project here, the messages do
+        std::fs::create_dir_all(sys::cfgdir()).unwrap();
+        let (name, _) = proj::learn("Quince");
+        let mut a = App::new();
+        a.bs.clear();
+        let mut say = |s: &str| {
+            a.busy = false;
+            a.inp = s.into();
+            a.submit();
+            std::mem::take(&mut a.proj)
+        };
+        assert_eq!(say("hello there"), "");
+        assert_eq!(say("now about Quince"), "");
+        let mut a = App::new();
+        a.bs.clear();
+        a.inp = "/project off".into();
+        a.submit();
+        a.inp = "about Quince".into();
+        a.submit();
+        assert_eq!(a.proj, "");
+        let mut a = App::new();
+        a.bs.clear();
+        a.inp = "about Quince".into();
+        a.submit();
+        assert_eq!(a.proj, name);
+    }
+
+    #[test]
+    fn noname_code_roots_a_file_outside_the_folder_at_its_own() {
+        let s = crate::scratch::Scratch::new("solo");
+        std::fs::create_dir_all(s.join("cwd/sub")).unwrap();
+        std::fs::create_dir_all(s.join("other")).unwrap();
+        std::fs::write(s.join("other/x.rs"), "fn x() {}\n").unwrap();
+        std::fs::write(s.join("cwd/a.rs"), "fn a() {}\n").unwrap();
+        let cwd = s.join("cwd").canonicalize().unwrap();
+        let (_, root, file) = solo_at(&cwd, Some("../other/x.rs"));
+        assert_eq!(
+            root.canonicalize().unwrap(),
+            s.join("other").canonicalize().unwrap()
+        );
+        assert!(file.is_some_and(|f| f.ends_with("x.rs")));
+        let (_, root, file) = solo_at(&cwd, Some("sub/../a.rs"));
+        assert_eq!(root, cwd);
+        assert!(file.is_some_and(|f| f.ends_with("a.rs")));
+    }
+
+    #[test]
+    fn a_continued_engine_chat_gets_its_project_back() {
+        let codex = |args: &[&str]| {
+            let args = args.iter().map(|x| x.to_string()).collect();
+            App::with_engine(engine::by_name("codex", args).unwrap()).unwrap()
+        };
+        let go = |a: &mut App, id: &str| {
+            a.feed(serde_json::json!({"type": "thread.started", "thread_id": id}));
+        };
+        let mut a = codex(&[]);
+        a.setproj("cont-saved");
+        go(&mut a, "cont-thread");
+        // the first message of the continued chat finds no project, or another one by the folder
+        for found in ["", "cont-folder"] {
+            let mut a = codex(&["-c"]);
+            a.proj = found.to_string();
+            go(&mut a, "cont-thread");
+            assert_eq!(a.proj, "cont-saved", "found {found:?}");
+            assert_eq!(
+                proj::of_session("cont-thread").as_deref(),
+                Some("cont-saved")
+            );
+        }
+        // one the user set by hand counts more than the saved one
+        let mut a = codex(&["-c"]);
+        a.projcmd("conthand");
+        let name = a.proj.clone();
+        go(&mut a, "cont-thread");
+        assert_eq!(a.proj, name);
+        assert_eq!(proj::of_session("cont-thread"), Some(name));
+    }
+
+    #[test]
+    fn a_model_given_with_an_equals_sign_beats_the_saved_one() {
+        let run = |a: &[&str], claude| {
+            let mut a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+            saved_model(&mut a, "saved".into(), claude);
+            a.join(" ")
+        };
+        assert_eq!(run(&["--model=mine"], true), "--model=mine");
+        assert_eq!(run(&["--model", "mine"], true), "--model mine");
+        assert_eq!(run(&["-c"], true), "-c --model saved");
+        assert_eq!(run(&["--model=mine"], false), "--model mine");
+        assert_eq!(run(&["-m", "mine"], false), "-m mine");
+        assert_eq!(run(&[], false), "-m saved");
+    }
 
     #[test]
     fn true_colours_map_to_the_256_palette() {
@@ -6815,16 +7449,152 @@ mod fix_tests {
     }
 
     #[test]
-    fn env_is_picked_only_for_claude_chats() {
+    fn the_engine_flags_of_an_older_noname_are_named() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(gone_flag(&v(&["-m", "x"])), None);
+        assert_eq!(gone_flag(&v(&["--codex"])).as_deref(), Some("--codex"));
+        assert_eq!(gone_flag(&v(&["--acp=goose"])).as_deref(), Some("--acp"));
+    }
+
+    #[test]
+    fn the_engine_variable_of_an_older_noname_is_named() {
+        assert_eq!(gone_env(None), None);
+        assert_eq!(gone_env(Some("")), None);
+        assert_eq!(gone_env(Some("claude")), None);
+        assert!(gone_env(Some("codex")).is_some_and(|m| m.starts_with("NONAME_ENGINE=codex ")));
+    }
+
+    #[test]
+    fn an_environment_follows_the_code_mode_flag() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = strip_engine_flags(v(&["--codemode", "design", "-m", "x"]));
+        let (e, r) = take_env(a, |w| w == "design").expect("valid");
+        assert_eq!((e.as_deref(), r), (Some("design"), v(&["-m", "x"])));
+    }
+
+    #[test]
+    fn env_is_picked_for_every_chat_but_not_the_code_view() {
         let s = |x: &str| Some(x.to_string());
-        let p = |a, f, solo, other| pick_env(a, f, solo, other).expect("valid env");
-        assert_eq!(p(None, s("video"), false, false), s("video"));
-        assert_eq!(p(s("design"), s("video"), false, false), s("design"));
-        assert_eq!(p(None, s(""), false, false), None);
-        assert_eq!(p(s("design"), s("video"), true, false), None);
-        assert_eq!(p(None, s("video"), true, true), None);
-        assert_eq!(p(None, s("video"), false, true), None);
-        assert!(pick_env(s("design"), None, false, true).is_err());
+        assert_eq!(pick_env(None, s("video"), false), s("video"));
+        assert_eq!(pick_env(s("design"), s("video"), false), s("design"));
+        assert_eq!(pick_env(None, s(""), false), None);
+        assert_eq!(pick_env(s("design"), s("video"), true), None);
+    }
+
+    #[test]
+    fn the_same_error_again_shows_in_the_footer() {
+        let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let mut a = App::new();
+        a.fail("pasting did not work: x  ·  y");
+        a.toast = None;
+        errs().push("pasting did not work: x  ·  y".into());
+        a.complaints();
+        assert!(a.toast.is_none());
+        a.fail("pasting did not work: x  ·  y");
+        assert!(a.toast.is_some());
+    }
+
+    #[test]
+    fn an_error_shows_in_the_footer_when_the_chat_is_scrolled_up() {
+        let mut a = App::new();
+        a.smax.set(100);
+        a.scr.set(50);
+        a.fail("pasting did not work: x  ·  y");
+        assert!(a.toast.is_some());
+    }
+
+    #[test]
+    fn an_error_stays_in_the_chat_once_until_the_next_message() {
+        let mut a = App::new();
+        let n = |a: &App| a.bs.iter().filter(|b| matches!(b, B::Err(_))).count();
+        a.fail("x did not work");
+        a.fail("x did not work");
+        assert_eq!(n(&a), 1);
+        a.bs.push(B::U("again".into(), String::new()));
+        a.fail("x did not work");
+        assert_eq!(n(&a), 2);
+    }
+
+    #[test]
+    fn every_setting_that_was_not_saved_shows_up_with_its_reason() {
+        let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let d = scratch::Scratch::new("unsaved");
+        std::fs::write(d.join("file"), "x").unwrap();
+        assert!(heard(|| {
+            for f in ["file/one", "file/two"] {
+                wcfg(&d.join(f).to_string_lossy(), "on");
+            }
+            let mut a = App::new();
+            a.complaints();
+            ["one", "two"].iter().all(|f| {
+                a.bs.iter().any(|b| matches!(b, B::Err(m)
+                    if m.starts_with("setting not saved: ") && m.ends_with(f) && !m.contains("os error")))
+            })
+        }));
+    }
+
+    #[test]
+    fn a_report_another_window_took_is_made_again() {
+        let _g = ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let mut tries = 0;
+        assert!(heard(|| {
+            report("heard again".into());
+            tries += 1;
+            if tries == 1 {
+                App::new().complaints();
+            }
+            errs().iter().any(|m| m == "heard again")
+        }));
+        assert_eq!(tries, 2);
+        errs().retain(|m| m != "heard again");
+    }
+
+    #[test]
+    fn the_editor_starts_from_the_path_which_found() {
+        let sh = if cfg!(windows) { "cmd" } else { "sh" };
+        let c = editor_cmd(&format!("{sh} --wait"), std::path::Path::new("p.md"));
+        assert!(std::path::Path::new(c.get_program()).is_absolute());
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--wait", "p.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_was_written_in_a_failing_editor_is_kept() {
+        use std::os::unix::process::ExitStatusExt;
+        let d = scratch::Scratch::new("editor");
+        let f = d.join("p.md");
+        let end = |c: i32| Ok(std::process::ExitStatus::from_raw(c << 8));
+        std::fs::write(&f, "new").unwrap();
+        assert_eq!(edited("vi", &f, "old", end(0)), Ok("new".into()));
+        assert!(!f.exists());
+        std::fs::write(&f, "old").unwrap();
+        let m = edited("vi", &f, "old", end(1)).unwrap_err();
+        assert!(m.ends_with("the input is as it was") && !f.exists(), "{m}");
+        std::fs::write(&f, "old").unwrap();
+        let none = Err(io::ErrorKind::NotFound.into());
+        let m = edited("nosuch", &f, "old", none).unwrap_err();
+        assert!(
+            m.starts_with("your editor nosuch did not start: it does not exist"),
+            "{m}"
+        );
+        std::fs::write(&f, "new").unwrap();
+        let m = edited("vi", &f, "old", end(1)).unwrap_err();
+        let kept = m.rsplit("what you wrote is in ").next().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "new");
+        let m = edited("vi", &f, "old", end(0)).unwrap_err();
+        assert!(m.ends_with("the input is as it was"), "{m}");
+    }
+
+    #[test]
+    fn copy_of_the_last_answer_says_when_no_clipboard_tool_took_it() {
+        let mut a = App::new();
+        a.bs.push(B::T("one answer".into()));
+        a.copylast(/* code = */ false);
+        assert!(
+            a.toast.as_ref().is_some_and(|t| t.0.contains(NOCLIP)),
+            "{:?}",
+            a.toast
+        );
     }
 
     #[test]
@@ -6886,14 +7656,76 @@ mod fix_tests {
     #[test]
     fn find_folds_case_like_the_query() {
         let a = App::new();
-        *a.btx.borrow_mut() = vec!["xİy İ".into(), "ABC abc".into()];
+        *a.btx.borrow_mut() = ["xİy İ".into(), "ABC abc".into()].into();
         let mut a = a;
-        a.fs = Some(("İ".into(), 0));
-        assert_eq!(a.fhits(), vec![(0, 1, 1), (0, 4, 1)]);
-        a.fs = Some(("y".into(), 0));
-        assert_eq!(a.fhits(), vec![(0, 2, 1)]);
-        a.fs = Some(("bc".into(), 0));
-        assert_eq!(a.fhits(), vec![(1, 1, 2), (1, 5, 2)]);
+        a.fs = Some(("İ".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(0, 1, 1), (0, 4, 1)]);
+        a.fs = Some(("y".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(0, 2, 1)]);
+        a.fs = Some(("bc".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(1, 1, 2), (1, 5, 2)]);
+        // the kelvin sign is a k too
+        *a.btx.borrow_mut() = ["\u{212a}elvin".into(), "· a K ·".into()].into();
+        a.fs = Some(("K".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(0, 0, 1), (1, 4, 1)]);
+    }
+
+    #[test]
+    fn find_seeks_across_its_chunks_and_counts_columns() {
+        let pad = "-".repeat(70);
+        assert_eq!(seek(b"abc", b"abcd", 0), None);
+        assert_eq!(seek(b"abc", b"c", 4), None);
+        for n in [0, 30, 31, 32, 33, 64] {
+            let s = format!("{}NeEdle{pad}needle", &pad[..n]);
+            assert_eq!(seek(s.as_bytes(), b"needle", 0), Some(n), "{n}");
+            assert_eq!(seek(s.as_bytes(), b"needle", n + 1), Some(n + 76), "{n}");
+        }
+        let mut a = App::new();
+        *a.btx.borrow_mut() = [
+            "\u{25cf} 界 ab界AB".into(),
+            "\u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3} ab\u{301} ab".into(),
+        ]
+        .into();
+        a.fs = Some(("ab".into(), (0, 0)));
+        assert_eq!(*a.fhits(), vec![(0, 5, 2), (0, 9, 2), (1, 6, 2), (1, 9, 2)]);
+    }
+
+    #[test]
+    fn copying_many_lines_cuts_only_the_first_and_the_last() {
+        let mut a = App::new();
+        *a.btx.borrow_mut() = ["one  ", "two  ", "three  ", "four"]
+            .map(String::from)
+            .into();
+        a.csel = Some(((1, 1), (2, 2)));
+        assert_eq!(a.ctext(), "wo\nthr");
+        a.csel = Some(((0, 1), (3, 1)));
+        assert_eq!(a.ctext(), "ne\ntwo\nthree\nfo");
+    }
+
+    #[test]
+    fn the_match_stays_the_same_while_older_text_comes_in() {
+        let mut a = App::new();
+        let line = |i: usize| format!("needle {i}");
+        a.org.set(1000);
+        *a.btx.borrow_mut() = (10..20).map(line).collect();
+        a.bv.set((10, 4));
+        a.fs = Some(("needle".into(), (0, 0)));
+        a.fgo(0);
+        a.fgo(-1);
+        let on = |a: &App| {
+            let h = a.fhits();
+            a.btx.borrow()[h[a.fsel(&h)].0 - a.org.get()].clone()
+        };
+        assert_eq!(on(&a), "needle 18");
+        (0..10)
+            .rev()
+            .for_each(|i| a.btx.borrow_mut().push_front(line(i)));
+        a.org.set(990);
+        a.btv.update(|v| v + 1);
+        *a.fc.borrow_mut() = None;
+        assert_eq!(on(&a), "needle 18");
+        a.fgo(-1);
+        assert_eq!(on(&a), "needle 17");
     }
 
     #[test]
@@ -7019,6 +7851,196 @@ mod fix_tests {
     }
 
     #[test]
+    fn dump_setup_ignores_a_bad_step_count() {
+        let mut a = App::new();
+        struct Blank;
+        impl V for Blank {
+            fn draw(&mut self, _f: &mut Frame, _a: &App) {}
+        }
+        setup(&mut Blank, &mut a, "empty+abc");
+        assert!(a.bs.is_empty());
+    }
+
+    #[test]
+    fn env_names_are_plain() {
+        assert!(plain_name("work-2_a"));
+        for n in ["", "..", "a/b", "../x", "a b"] {
+            assert!(!plain_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn oversized_theme_files_are_skipped() {
+        let d = scratch::Scratch::new("theme");
+        std::fs::write(d.join("a.theme"), "desc = x\n").unwrap();
+        std::fs::write(d.join("b.theme"), " ".repeat(70_000)).unwrap();
+        assert!(pal::themefile(&d.join("a.theme")).is_some());
+        assert!(pal::themefile(&d.join("b.theme")).is_none());
+    }
+
+    /// Ticks until `done`, for results that come from a background thread.
+    fn tick_until(a: &mut App, done: impl Fn(&App) -> bool) {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            a.step();
+            if done(a) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the background result did not arrive");
+    }
+
+    #[test]
+    fn an_at_word_lists_files_found_in_the_background() {
+        let mut a = App::new();
+        a.paste("@Cargo.to".into());
+        tick_until(&mut a, |a| a.atmenu().iter().any(|f| f == "Cargo.toml"));
+    }
+
+    #[test]
+    fn the_resume_picker_opens_before_its_list_is_in() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        a.rsopen(move || {
+            rx.recv().expect("the test lets the list go");
+            Ok(vec![("id".into(), "title".into(), String::new())])
+        });
+        a.step();
+        assert!(a.rs.is_some() && a.rhits().is_empty());
+        a.key(Ke::new(K::Enter, M::NONE));
+        assert!(a.rs.is_some(), "enter waits for the list");
+        tx.send(()).unwrap();
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert_eq!(a.rhits().len(), 1);
+        // the first ones can be picked before the last ones are read
+        let (tx, rx) = std::sync::mpsc::channel::<RewindItem>();
+        a.rsopen(move || Ok(rx));
+        tx.send(("id".into(), "title".into(), String::new()))
+            .unwrap();
+        tick_until(&mut a, |a| a.rhits().len() == 1);
+        assert!(a.rsq.is_some());
+        drop(tx);
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert!(a.rs.is_some());
+        a.rsopen(|| Ok(vec![]));
+        tick_until(&mut a, |a| a.rsq.is_none());
+        assert!(a.rs.is_none(), "an empty list closes the picker");
+    }
+
+    #[test]
+    fn a_large_image_is_shrunk_before_the_message_goes_out() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.imq.push(rx);
+        a.inp = "look at".into();
+        a.cur = a.nch();
+        a.submit();
+        assert_eq!(a.inp, "look at");
+        tx.send(Ok((vec![1], "image/jpeg"))).unwrap();
+        a.step();
+        assert_eq!(a.inp, "look at [image #1] ");
+        assert!(a.imq.is_empty());
+        a.attach(vec![0; img::MAX + 1]);
+        tick_until(&mut a, |a| a.imq.is_empty());
+        assert_eq!(a.toast.as_ref().map(|t| t.0.as_str()), Some("not an image"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_is_slow_to_read_holds_nothing_up() {
+        let d = scratch::Scratch::new("slowimg");
+        let f = d.join("a.png");
+        assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let w = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let free = gate.recv_timeout(Duration::from_secs(60)).is_ok();
+                std::fs::write(f, "no image").unwrap();
+                free
+            })
+        };
+        let mut a = App::new();
+        a.files(vec![f]);
+        a.inp = "look".into();
+        a.submit();
+        assert_eq!(a.inp, "look");
+        // had the window waited for the image, nobody would have been here to let it come
+        assert!(go.send(()).is_ok());
+        tick_until(&mut a, |a| a.iq.is_empty() && a.imq.is_empty());
+        assert!(w.join().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_never_comes_can_be_given_up() {
+        let d = scratch::Scratch::new("deadimg");
+        let f = d.join("a.png");
+        assert!(sys::ran(std::process::Command::new("mkfifo").arg(&f)));
+        // the image never comes, but a window that waits for it fails instead of hanging
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let w = {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let free = gate.recv_timeout(Duration::from_secs(60)).is_ok();
+                // lets the reading thread go
+                std::fs::write(f, "x").unwrap();
+                free
+            })
+        };
+        let mut a = App::new();
+        a.files(vec![f]);
+        a.inp = "/clear".into();
+        a.submit();
+        assert_eq!(a.inp, "/clear");
+        a.key(KeyEvent::new(KeyCode::Esc, Km::NONE));
+        assert!(a.iq.is_empty());
+        assert_eq!(a.inp, "/clear", "what was typed stays");
+        a.submit();
+        assert_eq!(a.inp, "");
+        assert!(go.send(()).is_ok());
+        assert!(w.join().unwrap());
+    }
+
+    #[test]
+    fn an_opacity_step_waits_for_the_running_one() {
+        let mut a = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.opq = Some(rx);
+        a.opw = Some(50);
+        a.step();
+        assert!(a.opq.is_some() && a.opw == Some(50));
+        // nothing is left to set, so no command is started here
+        a.opw = None;
+        tx.send(false).unwrap();
+        a.step();
+        assert!(a.opq.is_none());
+        assert!(matches!(a.bs.last(), Some(B::Err(m)) if m.contains("opacity")));
+    }
+
+    #[test]
+    fn huge_pasted_image_files_are_not_read() {
+        let d = scratch::Scratch::new("bigimg");
+        let f = d.join("a.png");
+        std::fs::File::create(&f)
+            .and_then(|f| f.set_len(MAXIMG + 1))
+            .unwrap();
+        let mut a = App::new();
+        a.paste(f.to_string_lossy().into_owned());
+        assert!(a.imgs.is_empty());
+    }
+
+    #[test]
+    fn pasted_text_is_capped() {
+        let mut a = App::new();
+        let blk = "x".repeat(MAXPASTE / 2 + 1);
+        a.paste(blk.clone());
+        a.paste(blk);
+        assert_eq!(a.pst.len(), 1);
+    }
+
+    #[test]
     fn paste_token_is_one_unit_for_the_cursor() {
         let mut a = App::new();
         a.paste("a\nb\nc\nd\ne\nf".into());
@@ -7046,6 +8068,8 @@ mod fix_tests {
             pick: vec![false; 4],
             ans: vec![],
             plan: true,
+            code: false,
+            other: true,
         }
     }
 
@@ -7097,6 +8121,25 @@ mod fix_tests {
     }
 
     #[test]
+    fn an_open_picker_keeps_its_keys_from_a_question() {
+        let mut a = App::new();
+        a.t = 100;
+        a.pp = Some(0);
+        a.qa = Some(qa("r5"));
+        a.step();
+        a.t += QGRACE;
+        kc(&mut a, KeyCode::Down);
+        kc(&mut a, KeyCode::Enter);
+        assert!(a.pp.is_none() && a.mode == 1);
+        assert!(a.qa.as_ref().is_some_and(|q| q.sel == 0));
+        kc(&mut a, KeyCode::Enter);
+        assert!(a.qa.is_some());
+        a.t += QGRACE;
+        kc(&mut a, KeyCode::Enter);
+        assert!(a.qa.is_none());
+    }
+
+    #[test]
     fn dialog_with_draft_answers_after_navigation() {
         let mut a = App::new();
         a.t = 100;
@@ -7118,7 +8161,7 @@ mod fix_tests {
         a.t = 100;
         a.bs.push(B::Ask(Ask {
             cmd: "git push".into(),
-            ans: None,
+            ..Default::default()
         }));
         a.ask = Some(a.bs.len() - 1);
         a.step();
@@ -7173,6 +8216,14 @@ mod fix_tests {
         assert_eq!(e, kev(KeyCode::Char('a'), false));
         assert_eq!(nx.len(), 2);
         let (e, nx) = run_burst(vec![
+            kev(KeyCode::Char('o'), false),
+            kev(KeyCode::Char('k'), false),
+            kev(KeyCode::Char('!'), false),
+            kev(KeyCode::Enter, false),
+        ]);
+        assert_eq!(e, kev(KeyCode::Char('o'), false));
+        assert_eq!(nx.len(), 3);
+        let (e, nx) = run_burst(vec![
             kev(KeyCode::Up, false),
             kev(KeyCode::Char('a'), false),
         ]);
@@ -7181,7 +8232,7 @@ mod fix_tests {
         let mut a = App::new();
         a.bs.push(B::Ask(Ask {
             cmd: "x".into(),
-            ans: None,
+            ..Default::default()
         }));
         a.ask = Some(0);
         a.t = 100;
@@ -7228,5 +8279,144 @@ mod fix_tests {
                 a.answer('y');
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_saved_in_the_code_view_but_not_in_the_mock() {
+        let mut a = App::new();
+        assert!(!a.saves());
+        a.solo = true;
+        assert!(a.saves());
+    }
+
+    #[test]
+    fn a_bad_theme_variable_falls_back_to_the_saved_theme() {
+        let saved = Some("dracula".to_string());
+        let dracula = pal::pick(None, saved.clone());
+        assert!(dracula.is_some());
+        assert_eq!(pal::pick(Some(String::new()), saved.clone()), dracula);
+        assert_eq!(pal::pick(Some("nope".into()), saved), dracula);
+        assert_eq!(
+            pal::pick(Some("mocha".into()), None),
+            pal::pick(None, Some("mocha".into()))
+        );
+    }
+
+    #[test]
+    fn a_note_after_a_value_is_ignored() {
+        assert_eq!(strip_note(" #fff # note"), "#fff");
+        assert_eq!(strip_note("#b497ff"), "#b497ff");
+        assert_eq!(
+            strip_note("https://a.example/v1#x"),
+            "https://a.example/v1#x"
+        );
+        assert_eq!(pal::parse("t", "desc = calm # mine").desc, "calm");
+    }
+
+    #[test]
+    fn tests_never_copy_to_the_system_clipboard() {
+        assert!(!copy("abc"));
+    }
+
+    #[test]
+    fn a_mouse_copy_keeps_the_text_and_says_when_no_tool_took_it() {
+        let mut a = App::new();
+        a.copied("abc".into(), false);
+        assert_eq!(a.clip, "abc");
+        assert!(a.toast.as_ref().is_some_and(|t| t.0.contains(NOCLIP)));
+    }
+
+    #[test]
+    fn theme_files_match_their_extension_in_any_case() {
+        for f in ["a.theme", "Foo.THEME", "b.Theme"] {
+            assert!(pal::is_theme(std::path::Path::new(f)), "{f}");
+        }
+        assert!(!pal::is_theme(std::path::Path::new("a.themes")));
+        assert!(!pal::is_theme(std::path::Path::new("theme")));
+    }
+
+    #[test]
+    fn a_leading_path_is_not_a_command() {
+        for s in [
+            "/etc/hosts",
+            "/tmp/x.log why does this fail",
+            "/a.txt was steht da",
+            "/home/u/notes.txt",
+        ] {
+            assert!(is_path(s), "{s}");
+        }
+        for s in [
+            "/",
+            "/help",
+            "/effort high",
+            "/plugin:skill arg",
+            "/my-cmd x",
+            "/code",
+        ] {
+            assert!(!is_path(s), "{s}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_top_level_folder_is_not_a_command() {
+        let a = App::new();
+        assert!(a.top_path("tmp what's in here"));
+        assert!(!a.top_path("no-such-folder-here x"));
+    }
+
+    #[test]
+    fn the_command_menu_offers_code() {
+        assert!(App::new().cmds().iter().any(|c| c.0 == "code"));
+    }
+
+    #[test]
+    fn the_at_menu_goes_deeper_in_a_folder_with_a_space() {
+        let mut a = App::new();
+        a.inp = "see @my".into();
+        a.cur = 7;
+        a.atpick("my dir/");
+        a.ins('a');
+        assert_eq!(a.attok(), Some((4, "my dir/a".into())));
+        a.atpick("my dir/a b.txt");
+        assert_eq!(a.inp, "see @\"my dir/a b.txt\" ");
+        assert_eq!((a.cur, a.attok()), (a.nch(), None));
+    }
+
+    #[test]
+    fn paste_with_the_find_bar_open_goes_into_the_search() {
+        let mut a = App::new();
+        a.fs = Some(("a ".into(), (0, 0)));
+        a.paste("needle\r\nmore".into());
+        assert_eq!(a.fs.map(|f| f.0).as_deref(), Some("a needle"));
+        assert_eq!(a.inp, "");
+    }
+
+    #[test]
+    fn sent_pastes_do_not_fill_up_the_limit() {
+        let mut a = App::new();
+        let blk = "x".repeat(MAXPASTE / 2 + 1);
+        a.paste(blk.clone());
+        let first = std::mem::take(&mut a.inp);
+        a.cur = 0;
+        a.hist.push(first.clone());
+        a.paste(blk);
+        assert!(a.inp.contains("pasted #2"), "{}", a.inp);
+        assert_eq!(a.expand(first.trim()), PGONE);
+    }
+
+    #[test]
+    fn copy_code_keeps_a_shorter_fence_inside_the_block() {
+        let mut a = App::new();
+        a.bs = vec![B::T(
+            "A readme:\n\n````md\n# Use\n```sh\nmake\n```\n````".into(),
+        )];
+        a.copylast(true);
+        assert_eq!(a.clip, "# Use\n```sh\nmake\n```", "toast: {:?}", a.toast);
     }
 }

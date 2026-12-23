@@ -1,0 +1,244 @@
+# Chat
+
+This page covers the chat: typing and sending prompts, pasting text and images, answering permission prompts and questions, finding your way around a long chat, copying, and rewinding. The full key list is in [keys.md](keys.md).
+
+## Sending a message
+
+Type your prompt and press `enter` to send it.
+
+To start a new line instead of sending, use one of these:
+
+| Key | |
+|---|---|
+| `shift+enter` | new line |
+| `alt+enter` | new line |
+| `ctrl+j` | new line |
+| `\` then `enter` | the backslash is removed and a new line starts |
+
+Some terminals do not tell `shift+enter` apart from `enter`. If `shift+enter` sends your message, use `ctrl+j` or the backslash.
+
+Type `/` at the start of the input and a menu of commands shows up. Move with `up` and `down`, press `enter` to run the highlighted command, or `tab` (or `right`) to put it in the input so you can add arguments. While you type a command, the rest of the best match shows as faint text. `tab` or `right` at the end of the line fills it in. See [commands.md](commands.md) for the list.
+
+If the connection breaks in the middle of an answer, Claude Code asks again, and noname replaces the half answer with the whole one. When nothing else comes, the half stays.
+
+When the input is empty, the engine may suggest a next prompt. It shows as faint text in the input box. Press `tab` or `right` to take it, then edit it or press `enter`. Just start typing to ignore it.
+
+## Stopping and quitting
+
+`esc` does the first thing that applies:
+
+1. closes the `/btw` side question, if one is open
+2. gives up a pasted image that is still being read
+3. stops the agent if it is working
+4. leaves out the older messages of a resumed session, if they are still being read
+5. clears the input if there is text in it (the text goes into your history, so `up` brings it back)
+6. on an empty input, a second `esc` right after the first opens [rewind](#rewind)
+
+`ctrl+c` works like in Claude Code. The first press stops the agent or clears the input, and shows "press ctrl+c again to exit". A second press within about two seconds quits noname. When a menu or picker is open, the first press only shows the hint.
+
+`ctrl+d` quits right away, but only when the input is empty.
+
+When you quit, noname prints a line with the command that resumes this chat. More on resuming in [sessions.md](sessions.md).
+
+## Writing longer prompts
+
+**History.** `up` on the first line of the input goes back through the prompts you sent before, `down` goes forward again. What you were typing is kept and comes back when you go past the newest entry. For a command or an `@` path from the history, the menu only opens once you change it. In a prompt with several lines, `up` and `down` move between the lines first. The mouse wheel over a multi-line input moves the cursor too.
+
+**Undo.** `ctrl+z` undoes changes to the input, `ctrl+y` or `ctrl+shift+z` redoes them.
+
+**Your own editor.** `ctrl+g` opens the input in an external editor. noname uses `$VISUAL`, then `$EDITOR`, then `nano` or `vi` (Notepad on Windows). Save and close the editor and the text comes back into the input. If the editor does not start or exits with an error, the input stays as it was, and noname says why. What you wrote until then is kept in a file, which it names.
+
+```sh
+export VISUAL="code --wait"
+```
+
+**Moving and deleting.** The usual readline keys work:
+
+| Key | |
+|---|---|
+| `ctrl+a` | start of the input (`ctrl+e` opens the [code editor](editor.md) instead) |
+| `home` / `end` | start / end of the line |
+| `ctrl+left` / `ctrl+right` | word left / right (also `alt+left`, `alt+right`, `alt+b`, `alt+f`) |
+| `ctrl+backspace` | delete the word before the cursor (also `alt+backspace`, `ctrl+h`) |
+| `ctrl+delete` | delete the word after the cursor (also `alt+delete`, `alt+d`) |
+| `ctrl+w` | delete back to the previous space |
+| `ctrl+u` | delete everything before the cursor |
+| `ctrl+k` | delete everything after the cursor |
+
+## Pasting, images and files
+
+**Long text.** When you paste more than 4 lines or more than 800 characters, it is folded into a short token like `[pasted #1 +42 lines]`. The full text is sent with your prompt. The token moves and deletes as one piece. To see or edit the text, put the cursor on the token and press `ctrl+o`: it unfolds into the input.
+
+**Images.** There are three ways to attach an image:
+
+- copy an image and press `ctrl+v` (or `alt+v`)
+- copy image files in your file manager and press `ctrl+v`
+- paste or drop the path of an image file into the terminal
+
+Each image becomes an `[image #1]` token in the input. PNG, JPEG, GIF and WebP work. Images larger than about 3.75 MB are shrunk before they are sent. If one is still too large, noname tells you and leaves it out.
+
+On Linux, reading the clipboard needs `wl-paste` (Wayland) or `xclip` (X11). On macOS and Windows it works out of the box.
+
+**Files.** Type `@` and a few letters, and a menu of matching files and folders in your project shows up. Hidden files and build folders like `target` and `node_modules` are left out. Move with `up` and `down`, take one with `enter`, `tab` or `right`, or press `esc` to hide the menu. The path goes into your prompt as `@path/to/file`, so the agent knows which file you mean.
+
+## Permissions
+
+Before the agent does something that changes your machine, like editing a file or running a command, it may ask first. A permission box shows up in the chat with what it wants to do:
+
+| Key | |
+|---|---|
+| `y` or `enter` | allow this once |
+| `n` | deny |
+| `a` | always allow: allow it and don't ask again for this kind of action |
+
+On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text, and it says when a command is to run outside Claude Code's sandbox. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
+
+In [Code Mode](extras.md#code-mode) the box has no keys of its own. A [question panel](#questions-from-the-agent) above the input lists the answers instead.
+
+A box says `withdrawn` instead of `allowed` or `denied` when the question was taken back before you answered, for example because it was answered on claude.ai with remote control, or because the agent stopped running.
+
+These keys only answer the box while the input is empty, so you can keep typing a prompt without answering by accident. For the same reason, keys are ignored for a short moment right after a box appears.
+
+### Permission modes
+
+The permission mode decides how often you are asked. `shift+tab` switches to the next one, and noname shows the new mode for a moment:
+
+| Mode | What it means |
+|---|---|
+| default | The agent asks before it edits files or runs commands. The safest choice, and a good one to start with. |
+| accept edits | File edits go through without asking. Commands still ask. |
+| plan | The agent only reads and plans. It changes nothing until you approve its plan. Good for thinking a task through first. |
+| auto | Claude Code decides for itself which actions are safe and asks you much less. |
+| bypass | Nothing is asked. The agent can do anything your user account can do. Use it only in a place where mistakes don't matter, like a throwaway container. |
+
+When Claude Code switches the mode itself, for example to plan before a bigger task, noname shows that mode too.
+
+`shift+tab` goes default, accept edits, plan, auto, and back to default. Bypass only joins the cycle when the session started in it, for example with Claude Code's `--dangerously-skip-permissions` flag, or when bypass is your default permission.
+
+These are Claude Code's modes. Other engines have their own permission systems, and some modes may not mean the same there. See [engines.md](engines.md).
+
+### Default permission
+
+To start every session in a mode, set a default:
+
+```text
+/default-permission accept edits
+```
+
+`/default-permission` without a mode opens a picker. You can also set it in `/noname`, under **default permission**. The choice is saved and also applied to the chat you are in.
+
+The command understands a few other names:
+
+| Mode | Also accepted |
+|---|---|
+| default | `ask`, `normal`, `manual` |
+| accept edits | `acceptedits`, `accept-edits`, `edits` |
+| plan | |
+| auto | |
+| bypass | `bypasspermissions`, `yolo` |
+
+### Permission rules
+
+With Claude Code, `/permissions` shows the rules that decide without asking you. You can change them at any time, also while Claude works: it follows the new rule from its next step on.
+
+| List | |
+|---|---|
+| Allow | Claude does this without asking |
+| Ask | Claude always asks first, even when Allow has it too |
+| Deny | Claude never does this, whatever the other lists say |
+| Folders | other folders Claude may work in |
+
+| Key | |
+|---|---|
+| `left` / `right` (or `tab` / `shift+tab`) | go to another list |
+| `up` / `down` | move |
+| `a` or `+` | add a rule, for example `Bash(npm run *)`, `Read(~/notes/**)` or `Edit`. `enter` on the first row does the same. |
+| `tab` | while you type a rule: choose for whom it is |
+| `d` twice | delete the selected rule (also `delete` or `backspace` twice) |
+| `esc` | close |
+
+A rule is for **this project, only you** unless you choose another place with `tab`: **all projects**, or **this project, shared**, which others get too when the project is in git. noname writes the rules into Claude Code's own settings files and leaves everything else in them as it is. A rule from your organization is shown but cannot be changed.
+
+`/add-dir PATH` opens the same window with a folder filled in.
+
+## Questions from the agent
+
+Sometimes the agent asks you a question with a few answers to choose from. A question panel shows up above the input. If it has several questions, they come one after another, with a counter like `1/3` at the top.
+
+| Key | |
+|---|---|
+| `1` to `9` | pick that answer |
+| `up` / `down` | move the highlight |
+| `enter` | pick the highlighted answer |
+| `space` | tick or untick an answer, when you can pick several |
+| `esc` | dismiss the question |
+
+When you can pick several answers, they show as `[ ]` boxes. Tick the ones you want with `space` or a number, then press `enter`.
+
+To give your own answer, move down to **other**, type your answer in the input and press `enter`. In a question with several answers, the ticked ones are sent along with your text.
+
+Like permission boxes, the panel ignores keys for a short moment after it appears. If a picker or menu is open at that time, it keeps the keys until you close it.
+
+## Reading the chat
+
+| Key | |
+|---|---|
+| mouse wheel | scroll 3 lines |
+| `page up` / `page down` | scroll 10 lines |
+| `alt+up` / `alt+down` | jump to the previous / next prompt you sent |
+| `ctrl+o` | show or hide the full details of tool calls |
+| `ctrl+t` | show or hide the todo list |
+| `ctrl+f` | search the chat |
+
+While you are scrolled up, new text does not move the lines you read. A `↓ 42` in the corner says how many lines are below them.
+
+Long tool output is cut short, with a hint like `+40 lines · ctrl+o`. Press `ctrl+o` to see all of it. (When the cursor is on a `[pasted #N]` token, `ctrl+o` unfolds the paste instead.)
+
+Three or more commands in a row show as one line, like `Ran 12 commands`. When the same error comes up several times in a row, it shows once with a count, like `x15`. `ctrl+o` shows every call.
+
+**Search.** `ctrl+f` opens a search bar. Type to search. Case does not matter. `enter` or `up` goes to the previous match, `down` or `shift+enter` to the next. `ctrl+u` clears the search, `esc` closes it.
+
+## Links and copying
+
+**Links.** Web links, markdown links and file paths in the chat can be clicked. A web link opens in your browser. A folder opens in your file manager. A file opens with your system's default app.
+
+To open files in your editor instead, set `NONAME_OPEN`. `{}` is replaced with the path and `{line}` with the line number. For a path like `src/main.rs:42` that is `42`, otherwise `1`. Without `{}`, the path is added at the end.
+
+```sh
+export NONAME_OPEN="code --goto {}:{line}"
+export NONAME_OPEN="kitty -e nvim +{line} {}"
+```
+
+Without `NONAME_OPEN`, files that could run as programs (scripts, installers, `.exe`, `.desktop` files, files with the executable bit and so on) are never started. noname shows them in your file manager instead.
+
+**Copying with the mouse.** Drag over text to select it. It is copied when you let go of the button. Double-click selects a word, triple-click a whole line. Both copy too.
+
+noname copies through the terminal (OSC 52) and through the system clipboard tool. On Linux that needs `wl-copy` (Wayland) or `xclip` (X11).
+
+**Copying the answer.**
+
+| Command | |
+|---|---|
+| `/copy` | copy the agent's last answer |
+| `/copy code` | copy the last code block of that answer |
+
+**Right-click paste.** In `/noname`, turn on **right-click paste** and a right click pastes the clipboard, the same as `ctrl+v`: images and files are attached, text is typed. If there is no clipboard tool, it pastes the last text you copied with the mouse in noname. It is off by default.
+
+## Rewind
+
+Rewind takes the chat back to an earlier prompt. Press `esc` twice quickly on an empty input. A list of your prompts shows up above the input.
+
+1. Pick the prompt to go back to with `up` and `down`, then press `enter`.
+2. Choose what to rewind with `left` and `right` (or `tab`, or `1` to `3`), then press `enter`.
+
+| Option | What happens |
+|---|---|
+| code + conversation | the chat goes back to before that prompt, and file changes the agent made since then are undone |
+| conversation | only the chat goes back, your files stay as they are |
+| code | only the file changes are undone, the chat stays |
+
+When the conversation goes back, the prompt you picked comes back into the input, so you can change it and send it again.
+
+`esc` goes back from the options to the list, and a second `esc` closes it.
+
+Undoing file changes only works with Claude. With other engines, rewind goes back in the conversation only, and your files stay as they are. See [engines.md](engines.md).

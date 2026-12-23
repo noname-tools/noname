@@ -10,7 +10,7 @@ pub mod vim;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -19,6 +19,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 
 use crate::pal::{BASE, CY, FA, FG, GR, L2, LI, MU, PE, RD, WH};
+use crate::sys::Queue;
 use crate::{K, Ke, M, st};
 use buf::{Buf, Pos, col};
 use diff::Mark;
@@ -77,6 +78,8 @@ struct Comp {
     shown: Vec<usize>,
     sel: usize,
     at: Pos,
+    /// File, revision and cursor the list was made for; it is void once one of them differs.
+    of: (PathBuf, u64, Pos),
 }
 
 /// Git marks of a file and the buffer revision they were computed for.
@@ -100,12 +103,15 @@ pub struct Code {
     msg: Option<(String, Instant)>,
     clip: String,
     files: Option<Vec<String>>,
+    frx: Option<Receiver<Vec<String>>>,
     git: HashMap<PathBuf, Git>,
     grx: Option<Receiver<Snap>>,
     branch: Option<String>,
     heads: HashMap<PathBuf, Vec<String>>,
     gm: std::cell::RefCell<HashMap<PathBuf, Marks>>,
-    srx: Option<Receiver<Vec<Hit>>>,
+    srx: Option<Receiver<Result<Vec<Hit>, String>>>,
+    /// Why the last project search could not run.
+    serr: String,
     ls: bool,
     servers: HashMap<&'static str, Lsp>,
     nols: HashSet<&'static str>,
@@ -114,7 +120,11 @@ pub struct Code {
     diags: HashMap<PathBuf, Vec<Diag>>,
     comp: Option<Comp>,
     jumps: Vec<(PathBuf, Pos)>,
+    /// Where a definition was asked for, until the next key, paste or click.
+    asked: Option<(PathBuf, Pos)>,
     tsel: Option<usize>,
+    /// The first tab in view.
+    tab0: std::cell::Cell<usize>,
     trust: bool,
     vim: Option<vim::Vim>,
     keep: bool,
@@ -128,6 +138,16 @@ pub struct Code {
     view: (usize, usize),
     hits: Hits,
     hc: std::cell::RefCell<HashMap<PathBuf, Vec<Carry>>>,
+    /// Writes the saved tabs, so that their fsync never holds up the window.
+    disk: Queue,
+    /// Why one of those writes failed.
+    errs: (Sender<std::io::Error>, Receiver<std::io::Error>),
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        self.disk.wait(Duration::from_secs(2));
+    }
 }
 
 /// Clears `r` and draws a framed panel titled `t`; returns the area inside the frame.
@@ -158,7 +178,8 @@ struct Hits {
 impl Code {
     /// A code view rooted at `root`; `solo` means it runs without a chat (`noname code`).
     pub fn new(root: &Path, solo: bool) -> Code {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root =
+            crate::sys::unverbatim(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
         Code {
             tree: Tree::new(&root),
             tabs: Vec::new(),
@@ -170,12 +191,14 @@ impl Code {
             msg: None,
             clip: String::new(),
             files: None,
+            frx: None,
             git: HashMap::new(),
             grx: None,
             branch: None,
             heads: HashMap::new(),
             gm: std::cell::RefCell::new(HashMap::new()),
             srx: None,
+            serr: String::new(),
             ls: true,
             servers: HashMap::new(),
             nols: HashSet::new(),
@@ -184,7 +207,9 @@ impl Code {
             diags: HashMap::new(),
             comp: None,
             jumps: Vec::new(),
+            asked: None,
             tsel: None,
+            tab0: Default::default(),
             trust: lsp::trusted(&root),
             vim: None,
             keep: false,
@@ -198,12 +223,21 @@ impl Code {
             view: (1, 1),
             hits: Hits::default(),
             hc: std::cell::RefCell::new(HashMap::new()),
+            disk: Queue::new(),
+            errs: channel(),
         }
     }
 
-    /// Opens the file at `p` in a tab, or switches to its tab when it is already open.
-    pub fn open(&mut self, p: &Path) {
-        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    /// The user went back to the chat, so nothing they asked for here may move them any more.
+    pub fn leave(&mut self) {
+        self.asked = None;
+    }
+
+    /// Opens the file at `p` in a tab, or switches to its tab when it is already open. Returns
+    /// `false`, and says why, when the file cannot be opened.
+    pub fn open(&mut self, p: &Path) -> bool {
+        self.confirm = None;
+        let p = crate::sys::unverbatim(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         if let Some(i) = self.tabs.iter().position(|b| b.path == p) {
             self.act = i;
         } else {
@@ -213,16 +247,19 @@ impl Code {
                     self.act = self.tabs.len() - 1;
                     if self.tabs[self.act].ro {
                         self.say("not valid UTF-8, opened read-only");
+                    } else if std::fs::metadata(&p).is_ok_and(|m| m.permissions().readonly()) {
+                        self.say("this file is read-only, changes to it cannot be saved");
                     }
                 }
                 Err(e) => {
                     self.say(format!("cannot open {}: {e}", self.rel(&p)));
-                    return;
+                    return false;
                 }
             }
         }
         self.focus = Focus::Edit;
         self.tree.reveal(&p);
+        true
     }
 
     /// Whether the text cursor is drawn as a bar (typing) rather than a block (vim's normal and visual modes).
@@ -270,15 +307,49 @@ impl Code {
             && let Ok(v) = rx.try_recv()
         {
             if let Some(Prompt::Grep { hits, sel, .. }) = &mut self.prompt {
-                *hits = v;
+                (*hits, self.serr) = match v {
+                    Ok(v) => (v, String::new()),
+                    Err(e) => (vec![], e),
+                };
                 *sel = 0;
             }
             self.srx = None;
+        }
+        if let Some(rx) = &self.frx
+            && let Ok(v) = rx.try_recv()
+        {
+            self.frx = None;
+            self.files = Some(v);
+            if matches!(self.prompt, Some(Prompt::Open { .. })) {
+                self.requery();
+            }
+        }
+        let (was, asked) = (self.tree.sel, self.tree.loading());
+        let first = self.tree.rows.get(self.tree.top).map(|r| r.path.clone());
+        if self.tree.poll() {
+            if asked {
+                // the selection may have moved, so the tree scrolls to it again
+                self.tsel = None;
+            } else if self.tsel == Some(was) {
+                // what other programs add or remove above must not scroll the view; at the very top
+                // a new first row is to be seen
+                if self.tree.top > 0 {
+                    let kept = first.and_then(|p| self.tree.rows.iter().position(|r| r.path == p));
+                    // the first row itself is gone: go by how far the selection moved
+                    self.tree.top =
+                        kept.unwrap_or((self.tree.top + self.tree.sel).saturating_sub(was));
+                }
+                self.tsel = Some(self.tree.sel);
+            }
+        }
+        if let Ok(e) = self.errs.1.try_recv() {
+            self.say(format!("tabs not saved: {}", crate::sys::why(&e)));
         }
         if self.grx.is_none() && self.gt.is_none_or(|t| t.elapsed() >= GPOLL) {
             self.gt = Some(Instant::now());
             let (tx, rx) = channel();
             let root = self.tree.root.clone();
+            let trust = self.trust;
             let open: Vec<PathBuf> = self.tabs.iter().map(|b| b.path.clone()).collect();
             std::thread::spawn(move || {
                 let heads = open
@@ -286,13 +357,14 @@ impl Code {
                     .filter_map(|p| tree::head(&p).map(|h| (p, h)))
                     .collect();
                 let snap = Snap {
-                    st: tree::status(&root),
+                    st: tree::status(&root, trust),
                     branch: tree::branch(&root),
                     heads,
                 };
                 let _ = tx.send(snap);
             });
             self.grx = Some(rx);
+            self.tree.refresh();
         }
         self.lsp_tick();
         if self.pt.elapsed() < POLL {
@@ -317,7 +389,6 @@ impl Code {
                     ));
                 }
             } else if b.reload() {
-                self.hc.borrow_mut().remove(&b.path);
                 if let Some((a, _)) = b.chg
                     && i == self.act
                     && (a < b.top || a >= b.top + h)
@@ -364,7 +435,12 @@ impl Code {
         if all["vim"].as_bool() == Some(true) {
             self.vim = Some(vim::Vim::new());
         }
-        let v = &all["roots"][self.tree.root.to_string_lossy().as_ref()];
+        let root = self.tree.root.to_string_lossy();
+        // older versions saved Windows paths with the prefix of resolved paths
+        let v = all["roots"]
+            .get(root.as_ref())
+            .unwrap_or(&all["roots"][format!(r"\\?\{root}")]);
+        let saved = |s: &str| crate::sys::unverbatim(PathBuf::from(s));
         let num = |x: &serde_json::Value| {
             x.as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -372,10 +448,10 @@ impl Code {
         };
         if let Some(open) = v["open"].as_array() {
             self.tree
-                .set_opened(open.iter().filter_map(|p| p.as_str()).map(PathBuf::from));
+                .set_opened(open.iter().filter_map(|p| p.as_str()).map(saved));
         }
         for t in v["tabs"].as_array().into_iter().flatten() {
-            let Some(p) = t["path"].as_str().map(PathBuf::from) else {
+            let Some(p) = t["path"].as_str().map(saved) else {
                 continue;
             };
             if !p.is_file() || self.tabs.iter().any(|b| b.path == p) {
@@ -417,34 +493,14 @@ impl Code {
         }
         self.last = s;
         let f = self.sf.clone();
-        let old = match std::fs::read_to_string(&f) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                self.say(format!("tabs not saved: {e}"));
-                return;
+        let root = self.tree.root.to_string_lossy().into_owned();
+        let tx = self.errs.0.clone();
+        self.disk.run(move || {
+            if let Err(e) = write_state(&f, &root, &snap) {
+                // nobody receives once the view is gone, and then there is no status line either
+                let _ = tx.send(e);
             }
-        };
-        let mut all: serde_json::Value = serde_json::from_str(&old)
-            .ok()
-            .filter(serde_json::Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}));
-        all["vim"] = snap["vim"].clone();
-        if !all["roots"].is_object() {
-            all["roots"] = serde_json::json!({});
-        }
-        all["roots"][self.tree.root.to_string_lossy().as_ref()] = snap["view"].clone();
-        let tmp = format!("{f}.tmp");
-        let dir = Path::new(&f)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let res = std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(&tmp, all.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, &f));
-        if let Err(e) = res {
-            self.say(format!("tabs not saved: {e}"));
-        }
+        });
     }
 
     /// Tells the view the size of the screen it gets, so scrolling keeps the cursor visible.
@@ -499,7 +555,10 @@ impl Code {
             }
             if let Some(l) = self.servers.get_mut(lang) {
                 if let Err(e) = l.sync(&b.path, lang, &b.l) {
-                    self.msg = Some((format!("language server: {e}"), Instant::now()));
+                    self.msg = Some((
+                        format!("language server: {}", crate::sys::why(&e)),
+                        Instant::now(),
+                    ));
                 }
                 self.sent.insert(b.path.clone(), b.rev);
                 self.stime = Instant::now();
@@ -527,17 +586,8 @@ impl Code {
                 lsp::Event::Diags(p, d) => {
                     self.diags.insert(p, d);
                 }
-                lsp::Event::Items(p, at, items) => self.got_items(&p, at, items),
-                lsp::Event::Def(p, at) => {
-                    if let Some(b) = self.tabs.get(self.act) {
-                        self.jumps.push((b.path.clone(), b.cur));
-                    }
-                    self.open(&p);
-                    if let Some(b) = self.cur() {
-                        b.goto(at);
-                    }
-                    self.center();
-                }
+                lsp::Event::Items(p, at, line, items) => self.got_items(&p, at, &line, items),
+                lsp::Event::Def(p, at, from) => self.got_def(&p, at, &from),
                 lsp::Event::Note(m) => self.say(m),
             }
         }
@@ -548,7 +598,10 @@ impl Code {
         let l = self.servers.get_mut(b.lang.name)?;
         if self.sent.get(&b.path) != Some(&b.rev) {
             if let Err(e) = l.sync(&b.path, b.lang.name, &b.l) {
-                self.msg = Some((format!("language server: {e}"), Instant::now()));
+                self.msg = Some((
+                    format!("language server: {}", crate::sys::why(&e)),
+                    Instant::now(),
+                ));
                 return None;
             }
             self.sent.insert(b.path.clone(), b.rev);
@@ -560,7 +613,7 @@ impl Code {
         if let Some((l, b)) = self.server()
             && let Err(e) = l.complete(&b.path, b.cur)
         {
-            self.say(format!("language server: {e}"));
+            self.say(format!("language server: {}", crate::sys::why(&e)));
         }
     }
 
@@ -577,11 +630,22 @@ impl Code {
         (y, x - n)
     }
 
-    fn got_items(&mut self, p: &Path, at: Pos, items: Vec<Item>) {
+    /// Shows the answer to a request made at `at`, when `line` was the text of that line.
+    fn got_items(&mut self, p: &Path, at: Pos, line: &str, items: Vec<Item>) {
         let Some(b) = self.tabs.get(self.act) else {
             return;
         };
         if b.path != p || b.cur.0 != at.0 || b.cur.1 < at.1 || items.is_empty() {
+            return;
+        }
+        let was: Vec<char> = line.chars().collect();
+        let now: Vec<char> = b.l[at.0].chars().collect();
+        // only more of the word may have been typed since, or accepting would replace other text
+        let typed = now.get(at.1..b.cur.1);
+        if !typed.is_some_and(|t| t.iter().all(|c| c.is_alphanumeric() || *c == '_'))
+            || was.get(..at.1) != now.get(..at.1)
+            || was.get(at.1..) != now.get(b.cur.1..)
+        {
             return;
         }
         let ws = Code::word_start(b);
@@ -590,6 +654,7 @@ impl Code {
             shown: Vec::new(),
             sel: 0,
             at: ws,
+            of: (b.path.clone(), b.rev, b.cur),
         });
         self.refilter();
     }
@@ -633,9 +698,18 @@ impl Code {
         });
         c.shown = v.into_iter().map(|x| x.1).collect();
         c.sel = 0;
+        c.of = (b.path.clone(), b.rev, b.cur);
         if c.shown.is_empty() || (c.shown.len() == 1 && c.items[c.shown[0]].text == pre) {
             self.comp = None;
         }
+    }
+
+    /// The completion list, unless the tab, its text or the cursor changed since it was made.
+    fn fresh(&self) -> Option<&Comp> {
+        let b = self.tabs.get(self.act)?;
+        self.comp
+            .as_ref()
+            .filter(|c| c.of.0 == b.path && (c.of.1, c.of.2) == (b.rev, b.cur))
     }
 
     fn accept(&mut self) {
@@ -645,15 +719,20 @@ impl Code {
         let Some(&i) = c.shown.get(c.sel) else {
             return;
         };
-        let t = c.items[i].text.clone();
+        let it = &c.items[i];
+        let (from, past) = it.over.unwrap_or((c.at.1, 0));
         if let Some(b) = self.cur() {
-            let cur = b.cur;
-            b.splice(c.at, cur, &t);
+            let (y, x) = b.cur;
+            let end = (x + past).min(b.len(y));
+            b.splice((y, from.min(x)), (y, end), &it.text);
         }
         self.follow();
     }
 
     fn ckey(&mut self, k: &Ke) -> bool {
+        if self.fresh().is_none() {
+            self.comp = None;
+        }
         let Some(c) = &mut self.comp else {
             return false;
         };
@@ -757,17 +836,38 @@ impl Code {
     fn definition(&mut self) {
         match self.server() {
             Some((l, b)) => {
+                let asked = (b.path.clone(), b.cur);
                 if let Err(e) = l.definition(&b.path, b.cur) {
-                    self.say(format!("language server: {e}"));
+                    self.say(format!("language server: {}", crate::sys::why(&e)));
                 }
+                self.asked = Some(asked);
             }
             None => self.say("no language server for this file"),
         }
     }
 
+    /// Jumps to a definition, unless keys or clicks came in since it was asked for: they were
+    /// meant for the file on screen.
+    fn got_def(&mut self, p: &Path, at: Pos, from: &(PathBuf, Pos)) {
+        if self.asked.take_if(|a| a == from).is_none() {
+            return;
+        }
+        let here = self.tabs.get(self.act).map(|b| (b.path.clone(), b.cur));
+        if !self.open(p) {
+            return;
+        }
+        self.jumps.extend(here);
+        if let Some(b) = self.cur() {
+            b.goto(at);
+        }
+        self.center();
+    }
+
     fn back(&mut self) {
         if let Some((p, at)) = self.jumps.pop() {
-            self.open(&p);
+            if !self.open(&p) {
+                return;
+            }
             if let Some(b) = self.cur() {
                 b.goto(at);
             }
@@ -805,6 +905,9 @@ impl Code {
             })
             .unwrap_or((y, b.len(y)));
         let y = at.0.saturating_sub(14);
+        if b.l.len() <= y + 12 {
+            return;
+        }
         let mut h = b.l.clone();
         h[y] = format!("{} // old", h[y]);
         h.insert(y + 3, "    removed();".into());
@@ -838,7 +941,14 @@ impl Code {
             text: l.into(),
             filter: l.into(),
             sort: String::new(),
+            over: None,
         };
+        let Some(b) = self.cur() else {
+            return;
+        };
+        b.goto((e, ind + 2));
+        b.goto((at.0, at.1 + 2));
+        let of = (p, b.rev, b.cur);
         self.comp = Some(Comp {
             items: vec![
                 it("chars", "fn(&self) -> Chars<'_>"),
@@ -849,11 +959,8 @@ impl Code {
             shown: vec![0, 1, 2, 3],
             sel: 0,
             at,
+            of,
         });
-        if let Some(b) = self.cur() {
-            b.goto((e, ind + 2));
-            b.goto((at.0, at.1 + 2));
-        }
     }
 
     fn follow(&mut self) {
@@ -865,6 +972,8 @@ impl Code {
 
     /// Inserts pasted text at the cursor, or into the open prompt.
     pub fn paste(&mut self, s: &str) {
+        self.confirm = None;
+        self.asked = None;
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(p) = &mut self.prompt {
             let one = s.lines().next().unwrap_or("");
@@ -890,6 +999,7 @@ impl Code {
         if let Some(Prompt::Grep { q, hits, .. }) = &mut self.prompt {
             if q.chars().count() < 2 {
                 hits.clear();
+                self.serr.clear();
                 self.srx = None;
                 return;
             }
@@ -902,9 +1012,10 @@ impl Code {
             return;
         }
         if let Some(Prompt::Open { q, hits, sel }) = &mut self.prompt {
-            let fs = self
-                .files
-                .get_or_insert_with(|| tree::files(&self.tree.root));
+            let Some(fs) = &self.files else {
+                hits.clear();
+                return;
+            };
             let mut v: Vec<(i64, &String)> = fs
                 .iter()
                 .filter_map(|f| tree::score(f, q).map(|s| (s, f)))
@@ -920,7 +1031,14 @@ impl Code {
         let ct = k.modifiers.contains(M::CONTROL);
         let sh = k.modifiers.contains(M::SHIFT);
         let al = k.modifiers.contains(M::ALT);
-        if !matches!(k.code, K::Char('w' | 'q') if ct) {
+        self.asked = None;
+        let asked = match k.code {
+            K::Char('w') if ct => Some("close"),
+            K::Char('q') if ct => Some("quit"),
+            K::Char('s') if ct => Some("save"),
+            _ => None,
+        };
+        if self.confirm != asked {
             self.confirm = None;
         }
         if self.help {
@@ -948,6 +1066,7 @@ impl Code {
             };
             if let Some(b) = self.cur() {
                 b.vline = false;
+                b.vchar = false;
             }
             self.say(if self.vim.is_some() {
                 "vim keys on  ·  f2 turns them off"
@@ -995,7 +1114,8 @@ impl Code {
                     sel: 0,
                 });
                 self.files = None;
-                self.requery();
+                let root = self.tree.root.clone();
+                self.frx = Some(crate::job(move || tree::files(&root)));
             }
             K::Char('f') if ct && !self.tabs.is_empty() => {
                 self.prompt = Some(Prompt::Find(self.last_q.clone()));
@@ -1009,16 +1129,7 @@ impl Code {
             K::Char(',') if al => self.cycle(/* fwd = */ false),
             K::Char('.') if al => self.cycle(/* fwd = */ true),
             K::Char('s') if ct => self.save(),
-            K::Char('r') if ct => {
-                let h = self.view.0;
-                if let Some(b) = self.cur()
-                    && b.reload()
-                {
-                    b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
-                    b.clamp();
-                }
-                self.say("loaded from disk");
-            }
+            K::Char('r') if ct => self.reload(),
             K::Char('l') if ct && !self.solo => {
                 if let Some(t) = self.snippet() {
                     return Out::Send(t);
@@ -1057,6 +1168,7 @@ impl Code {
                 let t = self.clip.clone();
                 vim::paste(b, &t, after);
             }
+            vim::Act::Over(top, end) => vim::over(b, &self.clip, top, end),
         }
         self.comp = None;
         self.follow();
@@ -1097,15 +1209,25 @@ impl Code {
             }
             "qa" if self.dirty() => self.say("unsaved changes  ·  :qa! drops them"),
             "qa" | "qa!" => return if self.solo { Out::Quit } else { Out::Close },
-            "e!" => {
-                if let Some(b) = self.cur() {
-                    b.reload();
-                }
-            }
+            "e!" => self.reload(),
             "" => {}
             _ => self.say(format!("unknown command: {q}")),
         }
         Out::Stay
+    }
+
+    fn reload(&mut self) {
+        let h = self.view.0;
+        let Some(b) = self.cur() else {
+            return;
+        };
+        if !b.reload() {
+            self.say("not loaded: the file is gone or cannot be read  ·  your text stays");
+            return;
+        }
+        b.top = b.chg.map_or(b.top, |c| c.0.saturating_sub(h / 3));
+        b.clamp();
+        self.say("loaded from disk");
     }
 
     fn cycle(&mut self, fwd: bool) {
@@ -1126,7 +1248,8 @@ impl Code {
         let Some(b) = self.tabs.get(self.act) else {
             return;
         };
-        if b.dirty && self.confirm != Some("close") {
+        let sure = self.confirm.take() == Some("close");
+        if b.dirty && !sure {
             self.confirm = Some("close");
             self.say("unsaved changes  ·  ctrl+w again closes without saving");
             return;
@@ -1140,7 +1263,7 @@ impl Code {
         if let Some(l) = self.servers.get_mut(b.lang.name)
             && let Err(e) = l.close(&b.path)
         {
-            self.say(format!("language server: {e}"));
+            self.say(format!("language server: {}", crate::sys::why(&e)));
         }
         self.act = self.act.min(self.tabs.len().saturating_sub(1));
         if self.tabs.is_empty() {
@@ -1150,7 +1273,7 @@ impl Code {
     }
 
     fn save(&mut self) {
-        let force = self.confirm == Some("save");
+        let force = self.confirm.take() == Some("save");
         let Some(b) = self.tabs.get_mut(self.act) else {
             return;
         };
@@ -1161,7 +1284,6 @@ impl Code {
             .unwrap_or_default();
         match b.save(force) {
             Ok(()) => {
-                self.hc.borrow_mut().remove(&b.path);
                 let p = b.path.clone();
                 let lang = b.lang.name;
                 self.say(format!("saved {name}"));
@@ -1169,7 +1291,7 @@ impl Code {
                 if let Some(l) = self.servers.get_mut(lang)
                     && let Err(e) = l.saved(&p)
                 {
-                    self.say(format!("language server: {e}"));
+                    self.say(format!("language server: {}", crate::sys::why(&e)));
                 }
             }
             Err(e) if e.to_string() == "changed on disk" => {
@@ -1178,7 +1300,10 @@ impl Code {
                     "{name} changed on disk  ·  ctrl+s again overwrites it"
                 ));
             }
-            Err(e) => self.say(format!("not saved: {e}")),
+            Err(e) => self.say(format!(
+                "{name} not saved: {}  ·  check that you may write it",
+                crate::sys::why(&e)
+            )),
         }
     }
 
@@ -1250,6 +1375,12 @@ impl Code {
                 }
                 return;
             }
+            // the file to open is not known yet
+            K::Enter
+                if matches!(self.prompt, Some(Prompt::Open { .. })) && self.files.is_none() =>
+            {
+                return;
+            }
             K::Enter => {
                 match self.prompt.take() {
                     Some(Prompt::Open { hits, sel, .. }) => {
@@ -1276,15 +1407,12 @@ impl Code {
                     Some(Prompt::Grep { q, hits, sel }) => {
                         if let Some(h) = hits.get(sel) {
                             let p = self.tree.root.join(&h.rel);
-                            self.open(&p);
-                            let ql = q.to_lowercase();
-                            if let Some(b) = self.cur() {
+                            if self.open(&p)
+                                && let Some(b) = self.cur()
+                            {
                                 let x =
                                     b.l.get(h.line)
-                                        .and_then(|l| {
-                                            let ll = l.to_lowercase();
-                                            ll.find(&ql).map(|i| ll[..i].chars().count())
-                                        })
+                                        .and_then(|l| buf::hits(l, &q).first().map(|h| h.0))
                                         .unwrap_or(0);
                                 b.goto((h.line, x));
                             }
@@ -1408,6 +1536,12 @@ impl Code {
                     crate::img::Clip::Text(t) => t,
                     _ => self.clip.clone(),
                 };
+                if t.is_empty()
+                    && let Some(m) = crate::img::trouble()
+                {
+                    self.say(m);
+                    return;
+                }
                 self.paste(&t);
                 return;
             }
@@ -1471,6 +1605,8 @@ impl Code {
                 }
             }
             MouseEventKind::Down(_) | MouseEventKind::Drag(_) => {
+                self.confirm = None;
+                self.asked = None;
                 let drag = matches!(m.kind, MouseEventKind::Drag(_));
                 if hit(hs.tree) && !drag {
                     let i = self.tree.top + usize::from(m.row - hs.tree.y);
@@ -1486,9 +1622,8 @@ impl Code {
                     }
                 } else if hit(hs.tabs) && !drag {
                     let mut x = hs.tabs.x;
-                    for i in 0..self.tabs.len() {
-                        let w = u16::try_from(self.tab_label(i).chars().count() + 2)
-                            .unwrap_or(u16::MAX);
+                    for i in self.first_tab(hs.tabs.width)..self.tabs.len() {
+                        let w = u16::try_from(self.tab_width(i)).unwrap_or(u16::MAX);
                         if m.column < x + w {
                             self.act = i;
                             self.focus = Focus::Edit;
@@ -1526,6 +1661,28 @@ impl Code {
         }
     }
 
+    /// The first tab drawn in a row `w` wide. It stays the same as long as the active tab fits, and
+    /// goes back when there is room for the tabs before it.
+    fn first_tab(&self, w: u16) -> usize {
+        let fits =
+            |a: usize, b: usize| (a..b).map(|i| self.tab_width(i)).sum::<usize>() <= usize::from(w);
+        let n = self.tabs.len();
+        let mut first = self.tab0.get().min(self.act);
+        while first < self.act && !fits(first, (self.act + 1).min(n)) {
+            first += 1;
+        }
+        while first > 0 && fits(first - 1, n) {
+            first -= 1;
+        }
+        self.tab0.set(first);
+        first
+    }
+
+    /// Columns tab `i` takes, with the space on both sides.
+    fn tab_width(&self, i: usize) -> usize {
+        unicode_width::UnicodeWidthStr::width(self.tab_label(i).as_str()) + 2
+    }
+
     fn tab_label(&self, i: usize) -> String {
         let b = &self.tabs[i];
         let n = b
@@ -1536,12 +1693,13 @@ impl Code {
         if b.dirty { format!("{n} ●") } else { n }
     }
 
-    fn carries(&self, b: &Buf, upto: usize) -> Vec<Carry> {
-        let mut hc = self.hc.borrow_mut();
-        let v = hc.entry(b.path.clone()).or_default();
-        if b.dirty {
-            v.clear();
-        }
+    /// How each line up to `upto` starts. Only the lines from the first changed one on are read again.
+    fn carries(&self, b: &Buf, upto: usize) -> std::cell::RefMut<'_, Vec<Carry>> {
+        let mut hc = std::cell::RefMut::map(self.hc.borrow_mut(), |h| {
+            h.entry(b.path.clone()).or_default()
+        });
+        let v = &mut *hc;
+        v.truncate(b.low.replace(usize::MAX).saturating_add(1));
         while v.len() <= upto.min(b.l.len()) {
             let i = v.len();
             let c = if i == 0 {
@@ -1551,7 +1709,7 @@ impl Code {
             };
             v.push(c);
         }
-        v[..=upto.min(b.l.len())].to_vec()
+        hc
     }
 
     /// Draws the view over the whole frame; `chat` is a short state of the chat behind it. Returns where the text cursor goes, if it is shown.
@@ -1601,6 +1759,8 @@ impl Code {
             if hits.is_empty() {
                 let t = if q.chars().count() < 2 {
                     "type at least two letters"
+                } else if !self.serr.is_empty() {
+                    &self.serr
                 } else {
                     "nothing found"
                 };
@@ -1649,7 +1809,11 @@ impl Code {
                 b.set_stringn(
                     r.x + 1,
                     r.y,
-                    "no matching files",
+                    if self.files.is_none() {
+                        "reading files..."
+                    } else {
+                        "no matching files"
+                    },
                     usize::from(r.width),
                     st(FA()),
                 );
@@ -1694,7 +1858,7 @@ impl Code {
             );
         }
         let mut x = r.x + tw;
-        for i in 0..self.tabs.len() {
+        for i in self.first_tab(r.width.saturating_sub(tw))..self.tabs.len() {
             let l = format!(" {} ", self.tab_label(i));
             let s = if i == self.act {
                 st(WH()).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -1732,6 +1896,10 @@ impl Code {
         t.top = t.top.min(t.rows.len().saturating_sub(h));
         let open: Vec<&PathBuf> = self.tabs.iter().map(|b| &b.path).collect();
         let b = f.buffer_mut();
+        if t.rows.is_empty() && t.loading() {
+            let w = usize::from(r.width.saturating_sub(1));
+            b.set_stringn(r.x, r.y, " reading files...", w, st(FA()));
+        }
         for (i, row) in self
             .tree
             .rows
@@ -1934,7 +2102,7 @@ impl Code {
     }
 
     fn draw_comp(&self, f: &mut Frame, at: Position) {
-        let Some(c) = &self.comp else {
+        let Some(c) = self.fresh() else {
             return;
         };
         let a = f.area();
@@ -2154,8 +2322,8 @@ impl Code {
         b.set_stringn(rx, r.y, &rt, rw, st(FA()));
     }
 
-    fn draw_help(&self, f: &mut Frame) {
-        let keys: &[(&str, &str)] = &[
+    fn help_keys(&self) -> Vec<(&'static str, &'static str)> {
+        let keys: &[(&'static str, &'static str)] = &[
             ("ctrl+p", "open a file by name"),
             ("ctrl+b", "show or hide the file tree"),
             ("tab / esc", "editor / file tree"),
@@ -2184,10 +2352,21 @@ impl Code {
             ("ctrl+arrows", "jump by word"),
             ("shift+tab", "outdent the line"),
             ("ctrl+r", "load the file again from disk"),
-            ("ctrl+l", "send the selection to the chat"),
-            ("ctrl+e", "back to the chat"),
-            ("ctrl+q", "quit (noname code) or back to the chat"),
         ];
+        let chat: &[(&str, &str)] = if self.solo {
+            &[("ctrl+q", "quit")]
+        } else {
+            &[
+                ("ctrl+l", "send the selection to the chat"),
+                ("ctrl+e", "back to the chat"),
+                ("ctrl+q", "back to the chat"),
+            ]
+        };
+        keys.iter().chain(chat).copied().collect()
+    }
+
+    fn draw_help(&self, f: &mut Frame) {
+        let keys = self.help_keys();
         let a = f.area();
         let w = 80.min(a.width);
         let h = u16::try_from(keys.len() + 4)
@@ -2211,6 +2390,29 @@ impl Code {
             );
         }
     }
+}
+
+/// Puts the view `snap` of the folder `root` into the file `f`, which keeps those of other folders.
+fn write_state(f: &str, root: &str, snap: &serde_json::Value) -> std::io::Result<()> {
+    let old = match std::fs::read_to_string(f) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut all: serde_json::Value = serde_json::from_str(&old)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    all["vim"] = snap["vim"].clone();
+    if !all["roots"].is_object() {
+        all["roots"] = serde_json::json!({});
+    }
+    all["roots"][root] = snap["view"].clone();
+    let dir = Path::new(f)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    crate::sys::private_dir(&dir).and_then(|()| crate::sys::save(f, all.to_string()))
 }
 
 /// File that keeps the open tabs of each folder and whether vim keys are on.
@@ -2273,6 +2475,323 @@ mod tests {
         c.key(Ke::new(code, m))
     }
 
+    /// A view with `a.txt` holding `t` open; its language server is off and its state stays in the scratch folder.
+    fn view(t: &str) -> (crate::scratch::Scratch, Code) {
+        let s = crate::scratch::Scratch::new("code-tab");
+        std::fs::write(s.join("a.txt"), t).unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        c.ls = false;
+        c.sf = s.join("state.json").to_string_lossy().into_owned();
+        c.open(&s.join("a.txt"));
+        (s, c)
+    }
+
+    /// Writes `t` to `p` the way another program would, with a later modification time.
+    fn rewrite(p: &Path, t: &str) {
+        std::fs::write(p, t).unwrap();
+        let at = std::time::SystemTime::now() + Duration::from_secs(2);
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(at).unwrap();
+    }
+
+    fn click(c: &mut Code, column: u16) {
+        c.hits.tabs = Rect::new(0, 0, 80, 1);
+        c.mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: M::NONE,
+        });
+    }
+
+    fn item(l: &str) -> Item {
+        Item {
+            label: l.into(),
+            detail: String::new(),
+            text: l.into(),
+            filter: l.into(),
+            sort: String::new(),
+            over: None,
+        }
+    }
+
+    #[test]
+    fn a_completion_list_ends_with_its_text() {
+        let list = |c: &mut Code| {
+            let p = c.tabs[0].path.clone();
+            c.act = 0;
+            c.tabs[0].goto((2, 4));
+            c.got_items(&p, (2, 4), "foo.", vec![item("push"), item("pop")]);
+            assert!(c.fresh().is_some());
+        };
+        let (s, mut c) = view("a\nb\nfoo.\n");
+        std::fs::write(s.join("b.txt"), "x\n").unwrap();
+        c.open(&s.join("b.txt"));
+        list(&mut c);
+        press(&mut c, K::Char('.'), M::ALT);
+        assert!(c.fresh().is_none());
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs[1].l, ["", "x"]);
+        list(&mut c);
+        click(&mut c, 9);
+        press(&mut c, K::Tab, M::NONE);
+        assert_eq!(c.act, 1);
+        assert_eq!(c.tabs[0].l[2], "foo.");
+        list(&mut c);
+        rewrite(&s.join("a.txt"), "z\n");
+        c.pt = Instant::now() - POLL;
+        c.tick();
+        press(&mut c, K::Enter, M::NONE);
+        assert_eq!(c.tabs[0].l, ["z", ""]);
+    }
+
+    #[test]
+    fn a_completion_replaces_what_the_server_names() {
+        let (_s, mut c) = view("obj.old;\n");
+        let p = c.tabs[0].path.clone();
+        c.tabs[0].goto((0, 4));
+        let it = Item {
+            over: Some((3, 3)),
+            text: "[\"my-prop\"]".into(),
+            ..item("my-prop")
+        };
+        c.got_items(&p, (0, 4), "obj.old;", vec![it]);
+        press(&mut c, K::Char('m'), M::NONE);
+        press(&mut c, K::Tab, M::NONE);
+        assert_eq!(c.tabs[0].l[0], "obj[\"my-prop\"];");
+    }
+
+    #[test]
+    fn a_late_completion_list_replaces_no_other_text() {
+        let line = "x = obj.(keep_me)";
+        let (_s, mut c) = view("x = obj.(keep_me)\n");
+        let p = c.tabs[0].path.clone();
+        c.tabs[0].goto((0, 8));
+        press(&mut c, K::End, M::NONE);
+        let it = Item {
+            over: Some((8, 0)),
+            filter: String::new(),
+            ..item("len")
+        };
+        c.got_items(&p, (0, 8), line, vec![it, item("zzz")]);
+        assert!(c.comp.is_none());
+        c.tabs[0].goto((0, 8));
+        press(&mut c, K::Char('l'), M::NONE);
+        c.got_items(&p, (0, 8), line, vec![item("len"), item("last")]);
+        assert!(c.comp.is_some());
+    }
+
+    #[test]
+    fn a_late_definition_leaves_a_typing_user_alone() {
+        let (s, mut c) = view("call\n");
+        std::fs::write(s.join("b.txt"), "def\n").unwrap();
+        let other = crate::sys::unverbatim(s.join("b.txt").canonicalize().unwrap());
+        let from = (c.tabs[0].path.clone(), (0, 0));
+        c.asked = Some(from.clone());
+        press(&mut c, K::Char('x'), M::NONE);
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!((c.act, c.tabs.len()), (0, 1));
+        let from = (from.0, (0, 1));
+        c.asked = Some(from.clone());
+        c.leave();
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!((c.act, c.tabs.len()), (0, 1), "back in the chat");
+        c.asked = Some(from.clone());
+        c.got_def(&other, (0, 0), &from);
+        assert_eq!(c.tabs[c.act].path, other);
+    }
+
+    #[test]
+    fn a_jump_to_a_file_that_does_not_open_keeps_the_cursor() {
+        let (s, mut c) = view("one\ntwo\n");
+        c.jumps.push((s.join("gone.txt"), (1, 2)));
+        press(&mut c, K::Char('o'), M::CONTROL);
+        assert_eq!(c.tabs[0].cur, (0, 0));
+        let from = (c.tabs[0].path.clone(), (0, 0));
+        c.asked = Some(from.clone());
+        c.got_def(&s.join("gone.txt"), (1, 2), &from);
+        assert_eq!((c.tabs[0].cur, c.jumps.len()), ((0, 0), 0));
+    }
+
+    #[test]
+    fn a_reload_that_fails_says_so_and_keeps_the_text() {
+        let (s, mut c) = view("keep\n");
+        std::fs::remove_file(s.join("a.txt")).unwrap();
+        for vim in [false, true] {
+            c.msg = None;
+            if vim {
+                c.ex("e!");
+            } else {
+                press(&mut c, K::Char('r'), M::CONTROL);
+            }
+            assert!(
+                c.msg
+                    .as_ref()
+                    .is_some_and(|m| m.0.starts_with("not loaded"))
+            );
+            assert_eq!(c.tabs[0].l, ["keep"]);
+        }
+    }
+
+    #[test]
+    fn the_active_tab_is_drawn_and_clicks_hit_what_is_drawn() {
+        let (s, mut c) = view("x\n");
+        for i in 0..8 {
+            let p = s.join(format!("some_long_name_{i}.txt"));
+            std::fs::write(&p, "y").unwrap();
+            c.open(&p);
+        }
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+        t.draw(|f| {
+            c.draw(f, "");
+        })
+        .unwrap();
+        let top: String = (0..100)
+            .map(|x| t.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(top.contains("some_long_name_7.txt"), "tab row {top:?}");
+        let first = top
+            .split_whitespace()
+            .find(|w| w.starts_with("some_"))
+            .unwrap();
+        c.mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column: c.hits.tabs.x + 1,
+            row: 0,
+            modifiers: M::NONE,
+        });
+        assert!(c.tabs[c.act].path.ends_with(first));
+        let was = c.tab0.get();
+        assert!(was > 0 && was == c.act);
+        t.draw(|f| {
+            c.draw(f, "");
+        })
+        .unwrap();
+        assert_eq!(c.tab0.get(), was, "a click moves no tab");
+        c.act = 0;
+        assert_eq!(c.first_tab(80), 0);
+        assert_eq!(c.first_tab(u16::MAX), 0);
+    }
+
+    #[test]
+    fn the_tree_follows_other_programs_without_scrolling() {
+        let (s, mut c) = view("x\n");
+        for i in 0..20 {
+            std::fs::write(s.join(format!("f{i:02}")), "y").unwrap();
+        }
+        c.tree.build();
+        let wait = |c: &mut Code, n: usize| {
+            for _ in 0..200 {
+                c.gt = None;
+                c.tick();
+                if c.tree.rows.len() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(c.tree.rows.len(), n);
+        };
+        wait(&mut c, 21);
+        // the user has scrolled away from the selection
+        (c.tree.sel, c.tree.top, c.tsel) = (1, 10, Some(1));
+        std::fs::write(s.join("e"), "y").unwrap();
+        wait(&mut c, 22);
+        assert_eq!((c.tree.sel, c.tree.top, c.tsel), (2, 11, Some(2)));
+        c.tree.top = 0;
+        std::fs::write(s.join("d"), "y").unwrap();
+        wait(&mut c, 23);
+        assert_eq!(
+            (c.tree.sel, c.tree.top),
+            (3, 0),
+            "the new first row is seen"
+        );
+    }
+
+    #[test]
+    fn the_view_stays_on_its_rows_when_the_selection_is_far_away() {
+        let (s, mut c) = view("x\n");
+        for i in 0..20 {
+            std::fs::write(s.join(format!("f{i:02}")), "y").unwrap();
+        }
+        c.tree.build();
+        let wait = |c: &mut Code, n: usize| {
+            for _ in 0..6_000 {
+                c.gt = None;
+                c.tick();
+                if c.tree.rows.len() == n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(c.tree.rows.len(), n);
+        };
+        let first = |c: &Code| c.tree.rows[c.tree.top].path.clone();
+        wait(&mut c, 21);
+        // the wheel has scrolled past the selection; a file appears between the two
+        (c.tree.sel, c.tree.top, c.tsel) = (0, 10, Some(0));
+        let seen = first(&c);
+        std::fs::write(s.join("e"), "y").unwrap();
+        wait(&mut c, 22);
+        assert_eq!(first(&c), seen, "added above the view, below the selection");
+        // the selection is below the view; a file appears between the two
+        (c.tree.sel, c.tree.top, c.tsel) = (20, 5, Some(20));
+        let seen = first(&c);
+        std::fs::write(s.join("f15a"), "y").unwrap();
+        wait(&mut c, 23);
+        assert_eq!(first(&c), seen, "added below the view, above the selection");
+    }
+
+    #[test]
+    fn saving_twice_overwrites_a_file_changed_on_disk() {
+        let (s, mut c) = view("one\n");
+        let p = s.join("a.txt");
+        press(&mut c, K::Char('X'), M::NONE);
+        rewrite(&p, "agent\n");
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "agent\n");
+        press(&mut c, K::Char('w'), M::CONTROL);
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "agent\n");
+        press(&mut c, K::Char('s'), M::CONTROL);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Xone\n");
+    }
+
+    #[test]
+    fn closing_asks_for_every_unsaved_tab() {
+        let (s, mut c) = view("one\n");
+        for n in ["b.txt", "c.txt"] {
+            std::fs::write(s.join(n), "x\n").unwrap();
+            c.open(&s.join(n));
+        }
+        for i in 0..3 {
+            c.act = i;
+            press(&mut c, K::Char('A'), M::NONE);
+        }
+        c.act = 0;
+        press(&mut c, K::Char('w'), M::CONTROL);
+        click(&mut c, 12);
+        assert_eq!(c.act, 1);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        c.paste("y");
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert_eq!(c.tabs.len(), 3);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert_eq!(c.tabs.len(), 2);
+        press(&mut c, K::Char('w'), M::CONTROL);
+        assert_eq!(c.tabs.len(), 2);
+    }
+
+    #[test]
+    fn demo_leaves_a_short_file_alone() {
+        let s = crate::scratch::Scratch::new("code-demo");
+        std::fs::write(s.join("a.txt"), "one line\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        press(&mut c, K::Enter, M::NONE);
+        c.demo();
+        assert!(c.heads.is_empty());
+        assert!(c.comp.is_none());
+    }
+
     #[test]
     fn opens_edits_saves_and_closes() {
         let s = crate::scratch::Scratch::new("code-view");
@@ -2294,6 +2813,15 @@ mod tests {
         assert_eq!(press(&mut c, K::Char('q'), M::CONTROL), Out::Quit);
         press(&mut c, K::Char('w'), M::CONTROL);
         assert!(c.tabs.is_empty());
+    }
+
+    #[test]
+    fn help_in_noname_code_has_no_chat_keys() {
+        let s = crate::scratch::Scratch::new("code-help");
+        let solo = Code::new(s.path(), /* solo = */ true).help_keys();
+        assert!(!solo.iter().any(|(_, d)| d.contains("chat")));
+        let over = Code::new(s.path(), /* solo = */ false).help_keys();
+        assert!(over.iter().any(|(k, _)| *k == "ctrl+e"));
     }
 
     #[test]
@@ -2344,9 +2872,73 @@ mod tests {
         for ch in "eng".chars() {
             press(&mut c, K::Char(ch), M::NONE);
         }
+        let t0 = Instant::now();
+        while c.frx.is_some() && t0.elapsed() < Duration::from_secs(30) {
+            c.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         press(&mut c, K::Enter, M::NONE);
         assert_eq!(c.tabs.len(), 1);
         assert!(c.tabs[0].path.ends_with("src/engine.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_open_does_not_wait_for_git() {
+        let s = crate::scratch::Scratch::new("code-slow-git");
+        std::fs::write(s.join("engine.rs"), "x").unwrap();
+        let run = |c: &str, a: &[&str]| {
+            let o = std::process::Command::new(c)
+                .args(a)
+                .current_dir(s.path())
+                .output();
+            assert!(o.unwrap().status.success(), "{c} {a:?}");
+        };
+        run("git", &["init", "-q"]);
+        std::fs::create_dir_all(s.join(".git/info")).unwrap();
+        // git waits here until somebody writes: a listing that takes until the keys are through
+        let x = s.join(".git/info/exclude");
+        if x.exists() {
+            std::fs::remove_file(&x).unwrap();
+        }
+        run("mkfifo", &[&x.to_string_lossy()]);
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let w = std::thread::spawn(move || {
+            let free = gate.recv_timeout(Duration::from_secs(60)).is_ok();
+            drop(std::fs::File::options().write(true).open(&x).unwrap());
+            std::fs::remove_file(&x).unwrap();
+            free
+        });
+        let mut c = Code::new(s.path(), /* solo = */ true);
+        c.ls = false;
+        press(&mut c, K::Char('p'), M::CONTROL);
+        press(&mut c, K::Char('e'), M::NONE);
+        press(&mut c, K::Enter, M::NONE);
+        assert!(matches!(c.prompt, Some(Prompt::Open { .. })));
+        assert!(go.send(()).is_ok());
+        assert!(w.join().unwrap(), "the keys waited for git");
+        let hit = |c: &Code| matches!(&c.prompt, Some(Prompt::Open { hits, .. }) if hits.iter().any(|h| h == "engine.rs"));
+        let t0 = Instant::now();
+        while !hit(&c) && t0.elapsed() < Duration::from_secs(30) {
+            c.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hit(&c), "the file never shows up");
+    }
+
+    #[test]
+    fn typing_at_the_end_of_a_long_file_keeps_the_colouring() {
+        let (_s, mut c) = view(&"let a = 1; // note\n".repeat(100));
+        c.tabs[0].lang = hl::Lang::of(Path::new("a.rs"));
+        drop(c.carries(&c.tabs[0], 100));
+        // a mark that survives only while the lines above the edit are not read again
+        c.hc.borrow_mut().get_mut(&c.tabs[0].path).unwrap()[10] = Carry::Block;
+        press(&mut c, K::End, M::CONTROL);
+        press(&mut c, K::Char('a'), M::NONE);
+        assert_eq!(c.carries(&c.tabs[0], 100)[10], Carry::Block);
+        c.tabs[0].goto((0, 0));
+        press(&mut c, K::Char('a'), M::NONE);
+        assert_eq!(c.carries(&c.tabs[0], 100)[10], Carry::None);
     }
 
     #[test]
@@ -2363,11 +2955,13 @@ mod tests {
             text: l.into(),
             filter: l.into(),
             sort: String::new(),
+            over: None,
         };
         let tp = c.tabs[0].path.clone();
         c.got_items(
             &tp,
             (0, 16),
+            "fn main() { v.pu }",
             vec![it("len"), it("push"), it("push_str"), it("pop")],
         );
         let shown: Vec<&str> = c
@@ -2428,16 +3022,33 @@ mod tests {
     }
 
     #[test]
+    fn highlighting_follows_undo_and_reload() {
+        let (s, mut c) = view("int a;\nint b;\n");
+        c.tabs[0].lang = hl::Lang::of(Path::new("a.c"));
+        let start = |c: &Code| c.carries(&c.tabs[0], 1)[1];
+        assert_eq!(start(&c), Carry::None);
+        press(&mut c, K::Char('/'), M::NONE);
+        press(&mut c, K::Char('*'), M::NONE);
+        assert_eq!(start(&c), Carry::Block);
+        press(&mut c, K::Char('z'), M::CONTROL);
+        assert!(!c.dirty());
+        assert_eq!(start(&c), Carry::None);
+        std::fs::write(s.join("a.txt"), "/*\n*/\n").unwrap();
+        press(&mut c, K::Char('r'), M::CONTROL);
+        assert_eq!(start(&c), Carry::Block);
+    }
+
+    #[test]
     fn searches_text_in_all_files() {
         let s = crate::scratch::Scratch::new("code-grep");
-        std::fs::write(s.join("x.txt"), "one\nNeedle here\n").unwrap();
-        let hits = tree::hits("x.txt:2:  Needle here\nbroken line\n");
+        std::fs::write(s.join("x.txt"), "one\nİ Needle here\n").unwrap();
+        let hits = tree::hits("x.txt:2:  İ Needle here\nbroken line\n");
         assert_eq!(
             hits,
             [Hit {
                 rel: "x.txt".into(),
                 line: 1,
-                text: "Needle here".into()
+                text: "İ Needle here".into()
             }]
         );
         let mut c = Code::new(s.path(), /* solo = */ false);
@@ -2447,7 +3058,7 @@ mod tests {
             sel: 0,
         });
         press(&mut c, K::Enter, M::NONE);
-        assert_eq!(c.tabs[0].cur, (1, 0));
+        assert_eq!(c.tabs[0].cur, (1, 2));
     }
 
     #[test]
@@ -2473,6 +3084,76 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\nthree\ntwo\n");
     }
 
+    /// A view of `t` after `ks` typed with vim keys on.
+    fn vim_view(t: &str, ks: &str) -> (crate::scratch::Scratch, Code) {
+        let (s, mut c) = view(t);
+        press(&mut c, K::F(2), M::NONE);
+        for ch in ks.chars() {
+            press(&mut c, K::Char(ch), M::NONE);
+        }
+        (s, c)
+    }
+
+    #[test]
+    fn copy_and_cut_take_all_of_a_visual_selection() {
+        for (ks, clip, left) in [
+            ("vll", "abc", "def"),
+            ("lllvhh", "bcd", "aef"),
+            ("v", "a", "bcdef"),
+        ] {
+            let (_s, mut c) = vim_view("abcdef\n", ks);
+            press(&mut c, K::Char('c'), M::CONTROL);
+            assert_eq!(c.clip, clip);
+            press(&mut c, K::Char('x'), M::CONTROL);
+            assert_eq!(c.clip, clip);
+            assert_eq!(c.tabs[0].l, [left]);
+            press(&mut c, K::Char('x'), M::NONE);
+            assert_eq!(c.tabs[0].l[0].len(), left.len() - 1, "back in normal mode");
+        }
+        let (_s, mut c) = vim_view("abcdef\n", "vll");
+        c.paste("X");
+        assert_eq!(c.tabs[0].l, ["Xdef"]);
+    }
+
+    #[test]
+    fn copy_takes_all_of_a_mouse_selection_with_vim_keys() {
+        for key in ['c', 'x'] {
+            let (_s, mut c) = vim_view("abcdef\n", "");
+            c.tabs[0].anc = Some((0, 0));
+            c.tabs[0].cur = (0, 6);
+            press(&mut c, K::Char(key), M::CONTROL);
+            assert_eq!(c.clip, "abcdef", "ctrl+{key}");
+        }
+    }
+
+    #[test]
+    fn pasting_over_whole_lines_keeps_their_place() {
+        for (ks, want) in [
+            ("yyGVp", &["one", "two", "one"][..]),
+            ("yyjVp", &["one", "one", "three"]),
+            ("yyjVjp", &["one", "one"]),
+            ("yyVGp", &["one"]),
+            ("ylGVp", &["one", "two", "o"]),
+        ] {
+            let (_s, c) = vim_view("one\ntwo\nthree\n", ks);
+            assert_eq!(c.tabs[0].l, want, "{ks}");
+        }
+    }
+
+    #[test]
+    fn tabs_saved_under_a_prefixed_windows_root_come_back() {
+        let s = crate::scratch::Scratch::new("code-keep-prefix");
+        std::fs::write(s.join("b.rs"), "x\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.sf = s.join("state.json").to_string_lossy().into_owned();
+        let key = format!(r"\\?\{}", c.tree.root.display());
+        let tab = serde_json::json!({"path": c.tree.root.join("b.rs")});
+        let all = serde_json::json!({"roots": {key: {"tabs": [tab]}}});
+        std::fs::write(&c.sf, all.to_string()).unwrap();
+        c.restore();
+        assert_eq!(c.tabs.len(), 1);
+    }
+
     #[test]
     fn tabs_survive_a_restart() {
         let s = crate::scratch::Scratch::new("code-keep");
@@ -2489,6 +3170,7 @@ mod tests {
         c.tabs[0].goto((2, 1));
         press(&mut c, K::F(2), M::NONE);
         c.persist();
+        c.disk.wait(Duration::from_secs(30));
         let mut d = Code::new(s.path(), /* solo = */ false);
         d.sf = sf;
         d.restore();

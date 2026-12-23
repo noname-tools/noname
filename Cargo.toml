@@ -1,13 +1,13 @@
 [package]
 name = "noname"
-version = "0.3.8"
+version = "0.4.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/noname-tools/noname"
-description = "A quiet terminal UI (TUI) for Claude Code, written in Rust"
+description = "A quiet terminal UI (TUI) for Claude Code, written in Rust, with themes, animated backgrounds and a built-in code editor"
 readme = "README.md"
 keywords = ["claude", "claude-code", "tui", "terminal", "ai"]
-categories = ["command-line-utilities"]
+categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.88"
 exclude = ["assets/*", "packaging/*", ".github/*"]
 
@@ -27,7 +27,7 @@ unwrap_used = "warn"
 [dependencies]
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color"] }
 unicode-width = "0.2"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 vt100 = "0.15"
 
@@ -54,7 +54,7 @@ strip = true
 [package.metadata.deb]
 maintainer = "Silvertree2010 <silvertreexsing@gmail.com>"
 copyright = "Silvertree2010"
-extended-description = "noname drives the official Claude Code CLI in the background and draws its own calm terminal interface on top."
+extended-description = "noname drives the official Claude Code CLI in the background and draws its own quiet terminal interface on top: themes, animated backgrounds, a built-in code editor, image paste and live usage bars."
 section = "utils"
 priority = "optional"
 depends = ""
@@ -70,3 +70,14 @@ assets = [
     { source = "README.md", dest = "/usr/share/doc/noname/README.md", mode = "644", doc = true },
     { source = "LICENSE", dest = "/usr/share/licenses/noname/LICENSE", mode = "644", doc = true },
 ]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/noname-{ target }{ archive-suffix }"
+bin-dir = "noname{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"

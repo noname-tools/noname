@@ -1,0 +1,95 @@
+[
+    U(
+        "hello there",
+        "14:02",
+    ),
+    Ask(
+        Ask {
+            cmd: "bash  ls",
+            ans: Some(
+                'y',
+            ),
+            grant: [
+                "only this one, Claude has no rule for it",
+            ],
+        },
+    ),
+    Ask(
+        Ask {
+            cmd: "edit  /x/a.rs",
+            ans: Some(
+                'a',
+            ),
+            grant: [
+                "mode accept edits  ·  for this session",
+            ],
+        },
+    ),
+    Qa(
+        "Which one?",
+        "blue",
+    ),
+    T(
+        "1. do it",
+    ),
+    Qa(
+        "Ready to code?",
+        "yes, accept edits",
+    ),
+    Ask(
+        Ask {
+            cmd: "bash  rm x",
+            ans: Some(
+                'w',
+            ),
+            grant: [
+                "only this one, Claude has no rule for it",
+            ],
+        },
+    ),
+    Ask(
+        Ask {
+            cmd: "bash  rm y",
+            ans: Some(
+                'n',
+            ),
+            grant: [
+                "only this one, Claude has no rule for it",
+            ],
+        },
+    ),
+    Sys(
+        "interrupted",
+    ),
+    Sys(
+        "/compact",
+    ),
+    U(
+        "second message",
+        "14:04",
+    ),
+]
+busy true ctx 34 h5 12 d7 4
+model opus 5.5 effs high
+todo []
+ask None
+qa None
+sug None
+toast None
+tasks []
+tokens 0 4000 0 4000
+hooks []
+mode 1
+
+--- sent to claude ---
+{"message":{"content":"hello there","role":"user"},"type":"user"}
+{"response":{"request_id":"p1","response":{"behavior":"allow","updatedInput":{"command":"ls"}},"subtype":"success"},"type":"control_response"}
+{"response":{"request_id":"p2","response":{"behavior":"allow","updatedInput":{"file_path":"/x/a.rs","new_string":"b","old_string":"a"},"updatedPermissions":[{"destination":"session","mode":"acceptEdits","type":"setMode"}]},"subtype":"success"},"type":"control_response"}
+{"response":{"request_id":"q1","response":{"behavior":"allow","updatedInput":{"answers":{"Which one?":"blue"},"questions":[{"header":"pick","multiSelect":false,"options":[{"description":"warm","label":"red"},{"description":"cold","label":"blue"}],"question":"Which one?"}]}},"subtype":"success"},"type":"control_response"}
+{"response":{"request_id":"pl1","response":{"behavior":"allow","updatedInput":{"plan":"1. do it"},"updatedPermissions":[{"destination":"session","mode":"acceptEdits","type":"setMode"}]},"subtype":"success"},"type":"control_response"}
+{"response":{"request_id":"p4","response":{"behavior":"deny","message":"The user denied this action."},"subtype":"success"},"type":"control_response"}
+{"response":{"error":"unsupported","request_id":"x1","subtype":"error"},"type":"control_response"}
+{"request":{"subtype":"interrupt"},"request_id":"int-1","type":"control_request"}
+{"message":{"content":"/compact","role":"user"},"type":"user"}
+{"message":{"content":"second message","role":"user"},"type":"user"}
+{"request":{"subtype":"rewind_files","user_message_id":"u-1"},"request_id":"rwf-2","type":"control_request"}

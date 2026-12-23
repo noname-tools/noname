@@ -39,8 +39,15 @@ pub enum Up {
 
 /// Name of the package manager that owns this install, or `None` when noname updates itself.
 pub fn managed() -> Option<&'static str> {
+    if in_docker(std::path::Path::new("/")) {
+        return Some("the docker image");
+    }
     let p = std::env::current_exe().ok()?;
     owner(&p.to_string_lossy(), CHANNEL)
+}
+
+fn in_docker(root: &std::path::Path) -> bool {
+    cfg!(unix) && root.join(".dockerenv").exists()
 }
 
 /// Package manager that owns a binary at path `p` built for `channel`, or `None` when noname updates itself.
@@ -108,6 +115,11 @@ impl Track {
         }
     }
 
+    /// The choice before this one, the other way round from [`Track::next`].
+    pub fn prev(self) -> Track {
+        self.next().next()
+    }
+
     fn parse(s: &str) -> Track {
         match s.trim() {
             "off" => Track::Off,
@@ -117,15 +129,27 @@ impl Track {
     }
 }
 
-/// The update track: `off` when `NONAME_NO_UPDATE` is set, otherwise the `autoupdate` config file, stable by default.
+/// The update track: `off` when `NONAME_NO_UPDATE` is set to a true value, otherwise the `autoupdate` config file, stable by default.
 pub fn track() -> Track {
-    if std::env::var("NONAME_NO_UPDATE").is_ok() {
+    if no_update_env() {
         return Track::Off;
     }
     std::fs::read_to_string(sys::cfgfile("autoupdate"))
         .map(|s| Track::parse(&s))
         // lint-allow(result-to-default): no config file yet, or an unreadable one, means the stable track
         .unwrap_or(Track::Stable)
+}
+
+/// Whether `NONAME_NO_UPDATE` turns updates off, whatever the config file says.
+pub(crate) fn no_update_env() -> bool {
+    std::env::var("NONAME_NO_UPDATE").is_ok_and(|v| env_on(&v))
+}
+
+fn env_on(v: &str) -> bool {
+    !matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
 }
 
 /// Whether automatic updates are on.
@@ -157,9 +181,9 @@ fn save_cfg(name: &str, text: &str) -> std::io::Result<()> {
     sys::save(&f, text)
 }
 
-/// Best-effort removal of a leftover file or folder; the next update retries what is left.
+/// Best-effort removal of a leftover file, or of a folder in the cache folder; the next update retries what is left.
 fn rm(p: &Path) {
-    let _ = std::fs::remove_file(p).or_else(|_| std::fs::remove_dir_all(p));
+    sys::rm_in(p, &sys::cachedir());
 }
 
 fn now() -> u64 {
@@ -180,32 +204,13 @@ pub fn due() -> bool {
 }
 
 fn cache() -> PathBuf {
-    #[cfg(windows)]
-    if let Ok(a) = std::env::var("LOCALAPPDATA") {
-        return Path::new(&a).join("noname").join("src");
-    }
-    let b = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| format!("{}/.cache", sys::home()));
-    Path::new(&b).join("noname").join("src")
+    sys::cachedir().join("src")
 }
 
-fn quiet(c: &mut Command) -> &mut Command {
-    sys::guard(c)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-}
+const OFFLINE: &str = "could not reach github  ·  check your internet, or try again in an hour";
 
 fn ok(c: &mut Command) -> bool {
-    match quiet(c).spawn() {
-        Ok(mut ch) => {
-            crate::live::track_child(&ch);
-            let r = ch.wait().is_ok_and(|s| s.success());
-            crate::live::untrack_pid(ch.id() as i32);
-            r
-        }
-        Err(_) => false,
-    }
+    sys::ran(c.env("GIT_TERMINAL_PROMPT", "0"))
 }
 
 fn out(c: &mut Command) -> String {
@@ -220,12 +225,56 @@ fn out(c: &mut Command) -> String {
         .unwrap_or_default()
 }
 
-/// Deletes the old executable left behind by the last update on Windows; does nothing on other systems.
+/// Deletes the old executables left behind by updates on Windows, except those still running; does
+/// nothing on other systems.
 pub fn cleanup() {
-    #[cfg(windows)]
-    if let Ok(e) = std::env::current_exe() {
-        rm(&e.with_extension("old.exe"));
+    if cfg!(windows)
+        && let Ok(e) = std::env::current_exe()
+    {
+        sweep(&e);
     }
+}
+
+/// Removes every executable next to `me` that `aside` can have named. One that still runs cannot be
+/// removed and stays until a later start.
+fn sweep(me: &Path) {
+    let (Some(dir), Some(stem)) = (me.parent(), me.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    // lint-allow(swallowed-error): without the listing the old files only stay until a later start
+    let Ok(found) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for f in found.flatten() {
+        if f.file_name().to_str().is_some_and(|n| is_old(stem, n)) {
+            rm(&f.path());
+        }
+    }
+}
+
+/// Whether `name` is `<stem>.old.exe` or `<stem>.old.<number>.exe`, and nothing a user may have made.
+fn is_old(stem: &str, name: &str) -> bool {
+    name.strip_prefix(stem)
+        .and_then(|r| r.strip_prefix(".old."))
+        .is_some_and(|r| {
+            r == "exe"
+                || r.strip_suffix(".exe")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Where the running `me` moves to make room for its successor: the first such name that is free. A
+/// running older noname keeps its file, so one fixed name would block every later update.
+fn aside(me: &Path) -> PathBuf {
+    let numbered = (1..1000).map(|n| me.with_extension(format!("old.{n}.exe")));
+    for o in std::iter::once(me.with_extension("old.exe")).chain(numbered) {
+        rm(&o);
+        if !o.exists() {
+            return o;
+        }
+    }
+    // a thousand of them running: the rename onto this one fails and says why
+    me.with_extension("old.exe")
 }
 
 /// Starts an update check on a background thread and returns the receiver for its single `Up` result. `force` lets a source build with uncommitted changes update too.
@@ -270,7 +319,14 @@ fn lock_at(p: &Path) -> Option<Lock> {
     None
 }
 
+/// Whether the lock `p` holds nobody back: the noname that wrote it is gone, or it is over two hours old.
 fn stale(p: &Path) -> bool {
+    // a lock without a number was made a moment ago and is still being written
+    let dead =
+        std::fs::read_to_string(p).is_ok_and(|s| s.trim().parse().is_ok_and(|id| !sys::alive(id)));
+    if dead {
+        return true;
+    }
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         // lint-allow(swallowed-error): a lock whose age cannot be read does not count as stale
@@ -282,6 +338,9 @@ fn stale(p: &Path) -> bool {
 fn run(force: bool) -> Up {
     if let Some(m) = managed() {
         return Up::Skip(format!("updates come from {m}"));
+    }
+    if no_update_env() {
+        return Up::Skip("NONAME_NO_UPDATE turns updates off".into());
     }
     let Some(_l) = lock_at(&cache().with_file_name("update.lock")) else {
         return Up::Skip("another noname is updating".into());
@@ -311,7 +370,7 @@ fn run(force: bool) -> Up {
             .arg(&c)
             .args(["fetch", "--quiet", "origin"]))
         {
-            return Up::Fail("could not reach github".into());
+            return Up::Fail(OFFLINE.into());
         }
     } else {
         rm(&c);
@@ -320,7 +379,7 @@ fn run(force: bool) -> Up {
             let _ = std::fs::create_dir_all(p);
         }
         if !ok(Command::new(&git).args(["clone", "--quiet", URL]).arg(&c)) {
-            return Up::Fail("could not reach github".into());
+            return Up::Fail(OFFLINE.into());
         }
     }
     let remote = out(Command::new(&git)
@@ -365,7 +424,10 @@ fn run(force: bool) -> Up {
         return Up::Fail("unknown install path".into());
     };
     if let Err(e) = swap(&nb, &me) {
-        return Up::Fail(format!("install failed: {e}"));
+        return Up::Fail(format!(
+            "the new version was not installed: {}  ·  check that you may write the noname program",
+            sys::why(&e)
+        ));
     }
     Up::Ready(remote.chars().take(7).collect())
 }
@@ -401,16 +463,17 @@ fn put(nb: &Path, me: &Path, tmp: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    #[cfg(windows)]
-    let old = {
-        let o = me.with_extension("old.exe");
-        rm(&o);
+    // Windows does not replace a running program, but lets it be renamed
+    let old = if cfg!(windows) {
+        let o = aside(me);
         std::fs::rename(me, &o)?;
-        o
+        Some(o)
+    } else {
+        None
     };
     let r = std::fs::rename(tmp, me);
-    #[cfg(windows)]
-    if let Err(e) = &r
+    if let Some(old) = old
+        && let Err(e) = &r
         && let Err(b) = std::fs::rename(&old, me)
     {
         return Err(std::io::Error::new(
@@ -424,15 +487,43 @@ fn put(nb: &Path, me: &Path, tmp: &Path) -> std::io::Result<()> {
     r
 }
 
+/// Whether version `a` is newer than `b` in semver order: the numbers decide first, and a pre-release (`0.4.0-rc1`) comes before the same version without a suffix.
 fn newer(a: &str, b: &str) -> bool {
+    use std::cmp::Ordering;
     let p = |s: &str| {
-        s.trim_start_matches('v')
-            .split(['.', '-'])
+        let s = s.trim_start_matches('v');
+        let s = s.split_once('+').map_or(s, |(v, _)| v);
+        let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p)));
+        let n = core
+            .split('.')
             // lint-allow(result-to-default): a part of a tag that is not a number sorts as 0
             .map(|x| x.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (
+            n,
+            pre.map(|p| p.split('.').map(str::to_string).collect::<Vec<_>>()),
+        )
     };
-    p(a) > p(b)
+    // semver: numeric identifiers compare as numbers and sort before alphanumeric ones
+    let ident = |x: &str, y: &str| match (x.parse::<u64>(), y.parse::<u64>()) {
+        (Ok(i), Ok(j)) => i.cmp(&j),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => x.cmp(y),
+    };
+    let ((na, pa), (nb, pb)) = (p(a), p(b));
+    let o = na.cmp(&nb).then_with(|| match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => x
+            .iter()
+            .zip(&y)
+            .map(|(i, j)| ident(i, j))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
+    });
+    o == Ordering::Greater
 }
 
 fn release(t: Track) -> Up {
@@ -444,22 +535,26 @@ fn release(t: Track) -> Up {
     };
     // lint-allow(drop-call-result): a stamp that cannot be saved only means the next start checks again
     let _ = save_cfg("update-check", &now().to_string());
-    let api = URL.replace("https://github.com/", "https://api.github.com/repos/")
-        + "/releases?per_page=50";
-    let j = out(Command::new(&curl).args([
-        "-fsSL",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-A",
-        "noname-updater",
-        &api,
-    ]));
-    let Ok(serde_json::Value::Array(all)) = serde_json::from_str::<serde_json::Value>(&j) else {
-        return Up::Fail("could not reach github".into());
+    let api = URL.replace("https://github.com/", "https://api.github.com/repos/") + "/releases";
+    let found = find(t, |page| {
+        let j = out(Command::new(&curl).args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-A",
+            "noname-updater",
+            &format!("{api}?per_page={PER_PAGE}&page={page}"),
+        ]));
+        match serde_json::from_str::<serde_json::Value>(&j) {
+            Ok(serde_json::Value::Array(a)) => Some(a),
+            _ => None,
+        }
+    });
+    let (tag, v) = match found {
+        Ok(f) => f,
+        Err(e) => return e,
     };
-    let Some((tag, v)) = pick(&all, t) else {
-        return Up::Skip(format!("no {} release yet", t.name()));
-    };
+    let v = &v;
     if !newer(&tag, VERSION) {
         return Up::Current;
     }
@@ -499,6 +594,37 @@ fn release(t: Track) -> Up {
     r
 }
 
+/// Releases asked for per page of the GitHub release list (its maximum).
+const PER_PAGE: usize = 100;
+/// Pages of the release list read at most before giving up on a track.
+const PAGES: u32 = 5;
+
+/// The newest release on track `t`, reading the release list one page at a time with `get(page)` (from 1) until a page holds one; `Err` is the result to report when the list cannot be read or has none.
+fn find(
+    t: Track,
+    mut get: impl FnMut(u32) -> Option<Vec<serde_json::Value>>,
+) -> Result<(String, serde_json::Value), Up> {
+    let mut all = Vec::new();
+    for page in 1..=PAGES {
+        let Some(mut p) = get(page) else {
+            return Err(Up::Fail(OFFLINE.into()));
+        };
+        let end = p.len() < PER_PAGE;
+        all.append(&mut p);
+        if let Some((tag, r)) = pick(&all, t) {
+            return Ok((tag, r.clone()));
+        }
+        if end {
+            return Err(Up::Skip(format!("no {} release yet", t.name())));
+        }
+    }
+    Err(Up::Skip(format!(
+        "no {} release in the newest {} releases",
+        t.name(),
+        all.len()
+    )))
+}
+
 /// The newest published release on track `t` as (tag, release); drafts are skipped, and the stable track only takes releases that have a stable tag and are not marked as pre-release.
 fn pick(all: &[serde_json::Value], t: Track) -> Option<(String, &serde_json::Value)> {
     all.iter()
@@ -515,7 +641,7 @@ fn fetch(curl: &Path, tar: &Path, url: &str, want: &str, d: &Path, name: &str, t
         .arg(&arc)
         .arg(url))
     {
-        return Up::Fail("download failed".into());
+        return Up::Fail("the download failed  ·  check your internet and try again".into());
     }
     match std::fs::read(&arc) {
         Ok(b) if hex(&Sha256::digest(&b)) == want => {}
@@ -535,7 +661,10 @@ fn fetch(curl: &Path, tar: &Path, url: &str, want: &str, d: &Path, name: &str, t
         return Up::Fail("unknown install path".into());
     };
     if let Err(e) = swap(&nb, &me) {
-        return Up::Fail(format!("install failed: {e}"));
+        return Up::Fail(format!(
+            "the new version was not installed: {}  ·  check that you may write the noname program",
+            sys::why(&e)
+        ));
     }
     Up::Ready(tag)
 }
@@ -558,6 +687,24 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_docker_container_counts_as_managed() {
+        let s = crate::scratch::Scratch::new("upd-docker");
+        assert!(!in_docker(s.path()));
+        std::fs::write(s.join(".dockerenv"), "").unwrap();
+        assert_eq!(in_docker(s.path()), cfg!(unix));
+    }
+
+    #[test]
+    fn no_update_counts_only_true_values() {
+        for v in ["1", "yes", "true", "on", "x"] {
+            assert!(env_on(v), "{v}");
+        }
+        for v in ["", "0", "false", "no", "off", " OFF "] {
+            assert!(!env_on(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn finds_the_sum_of_one_file() {
@@ -585,6 +732,23 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_only_holds_while_its_noname_runs() {
+        let s = crate::scratch::Scratch::new("upd-stale");
+        let p = s.join("update.lock");
+        std::fs::write(&p, i32::MAX.to_string()).unwrap();
+        let l = lock_at(&p);
+        assert!(l.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(l);
+        // no number yet: another noname is just writing it
+        std::fs::write(&p, "").unwrap();
+        assert!(lock_at(&p).is_none());
+    }
+
+    #[test]
     fn swap_puts_the_new_binary_in_place() {
         let s = crate::scratch::Scratch::new("upd-swap");
         let d = s.path();
@@ -604,6 +768,45 @@ mod tests {
     }
 
     #[test]
+    fn an_old_program_that_cannot_go_does_not_block_the_next_update() {
+        let s = crate::scratch::Scratch::new("upd-aside");
+        let me = s.join("me.exe");
+        assert_eq!(aside(&me), s.join("me.old.exe"));
+        std::fs::write(s.join("me.old.exe"), "").unwrap();
+        assert_eq!(aside(&me), s.join("me.old.exe"));
+        // a folder that is not empty cannot be removed, as a running program cannot on Windows
+        std::fs::create_dir_all(s.join("me.old.exe/x")).unwrap();
+        assert_eq!(aside(&me), s.join("me.old.1.exe"));
+        std::fs::create_dir_all(s.join("me.old.1.exe/x")).unwrap();
+        assert_eq!(aside(&me), s.join("me.old.2.exe"));
+    }
+
+    #[test]
+    fn cleanup_removes_old_programs_and_nothing_else() {
+        let s = crate::scratch::Scratch::new("upd-sweep");
+        let gone = ["me.old.exe", "me.old.1.exe", "me.old.42.exe"];
+        let kept = [
+            "me.exe",
+            "me.new.7",
+            "me.old.x.exe",
+            "me.old..exe",
+            "me.old.exe.bak",
+            "me.older.exe",
+            "other.old.exe",
+        ];
+        for n in gone.iter().chain(&kept) {
+            std::fs::write(s.join(n), "").unwrap();
+        }
+        sweep(&s.join("me.exe"));
+        for n in gone {
+            assert!(!s.join(n).exists(), "{n}");
+        }
+        for n in kept {
+            assert!(s.join(n).exists(), "{n}");
+        }
+    }
+
+    #[test]
     fn stable_releases_end_in_zero() {
         assert!(stable("0.4.0"));
         assert!(stable("v1.0.0"));
@@ -613,6 +816,20 @@ mod tests {
         assert!(!stable("0.3.21"));
         assert!(!stable("v0.3.10"));
         assert!(!stable("0.4.0-rc1"));
+    }
+
+    #[test]
+    fn a_pre_release_is_older_than_its_release() {
+        assert!(newer("0.4.0", "0.4.0-rc1"));
+        assert!(!newer("0.4.0-rc1", "0.4.0"));
+        assert!(newer("v0.4.1", "0.4.0"));
+        assert!(newer("0.4.0-rc.2", "0.4.0-rc.1"));
+        assert!(newer("0.4.0-rc.10", "0.4.0-rc.2"));
+        assert!(newer("0.4.0-rc.1", "0.4.0-rc"));
+        assert!(newer("0.4.0-beta", "0.4.0-alpha"));
+        assert!(newer("0.4.0-rc1", "0.3.21"));
+        assert!(!newer("0.4.0", "v0.4.0"));
+        assert!(!newer("0.4.0+b2", "0.4.0+b1"));
     }
 
     #[test]
@@ -626,6 +843,37 @@ mod tests {
         assert_eq!(pick(&all, Track::Stable).unwrap().0, "v0.4.0");
         assert_eq!(pick(&all, Track::Nightly).unwrap().0, "v0.6.0");
         assert!(pick(&all[3..4], Track::Stable).is_none());
+    }
+
+    #[test]
+    fn a_stable_release_past_the_first_page_is_found() {
+        let rel = |g: &str| serde_json::json!({"tag_name": g, "draft": false});
+        let nightly = |n: usize| (0..n).map(|i| rel(&format!("v0.5.{}", i + 1))).collect();
+        let mut asked = Vec::new();
+        let tag = find(Track::Stable, |p| {
+            asked.push(p);
+            match p {
+                1 => Some(nightly(PER_PAGE)),
+                _ => Some(vec![rel("v0.4.3"), rel("v0.4.0")]),
+            }
+        })
+        .map(|f| f.0)
+        .ok();
+        assert_eq!(tag.as_deref(), Some("v0.4.0"));
+        assert_eq!(asked, [1, 2]);
+        let tag = find(Track::Nightly, |_| Some(nightly(PER_PAGE)))
+            .map(|f| f.0)
+            .ok();
+        assert_eq!(tag, Some(format!("v0.5.{PER_PAGE}")));
+        assert!(matches!(
+            find(Track::Stable, |_| Some(nightly(3))),
+            Err(Up::Skip(m)) if m == "no stable release yet"
+        ));
+        assert!(matches!(
+            find(Track::Stable, |_| Some(nightly(PER_PAGE))),
+            Err(Up::Skip(m)) if m == format!("no stable release in the newest {} releases", PER_PAGE * PAGES as usize)
+        ));
+        assert!(matches!(find(Track::Stable, |_| None), Err(Up::Fail(_))));
     }
 
     #[test]

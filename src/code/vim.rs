@@ -33,6 +33,8 @@ pub enum Act {
     Yank(String),
     /// Put the clipboard after (`p`) or before (`P`) the cursor.
     Paste(bool),
+    /// Put the clipboard in place of these lines, first and last (`p` in visual line mode).
+    Over(usize, usize),
 }
 
 /// Vim state: mode, pending count, operator and prefix.
@@ -40,6 +42,8 @@ pub struct Vim {
     /// Current mode.
     pub mode: Mode,
     cnt: usize,
+    /// Count typed before the operator; it multiplies the one typed after it.
+    ocnt: usize,
     op: Option<char>,
     pre: Option<char>,
 }
@@ -111,11 +115,22 @@ fn word_fwd(b: &Buf, mut p: Pos) -> Pos {
     p
 }
 
-/// End of the current or next word (`e`).
-fn word_end(b: &Buf, mut p: Pos) -> Pos {
-    if let Some(n) = next(b, p) {
-        p = n;
+/// Where an operator over `n` words ends (`dw`): like `w`, but the last word does not take its line end along.
+fn word_span(b: &Buf, mut p: Pos, n: usize) -> Pos {
+    for _ in 1..n {
+        p = word_fwd(b, p);
     }
+    let q = word_fwd(b, p);
+    if q.0 == p.0 { q } else { (p.0, b.len(p.0)) }
+}
+
+/// End of the current or next word (`e`).
+fn word_end(b: &Buf, p: Pos) -> Pos {
+    word_last(b, next(b, p).unwrap_or(p))
+}
+
+/// Last character of the word at `p`, or of the next one when `p` is on a blank.
+fn word_last(b: &Buf, mut p: Pos) -> Pos {
     while cls(b, p) == 0 {
         match next(b, p) {
             Some(n) => p = n,
@@ -186,6 +201,7 @@ impl Vim {
         Vim {
             mode: Mode::Normal,
             cnt: 0,
+            ocnt: 0,
             op: None,
             pre: None,
         }
@@ -193,6 +209,7 @@ impl Vim {
 
     fn clear(&mut self) {
         self.cnt = 0;
+        self.ocnt = 0;
         self.op = None;
         self.pre = None;
     }
@@ -200,6 +217,7 @@ impl Vim {
     fn leave_visual(&mut self, b: &mut Buf) {
         b.anc = None;
         b.vline = false;
+        b.vchar = false;
         self.mode = Mode::Normal;
     }
 
@@ -263,6 +281,24 @@ impl Vim {
 
     /// Handles key `k` for buffer `b`; `h` is the height of the text area for page moves.
     pub fn key(&mut self, b: &mut Buf, k: &Ke, h: usize) -> Act {
+        // a click or an editor key may have left the cursor behind the line
+        self.onchar(b);
+        let a = self.press(b, k, h);
+        self.onchar(b);
+        a
+    }
+
+    /// Outside of insert mode the cursor stays on a character, not behind the last one.
+    /// A selection made with the mouse stays as it is, or a copy would miss its last character.
+    fn onchar(&self, b: &mut Buf) {
+        let mouse = b.anc.is_some() && self.mode == Mode::Normal;
+        if self.mode != Mode::Insert && !mouse && b.cur.1 > 0 && b.cur.1 >= b.len(b.cur.0) {
+            // `want` stays, so `j` after `$` still aims for the end
+            b.cur.1 = b.len(b.cur.0).saturating_sub(1);
+        }
+    }
+
+    fn press(&mut self, b: &mut Buf, k: &Ke, h: usize) -> Act {
         let ct = k.modifiers.contains(M::CONTROL);
         if self.mode == Mode::Insert {
             if k.code == K::Esc {
@@ -274,9 +310,15 @@ impl Vim {
             }
             return Act::Pass;
         }
+        if b.anc.is_none() && matches!(self.mode, Mode::Visual | Mode::Line) {
+            // An editor key such as ctrl+x has used up the selection.
+            self.leave_visual(b);
+        }
         let ch = match k.code {
-            K::Char('r') if ct && self.mode == Mode::Normal => {
-                b.undo(/* re = */ true);
+            K::Char('r') if ct => {
+                if self.mode == Mode::Normal {
+                    b.undo(/* re = */ true);
+                }
                 return Act::Done;
             }
             K::Char('d') if ct => {
@@ -289,6 +331,15 @@ impl Vim {
             }
             _ if ct || k.modifiers.contains(M::ALT) => return Act::Pass,
             K::Char(c) => c,
+            // These take the next key as a character, so no other key stands for a motion here.
+            _ if matches!(self.pre, Some('r' | 'f' | 'F' | 't' | 'T')) => match k.code {
+                K::Enter => '\n',
+                K::Tab => '\t',
+                _ => {
+                    self.clear();
+                    return Act::Done;
+                }
+            },
             K::Left => 'h',
             K::Right => 'l',
             K::Up => 'k',
@@ -317,8 +368,8 @@ impl Vim {
             self.cnt = (self.cnt * 10 + ch.to_digit(10).map_or(0, |d| d as usize)).min(100_000);
             return Act::Done;
         }
-        let n = self.cnt.max(1);
-        let explicit = self.cnt > 0;
+        let n = (self.ocnt.max(1) * self.cnt.max(1)).min(100_000);
+        let explicit = self.ocnt > 0 || self.cnt > 0;
         if matches!(self.mode, Mode::Visual | Mode::Line) {
             return self.visual(b, ch, n, explicit);
         }
@@ -374,7 +425,7 @@ impl Vim {
             }
             'v' => {
                 b.anc = Some(b.cur);
-                b.vline = false;
+                b.vchar = true;
                 self.mode = Mode::Visual;
             }
             'V' => {
@@ -422,7 +473,7 @@ impl Vim {
             }
             'd' | 'c' | 'y' | '>' | '<' => {
                 self.op = Some(ch);
-                self.cnt = if explicit { n } else { 0 };
+                self.ocnt = if explicit { n } else { 0 };
             }
             'p' | 'P' => return Act::Paste(ch == 'p'),
             'u' => {
@@ -466,6 +517,10 @@ impl Vim {
             'r' => {
                 let (y, x) = b.cur;
                 if x + n <= b.len(y) {
+                    if ch == '\n' {
+                        b.splice((y, x), (y, x + n), "\n");
+                        return Act::Done;
+                    }
                     b.splice((y, x), (y, x + n), &ch.to_string().repeat(n));
                     b.goto((y, x + n - 1));
                 }
@@ -524,6 +579,7 @@ impl Vim {
 
     fn operate(&mut self, b: &mut Buf, op: char, ch: char, n: usize, explicit: bool) -> Act {
         self.cnt = 0;
+        self.ocnt = 0;
         if ch == op {
             self.op = None;
             let y = b.cur.0;
@@ -543,8 +599,17 @@ impl Vim {
             return Act::Done;
         }
         self.op = None;
-        let m = if op == 'c' && ch == 'w' { 'e' } else { ch };
-        let Some((q, line, incl)) = Vim::motion(b, m, n, b.cur) else {
+        if ch == 'w' {
+            // `cw` on a word leaves the blanks after it, and it can end on the character it starts on.
+            let keep = op == 'c' && cls(b, b.cur) != 0;
+            let q = if keep {
+                (1..n).fold(word_last(b, b.cur), |q, _| word_end(b, q))
+            } else {
+                word_span(b, b.cur, n)
+            };
+            return self.apply(b, op, b.cur, q, /* line = */ false, keep);
+        }
+        let Some((q, line, incl)) = Vim::motion(b, ch, n, b.cur) else {
             return Act::Done;
         };
         let q = if ch == 'G' && explicit {
@@ -568,6 +633,9 @@ impl Vim {
             z
         };
         if a == z {
+            if op == 'c' {
+                self.mode = Mode::Insert;
+            }
             return Act::Done;
         }
         let t = b.get(a, z);
@@ -602,16 +670,18 @@ impl Vim {
                 self.mode = Mode::Insert;
             }
             '>' | '<' => {
-                for y in a..=z {
-                    if op == '>' {
-                        if !b.l[y].is_empty() {
-                            b.splice((y, 0), (y, 0), "    ");
-                        }
-                    } else {
-                        let n = b.l[y].chars().take(4).take_while(|c| *c == ' ').count();
-                        let n = if b.l[y].starts_with('\t') { 1 } else { n };
-                        b.splice((y, 0), (y, n), "");
-                    }
+                let new: Vec<String> = b.l[a..=z]
+                    .iter()
+                    .map(|l| match op {
+                        '>' if l.is_empty() => String::new(),
+                        '>' => format!("    {l}"),
+                        _ if l.starts_with('\t') => l[1..].to_string(),
+                        _ => l[l.chars().take(4).take_while(|c| *c == ' ').count()..].to_string(),
+                    })
+                    .collect();
+                if new[..] != b.l[a..=z] {
+                    let e = b.len(z);
+                    b.splice((a, 0), (z, e), &new.join("\n"));
                 }
                 b.goto((a, indent(b, a)));
                 return Act::Done;
@@ -649,6 +719,7 @@ impl Vim {
                 } else {
                     self.mode = to;
                     b.vline = to == Mode::Line;
+                    b.vchar = to == Mode::Visual;
                 }
                 Act::Done
             }
@@ -669,6 +740,10 @@ impl Vim {
                     b, op, anc, b.cur, /* line = */ false, /* incl = */ true,
                 )
             }
+            'p' | 'P' if self.mode == Mode::Line => {
+                self.leave_visual(b);
+                Act::Over(anc.0.min(b.cur.0), anc.0.max(b.cur.0))
+            }
             'p' | 'P' => {
                 let (a, z) = if anc <= b.cur {
                     (anc, b.cur)
@@ -678,12 +753,7 @@ impl Vim {
                 let z = next(b, z)
                     .filter(|x| x.0 == z.0)
                     .unwrap_or((z.0, b.len(z.0)));
-                let line = self.mode == Mode::Line;
                 self.leave_visual(b);
-                if line {
-                    drop_lines(b, a.0, z.0);
-                    return Act::Paste(false);
-                }
                 b.splice(a, z, "");
                 b.goto(a);
                 Act::Paste(false)
@@ -721,6 +791,16 @@ pub fn paste(b: &mut Buf, t: &str, after: bool) {
     b.goto(prev(b, e).unwrap_or(e));
 }
 
+/// Puts `t` in place of lines `a..=z`.
+pub fn over(b: &mut Buf, t: &str, a: usize, z: usize) {
+    if t.is_empty() {
+        return;
+    }
+    let e = b.len(z);
+    b.splice((a, 0), (z, e), t.strip_suffix('\n').unwrap_or(t));
+    b.goto((a, indent(b, a)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +831,18 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_r_in_visual_mode_does_not_reach_the_editor() {
+        let (_s, mut b) = buf("abc\n");
+        let mut v = Vim::new();
+        for m in ["v", "V"] {
+            keys(&mut v, &mut b, m);
+            let a = v.key(&mut b, &Ke::new(K::Char('r'), M::CONTROL), 20);
+            assert_eq!(a, Act::Done, "{m}");
+            keys(&mut v, &mut b, "\x1b");
+        }
+    }
+
+    #[test]
     fn motions_and_counts() {
         let (_s, mut b) = buf("fn main() {\n    let x = 1;\n}\n");
         let mut v = Vim::new();
@@ -763,7 +855,7 @@ mod tests {
         keys(&mut v, &mut b, "e");
         assert_eq!(b.cur, (1, 6));
         keys(&mut v, &mut b, "$");
-        assert_eq!(b.cur, (1, 14));
+        assert_eq!(b.cur, (1, 13));
         keys(&mut v, &mut b, "gg");
         assert_eq!(b.cur, (0, 0));
         keys(&mut v, &mut b, "G");
@@ -819,6 +911,80 @@ mod tests {
         assert_eq!(b.l, ["abc def"]);
     }
 
+    /// Lines left after typing `ks` in normal mode; `\r` stands for enter.
+    fn after(t: &str, ks: &str) -> Vec<String> {
+        let (_s, mut b) = buf(t);
+        let mut v = Vim::new();
+        for k in ks.split_inclusive('\r') {
+            keys(&mut v, &mut b, k.trim_end_matches('\r'));
+            if k.ends_with('\r') {
+                v.key(&mut b, &Ke::new(K::Enter, M::NONE), 20);
+            }
+        }
+        b.l
+    }
+
+    #[test]
+    fn changing_a_word_stays_on_that_word() {
+        assert_eq!(after("a bb cc\n", "cwX"), ["X bb cc"]);
+        assert_eq!(after("foo bar\n", "llcwX"), ["foX bar"]);
+        assert_eq!(after("a bb cc\n", "2cwX"), ["X cc"]);
+        assert_eq!(after("a  bb\n", "lcwX"), ["aXbb"]);
+        assert_eq!(after("\nfoo\n", "cwX"), ["X", "foo"]);
+    }
+
+    #[test]
+    fn operators_over_words_stay_on_the_last_line() {
+        assert_eq!(after("foo\nbar\n", "dw"), ["", "bar"]);
+        assert_eq!(after("foo\n  bar\n", "dw"), ["", "  bar"]);
+        assert_eq!(after("a b\nc d\ne\n", "d4w"), ["", "e"]);
+        assert_eq!(after("a b\nc d\ne\n", "d3w"), ["d", "e"]);
+        assert_eq!(after("foo\nbar\n", ">w"), ["    foo", "bar"]);
+        let (_s, mut b) = buf("foo\nbar\n");
+        keys(&mut Vim::new(), &mut b, "w");
+        assert_eq!(b.cur, (1, 0));
+    }
+
+    #[test]
+    fn counts_before_and_after_an_operator_multiply() {
+        assert_eq!(after("a b c d e f g h\n", "2d3w"), ["g h"]);
+        assert_eq!(after("a b c d e f g h\n", "d3w"), ["d e f g h"]);
+        assert_eq!(after("1\n2\n3\n4\n5\n6\n7\n", "2d3d"), ["7"]);
+        assert_eq!(after("abc\n", "l2d0"), ["bc"]);
+        assert_eq!(after("a b c d\n", "2d\x1bdw"), ["b c d"]);
+    }
+
+    #[test]
+    fn a_replacing_key_is_taken_as_typed() {
+        assert_eq!(after("abc\n", "lr\r"), ["a", "c"]);
+        assert_eq!(after("abcd\n", "l2r\rx"), ["a", ""]);
+        assert_eq!(after("abc\njj\n", "f\rx"), ["bc", "jj"]);
+        let (_s, mut b) = buf("abc\n");
+        let mut v = Vim::new();
+        for c in [K::Left, K::Down, K::End, K::Backspace, K::Delete] {
+            keys(&mut v, &mut b, "r");
+            assert_eq!(v.key(&mut b, &Ke::new(c, M::NONE), 20), Act::Done);
+            assert_eq!(b.l, ["abc"], "{c:?}");
+        }
+        keys(&mut v, &mut b, "r");
+        v.key(&mut b, &Ke::new(K::Tab, M::NONE), 20);
+        assert_eq!(b.l, ["\tbc"]);
+    }
+
+    #[test]
+    fn indenting_lines_is_one_undo_step() {
+        assert_eq!(after("a\n\n\tc\n", "3>>"), ["    a", "", "    \tc"]);
+        assert_eq!(after("a\nb\nc\n", "3>>u"), ["a", "b", "c"]);
+        assert_eq!(after("  a\n\tb\n     c\n", "3<<"), ["a", "b", " c"]);
+        assert_eq!(
+            after("  a\n\tb\n     c\n", "3<<u"),
+            ["  a", "\tb", "     c"]
+        );
+        let (_s, mut b) = buf("a\nb\n");
+        keys(&mut Vim::new(), &mut b, "2<<");
+        assert!(!b.dirty);
+    }
+
     #[test]
     fn last_line_delete_keeps_the_rest() {
         let (_s, mut b) = buf("a\nb\n");
@@ -827,5 +993,22 @@ mod tests {
         assert_eq!(b.l, ["a"]);
         keys(&mut v, &mut b, "dd");
         assert_eq!(b.l, [""]);
+    }
+
+    #[test]
+    fn after_dollar_the_cursor_is_on_the_last_character() {
+        for (ks, want) in [
+            ("$x", "ab\ndef\n"),
+            ("lllllx", "ab\ndef\n"),
+            ("$rz", "abz\ndef\n"),
+            ("$vd", "ab\ndef\n"),
+            ("d$", "\ndef\n"),
+            ("lD", "a\ndef\n"),
+            ("$ax\x1b", "abcx\ndef\n"),
+        ] {
+            let (_s, mut b) = buf("abc\ndef\n");
+            keys(&mut Vim::new(), &mut b, ks);
+            assert_eq!(b.text(), want, "{ks}");
+        }
     }
 }

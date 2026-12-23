@@ -1,0 +1,1799 @@
+//! The native engine: noname's own agent loop, talking straight to a model API (any
+//! OpenAI compatible provider, local or hosted, or Anthropic). Providers are flat files
+//! (`prov`), sessions are JSON lines files that can be resumed.
+
+pub(crate) mod api;
+pub(crate) mod http;
+pub(crate) mod prov;
+pub(super) mod tools;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{Call, Engine, Ev, Prompt, Reply, one, skills};
+use crate::St;
+use tools::Need;
+
+/// Shared between the engine and the thread of one turn; every turn gets its own, so a
+/// stopped turn that is still finishing a tool can never pick up a later turn's state.
+struct Ctl {
+    stop: AtomicBool,
+    /// Permission mode, an index into `MODES`; a change counts from the next tool call on.
+    mode: AtomicUsize,
+    run: http::Running,
+    /// Answers to permission questions.
+    ans: Mutex<Option<Sender<char>>>,
+    /// The history as the turn goes, so a stop keeps what already happened.
+    hist: Mutex<Vec<Value>>,
+}
+
+impl Ctl {
+    fn new(hist: Vec<Value>, ans: Sender<char>, mode: usize) -> Arc<Ctl> {
+        Arc::new(Ctl {
+            stop: AtomicBool::new(false),
+            mode: AtomicUsize::new(mode),
+            run: Arc::new(Mutex::new(None)),
+            ans: Mutex::new(Some(ans)),
+            hist: Mutex::new(hist),
+        })
+    }
+}
+
+/// How long a session file that is still being written is waited for.
+const WRITTEN: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many times one turn may ask the model again after a tool call.
+const STEPS: usize = 200;
+
+/// The native engine.
+pub(crate) struct Native {
+    /// `provider/model`.
+    spec: String,
+    hist: Vec<Value>,
+    sid: String,
+    rx: Option<Receiver<Ev>>,
+    /// The running turn, if any.
+    ctl: Option<Arc<Ctl>>,
+    /// What the user allowed for the whole session, see [`always_key`].
+    always: Arc<Mutex<HashSet<String>>>,
+    /// Events produced outside a turn (resumed history, command output).
+    pend: Arc<Mutex<Vec<Ev>>>,
+    /// Folders with extra skills (`<dir>/.claude/skills/<name>/SKILL.md`), from an environment.
+    skills: Vec<PathBuf>,
+    /// Whether the model was given with `-m`, so a resumed session does not replace it.
+    fixed: bool,
+    /// The agent profile in use.
+    agent: Option<Agent>,
+    /// Folder with the session files.
+    dir: PathBuf,
+    /// Writes those files, one after another, without holding up the window.
+    disk: crate::sys::Queue,
+}
+
+/// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
+/// `noname/sessions` under `XDG_DATA_HOME` or `~/.local/share`.
+/// The text of a user message's `content`, a string or a list of parts with images.
+fn user_text(c: &Value) -> String {
+    match c {
+        Value::Array(ps) => {
+            let t: Vec<&str> = ps.iter().filter_map(|p| p["text"].as_str()).collect();
+            if t.is_empty() {
+                "[image]".into()
+            } else {
+                t.join(" ")
+            }
+        }
+        _ => c.as_str().unwrap_or("").trim().to_string(),
+    }
+}
+
+/// Where to cut `hist` so its last `back` user messages and everything after them go.
+fn cut(hist: &[Value], back: usize) -> Result<usize, String> {
+    let users: Vec<usize> = hist
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user")
+        .map(|(i, _)| i)
+        .collect();
+    users
+        .len()
+        .checked_sub(back)
+        .and_then(|k| users.get(k).copied())
+        .ok_or_else(|| {
+            format!(
+                "the session has {} messages, the chat {back} to drop",
+                users.len()
+            )
+        })
+}
+
+fn sdir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(a) = crate::sys::envdir("LOCALAPPDATA") {
+        return PathBuf::from(a).join("noname").join("sessions");
+    }
+    PathBuf::from(crate::sys::xdg("XDG_DATA_HOME", ".local/share"))
+        .join("noname")
+        .join("sessions")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `y-m-d` of a Unix time, in UTC.
+fn date(t: u64) -> String {
+    let z = (t / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn cwd() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The saved model, from `NONAME_MODEL` or the `native-model` file.
+fn saved_model() -> Option<String> {
+    first_set(
+        std::env::var("NONAME_MODEL").ok(),
+        // lint-allow(swallowed-error): no readable model file means no saved model, the caller picks the default
+        std::fs::read_to_string(crate::sys::cfgfile("native-model")).ok(),
+    )
+}
+
+fn first_set(env: Option<String>, file: Option<String>) -> Option<String> {
+    let set = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    env.and_then(set).or_else(|| file.and_then(set))
+}
+
+/// Adds a result for every tool call in `hist` that has none, so a turn stopped during a tool
+/// or a permission question leaves a history that providers still accept.
+fn close_calls(hist: &mut Vec<Value>) {
+    let mut i = 0;
+    while i < hist.len() {
+        let mut open: Vec<(Value, Value)> = if hist[i]["role"] == "assistant" {
+            hist[i]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| (c["id"].clone(), c["function"]["name"].clone()))
+                .collect()
+        } else {
+            vec![]
+        };
+        i += 1;
+        if open.is_empty() {
+            continue;
+        }
+        while i < hist.len() && hist[i]["role"] == "tool" {
+            let id = &hist[i]["tool_call_id"];
+            open.retain(|(c, _)| c != id);
+            i += 1;
+        }
+        for (id, name) in open {
+            hist.insert(
+                i,
+                json!({"role": "tool", "tool_call_id": id, "name": name, "content": "error: interrupted by the user"}),
+            );
+            i += 1;
+        }
+    }
+}
+
+/// Reads a session file: (working folder, model, messages).
+fn load(p: &std::path::Path) -> Option<(String, String, Vec<Value>)> {
+    // lint-allow(swallowed-error): the callers report a missing session themselves or skip the file
+    let t = std::fs::read_to_string(p).ok()?;
+    let mut ls = t.lines();
+    let meta: Value = serde_json::from_str(ls.next()?).ok()?;
+    let msgs = ls.filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let f = |k: &str| meta[k].as_str().unwrap_or("").to_string();
+    Some((f("cwd"), f("model"), msgs))
+}
+
+/// The newest session in the folder `d` that was started in the working folder.
+fn latest(d: &std::path::Path) -> Option<String> {
+    let here = cwd();
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(d)
+        // lint-allow(swallowed-error): no sessions folder yet means there is no session to continue
+        .ok()?
+        .flatten()
+        // a save cut short by a kill leaves its temporary file behind
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    v.sort();
+    v.iter()
+        .rev()
+        .find(|(_, p)| load(p).is_some_and(|(c, _, _)| c == here))
+        .and_then(|(_, p)| Some(p.file_stem()?.to_str()?.to_string()))
+}
+
+/// An agent profile: `<config>/agents/<name>.md` with optional `model:` and `tools:` lines
+/// in a `---` front matter, and instructions in the body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Agent {
+    pub(crate) name: String,
+    pub(crate) model: String,
+    /// Tools the agent may use; empty means all.
+    pub(crate) tools: Vec<String>,
+    pub(crate) prompt: String,
+}
+
+/// Folder with the agent profiles.
+pub(crate) fn agent_dir() -> String {
+    crate::sys::cfgfile("agents")
+}
+
+/// Agent `name` from its file text `src`.
+pub(crate) fn parse_agent(name: &str, src: &str) -> Agent {
+    let mut a = Agent {
+        name: name.to_string(),
+        ..Agent::default()
+    };
+    let body = match src.strip_prefix("---") {
+        Some(r) => match r.split_once("\n---") {
+            Some((head, body)) => {
+                let m: std::collections::BTreeMap<String, String> = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+                    .collect();
+                a.model = m.get("model").cloned().unwrap_or_default();
+                a.tools = m
+                    .get("tools")
+                    .map(|t| {
+                        t.split([',', ' '])
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                body
+            }
+            None => src,
+        },
+        None => src,
+    };
+    a.prompt = body.trim().to_string();
+    a
+}
+
+/// Agent profile `name`.
+///
+/// # Errors
+///
+/// Returns a message for the chat when there is no such profile.
+pub(crate) fn agent(name: &str) -> Result<Agent, String> {
+    let f = std::path::Path::new(&agent_dir()).join(format!("{name}.md"));
+    std::fs::read_to_string(&f)
+        .map(|t| parse_agent(name, &t))
+        // lint-allow(flattened-error): the message is shown in the chat, which takes text
+        .map_err(|e| format!("agent {name}: {} ({e})", f.display()))
+}
+
+/// The names of all agent profiles, sorted.
+fn agent_names() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(agent_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension()? == "md").then(|| Some(p.file_stem()?.to_str()?.to_string()))?
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Whether `x` from an agent's `tools:` line names native tool `n`. Case does not matter, so
+/// Claude Code names like `Read` or `Bash(git:*)` select `read` and `bash`.
+fn tool_is(x: &str, n: &str) -> bool {
+    x.split('(').next().unwrap_or(x).eq_ignore_ascii_case(n)
+}
+
+/// The tool definitions an agent may use.
+fn defs_for(a: Option<&Agent>) -> Value {
+    let all = tools::defs();
+    match a {
+        Some(a) if !a.tools.is_empty() => Value::Array(
+            all.as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| {
+                    t["function"]["name"]
+                        .as_str()
+                        .is_some_and(|n| a.tools.iter().any(|x| tool_is(x, n)))
+                })
+                .cloned()
+                .collect(),
+        ),
+        _ => all,
+    }
+}
+
+/// The system prompt: the setting, the project's agent rules and the available skills.
+fn system(skills: &[(String, String, PathBuf)], agent: Option<&Agent>) -> String {
+    let mut s = format!(
+        "You are a coding agent running in noname, a terminal UI. Working folder: {}. OS: {}. Date: {}.\n\
+         Use the tools to read files, change them and run commands. Read before you edit. \
+         Keep answers short; markdown is rendered.",
+        cwd(),
+        std::env::consts::OS,
+        date(now())
+    );
+    for f in ["AGENTS.md", "CLAUDE.md"] {
+        if let Ok(t) = std::fs::read_to_string(f) {
+            let t: String = t.chars().take(20_000).collect();
+            s.push_str(&format!("\n\n# Project rules ({f})\n\n{t}"));
+            break;
+        }
+    }
+    if !skills.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&super::skill_text(skills));
+    }
+    if let Some(a) = agent.filter(|a| !a.prompt.is_empty()) {
+        s.push_str(&format!(
+            "\n\n# You are the agent \"{}\"\n\n{}",
+            a.name, a.prompt
+        ));
+    }
+    s
+}
+
+/// Whether a tool that needs `n` may run in permission mode `mode` (an index of `MODES`):
+/// `Ok(true)` runs it, `Ok(false)` asks first, `Err` refuses with a reason.
+fn allowed(mode: usize, n: Need) -> Result<bool, &'static str> {
+    match (mode, n) {
+        (_, Need::Read) | (3 | 4, _) | (1, Need::Edit) => Ok(true),
+        (2, _) => Err("plan mode only reads; switch modes with shift+tab"),
+        _ => Ok(false),
+    }
+}
+
+/// What "always" remembers for a call: every edit in the project, every edit of this one file
+/// outside of it, or this exact command.
+fn always_key(name: &str, a: &Value) -> String {
+    match tools::need(name, a) {
+        Need::Shell => format!("bash:{}", super::sv(a, "command")),
+        Need::Guarded => format!("edit:{}", target(a)),
+        _ => "edit".into(),
+    }
+}
+
+/// The file an edit with arguments `a` changes, for the question: where it really is when that
+/// is not in the project.
+fn target(a: &Value) -> String {
+    let p = super::sv(a, "path");
+    tools::guarded(&p).unwrap_or(p)
+}
+
+struct Turn {
+    spec: String,
+    tools: Value,
+    sys: String,
+    ctl: Arc<Ctl>,
+    always: Arc<Mutex<HashSet<String>>>,
+    tx: Sender<Ev>,
+    ans: Receiver<char>,
+}
+
+impl Turn {
+    fn ev(&self, e: Ev) {
+        let _ = self.tx.send(e);
+    }
+
+    fn stopped(&self) -> bool {
+        self.ctl.stop.load(Ordering::Relaxed)
+    }
+
+    /// Asks the user about `what`; `None` when the turn was stopped meanwhile.
+    fn ask(&self, what: String) -> Option<char> {
+        self.ev(Ev::Ask(what));
+        loop {
+            match self.ans.recv_timeout(Duration::from_millis(100)) {
+                Ok(c) => return Some(c),
+                Err(RecvTimeoutError::Timeout) if !self.stopped() => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn push(&self, m: Value) {
+        if let Ok(mut h) = self.ctl.hist.lock() {
+            h.push(m);
+        }
+    }
+
+    /// Adds the piece `t` that ends the streamed text `all` to the history, so a stop or a broken
+    /// connection keeps what the chat already shows.
+    fn grow(&self, t: &str, all: &str) {
+        // providers refuse a blank message
+        if all.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut h) = self.ctl.hist.lock() {
+            if all[..all.len() - t.len()].trim().is_empty() {
+                h.push(json!({"role": "assistant", "content": all}));
+            } else if let Some(Value::String(s)) = h.last_mut().map(|m| &mut m["content"]) {
+                s.push_str(t);
+            }
+        }
+    }
+
+    /// Puts the whole answer `st` in the place of what [`Turn::grow`] kept of it.
+    fn finish(&self, st: &api::Step) {
+        if let Ok(mut h) = self.ctl.hist.lock() {
+            if !st.text.trim().is_empty() {
+                h.pop();
+            }
+            h.push(st.message());
+        }
+    }
+
+    fn run(self) {
+        let mut tok = 0u64;
+        for n in 0.. {
+            if self.stopped() {
+                break;
+            }
+            if n == STEPS {
+                self.ev(Ev::Reply(format!(
+                    "**native:** stopped early, it reached {STEPS} steps for one turn  ·  send `continue` to go on"
+                )));
+                break;
+            }
+            let (p, model) = prov::split(&self.spec);
+            if p.url.is_empty() {
+                self.ev(Ev::Err(format!(
+                    "native did not answer: no provider `{}`  ·  built in: {}, or add one as a file in {}",
+                    p.name,
+                    prov::names().join(", "),
+                    crate::engine::reg::dir()
+                )));
+                break;
+            }
+            if model.is_empty() {
+                self.ev(Ev::Err(format!(
+                    "native did not answer: no model is picked  ·  type /model {}/MODEL (list them with /models {})",
+                    p.name, p.name
+                )));
+                break;
+            }
+            let key = match prov::key(&p) {
+                Ok(k) => k,
+                Err(m) => {
+                    self.ev(Ev::Err(format!("native did not answer: {m}")));
+                    break;
+                }
+            };
+            let mut msgs = vec![json!({"role": "system", "content": self.sys})];
+            if let Ok(h) = self.ctl.hist.lock() {
+                msgs.extend(h.iter().cloned());
+            }
+            let body = api::body(p.api, &model, &msgs, &self.tools);
+            let mut st = api::Step::default();
+            let (tk, hk) = (format!("t{n}"), format!("h{n}"));
+            let r = http::stream(
+                &format!("{}{}", p.url, api::path(p.api)),
+                &api::headers(p.api, &key),
+                &body,
+                &self.ctl.run,
+                &self.ctl.stop,
+                |l| match st.line(p.api, l) {
+                    Some(api::Piece::Text(t)) => {
+                        self.grow(&t, &st.text);
+                        self.ev(Ev::Delta {
+                            key: tk.clone(),
+                            text: t,
+                            done: false,
+                        })
+                    }
+                    Some(api::Piece::Think(_)) => self.ev(Ev::Msg {
+                        key: hk.clone(),
+                        think: true,
+                        text: st.think.trim().to_string(),
+                    }),
+                    None => {}
+                },
+            );
+            if self.stopped() {
+                break;
+            }
+            let status = match r {
+                Ok(s) => s,
+                Err(e) => {
+                    self.ev(Ev::Err(format!("native did not answer: {}", one(&e, 300))));
+                    break;
+                }
+            };
+            st.end(status);
+            if let Some(e) = &st.err {
+                self.ev(Ev::Err(format!(
+                    "{} did not answer: {}",
+                    p.name,
+                    advice(&p, status, &one(e, 300))
+                )));
+                break;
+            }
+            tok = tok.saturating_add(st.tok);
+            self.finish(&st);
+            if st.calls.is_empty() {
+                if let Some(l) = st.cut {
+                    self.ev(Ev::Reply(format!(
+                        "**{}:** stopped early, it reached {l}",
+                        p.name
+                    )));
+                } else if !st.whole {
+                    self.ev(Ev::Err(format!(
+                        "the connection to {} ended in the middle of the answer  ·  send `continue` to go on",
+                        p.name
+                    )));
+                }
+                break;
+            }
+            for (i, c) in st.calls.iter().enumerate() {
+                let out = self.call(&format!("c{n}.{i}"), c);
+                self.push(
+                    json!({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out}),
+                );
+            }
+        }
+        if tok > 0 {
+            self.ev(Ev::Recap { tok, secs: None });
+        }
+        self.ev(Ev::Done);
+    }
+
+    /// Runs one tool call, shown as the chat block `key`, and returns the text for the model. The
+    /// call's own id is no key, some providers use one again in the next step.
+    fn call(&self, key: &str, c: &api::Ask) -> String {
+        let a: Value = match serde_json::from_str(if c.args.is_empty() { "{}" } else { &c.args }) {
+            Ok(a) => a,
+            Err(e) => return format!("error: the arguments are not JSON: {e}"),
+        };
+        let (k, arg) = tools::label(&c.name, &a);
+        let known_tool = self
+            .tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["function"]["name"] == c.name.as_str());
+        let show = |st: St, sum: String, body| {
+            self.ev(Ev::Call {
+                key: key.to_string(),
+                call: Call {
+                    k,
+                    nm: c.name.clone(),
+                    a: arg.clone(),
+                    st,
+                    sum,
+                    body,
+                },
+            })
+        };
+        show(St::Run, String::new(), vec![]);
+        if !known_tool {
+            show(St::Err, "not available".into(), vec![]);
+            return format!("error: no tool named {} here", c.name);
+        }
+        if self.stopped() {
+            show(St::Err, "interrupted".into(), vec![]);
+            return "error: the user stopped the turn".into();
+        }
+        let ak = always_key(&c.name, &a);
+        let known = self.always.lock().is_ok_and(|s| s.contains(&ak));
+        let need = tools::need(&c.name, &a);
+        match allowed(self.ctl.mode.load(Ordering::Relaxed), need) {
+            Err(why) => {
+                show(St::Err, why.into(), vec![]);
+                return format!("error: not allowed: {why}");
+            }
+            Ok(false) if !known => {
+                let what = match need {
+                    Need::Shell => super::sv(&a, "command"),
+                    _ => format!("{} {}", c.name, target(&a)),
+                };
+                match self.ask(what) {
+                    Some('a') => {
+                        if let Ok(mut s) = self.always.lock() {
+                            s.insert(ak);
+                        }
+                    }
+                    Some('y') => {}
+                    _ => {
+                        show(St::Err, "denied".into(), vec![]);
+                        return "error: the user denied this action".into();
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+        let o = tools::run(&c.name, &a, &self.ctl.stop);
+        show(if o.ok { St::Ok } else { St::Err }, o.sum, o.body);
+        o.text
+    }
+}
+
+impl Native {
+    /// Builds the engine from the command line: `-m provider/model`, `-c`, `-r ID`.
+    pub(crate) fn new(args: Vec<String>) -> Native {
+        let mut spec = None;
+        let mut sid = None;
+        let mut last = false;
+        let mut agent_name = None;
+        let mut it = args.into_iter();
+        while let Some(x) = it.next() {
+            match x.as_str() {
+                "-m" | "--model" => spec = it.next(),
+                "-r" | "--resume" => sid = it.next(),
+                "-c" | "--continue" => last = true,
+                "--agent" => agent_name = it.next(),
+                _ => {}
+            }
+        }
+        let fixed = spec.is_some();
+        let mut n = Native {
+            fixed,
+            agent: None,
+            spec: spec.or_else(saved_model).unwrap_or_else(|| "ollama".into()),
+            hist: vec![],
+            sid: String::new(),
+            rx: None,
+            ctl: None,
+            always: Arc::new(Mutex::new(HashSet::new())),
+            pend: Arc::new(Mutex::new(vec![])),
+            skills: vec![],
+            dir: sdir(),
+            disk: crate::sys::Queue::new(),
+        };
+        if let Some(a) = agent_name {
+            n.use_agent(&a);
+        }
+        if let Some(id) = sid.or_else(|| last.then(|| latest(&sdir())).flatten()) {
+            n.resume(&id);
+        }
+        n
+    }
+
+    /// Switches to agent profile `name`; its model applies unless one was given with `-m`.
+    fn use_agent(&mut self, name: &str) -> Option<String> {
+        match agent(name) {
+            Ok(a) => {
+                if !self.fixed && !a.model.is_empty() {
+                    self.spec = a.model.clone();
+                }
+                self.agent = Some(a);
+                Some(self.spec.clone())
+            }
+            Err(m) => {
+                self.note(Ev::Sys(m));
+                None
+            }
+        }
+    }
+
+    /// Copies the running turn's history into the session.
+    fn take_hist(&mut self) {
+        if let Some(mut h) = self
+            .ctl
+            .as_ref()
+            .and_then(|c| c.hist.lock().ok().map(|h| h.clone()))
+        {
+            close_calls(&mut h);
+            self.hist = h;
+        }
+    }
+
+    /// Stops the running turn and keeps what it did so far in the session, so the model
+    /// knows about files it already changed. Its events still arrive, up to its `Done`.
+    fn halt(&mut self) {
+        if let Some(c) = &self.ctl {
+            c.stop.store(true, Ordering::Relaxed);
+            if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
+                crate::engine::claude::bury(&mut ch, || ());
+            }
+        }
+        self.take_hist();
+        self.ctl = None;
+        self.save();
+    }
+
+    /// Makes session `id` with `model` and messages `msgs` the current one.
+    fn open(&mut self, id: &str, model: String, mut msgs: Vec<Value>) {
+        // a turn still running belongs to the old session; neither its history nor its events
+        // must end up in this one
+        if self.ctl.is_some() {
+            self.stop();
+        }
+        self.always = Arc::default();
+        if !self.fixed && !model.is_empty() {
+            self.spec = model;
+        }
+        for m in &msgs {
+            let t = m["content"].as_str().unwrap_or("").trim();
+            match m["role"].as_str() {
+                // every user message gets a chat block, so a rewind counts the same messages
+                Some("user") => self.note(Ev::User(user_text(&m["content"]))),
+                Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
+                _ => {}
+            }
+        }
+        // sessions saved before stopped turns were closed can still end in an open tool call
+        close_calls(&mut msgs);
+        self.hist = msgs;
+        self.sid = id.to_string();
+    }
+
+    fn note(&self, e: Ev) {
+        if let Ok(mut p) = self.pend.lock() {
+            p.push(e);
+        }
+    }
+
+    fn save(&self) {
+        if self.sid.is_empty() {
+            return;
+        }
+        let d = &self.dir;
+        if let Err(e) = std::fs::create_dir_all(d) {
+            self.note(unsaved("this session was not saved", &e, d));
+            return;
+        }
+        let mut s = json!({"cwd": cwd(), "model": self.spec, "t": now()}).to_string();
+        for m in &self.hist {
+            s.push('\n');
+            s.push_str(&m.to_string());
+        }
+        s.push('\n');
+        // transcripts hold whatever the tools read, so only the user may read them
+        let f = d.join(format!("{}.jsonl", self.sid));
+        let (pend, d) = (self.pend.clone(), d.clone());
+        self.disk.run(move || {
+            // replaced in one step, so a full disk or a kill leaves the old transcript whole
+            if let Err(e) = crate::sys::save(&f, s)
+                && let Ok(mut p) = pend.lock()
+            {
+                p.push(unsaved("this session was not saved", &e, &d));
+            }
+        });
+    }
+
+    /// Lists the models of `p` in the background.
+    fn models(&self, name: &str) {
+        let p = if name.is_empty() {
+            prov::split(&self.spec).0
+        } else {
+            prov::split(name).0
+        };
+        let pend = self.pend.clone();
+        std::thread::spawn(move || {
+            let r = prov::key(&p)
+                .and_then(|k| http::get(&format!("{}/models", p.url), &api::headers(p.api, &k)));
+            let t = match r.map(|b| serde_json::from_str::<Value>(&b)) {
+                Ok(Ok(v)) => {
+                    let mut ids: Vec<String> = v["data"]
+                        .as_array()
+                        .or(v["models"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| m["id"].as_str().or(m["name"].as_str()))
+                        .map(|id| format!("{}/{id}", p.name))
+                        .collect();
+                    ids.sort();
+                    if ids.is_empty() {
+                        format!("{}: no models listed", p.name)
+                    } else {
+                        format!("```\n{}\n```", ids.join("\n"))
+                    }
+                }
+                Ok(Err(e)) => format!("**{}:** unreadable model list: {e}", p.name),
+                Err(e) => format!("**{}:** {}", p.name, one(&e, 200)),
+            };
+            if let Ok(mut q) = pend.lock() {
+                q.push(Ev::Reply(t));
+            }
+        });
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        if self.ctl.is_some() {
+            self.halt();
+        }
+        self.disk.wait(WRITTEN);
+    }
+}
+
+impl Engine for Native {
+    fn name(&self) -> &str {
+        "native"
+    }
+
+    fn model(&self) -> String {
+        self.spec.clone()
+    }
+
+    fn send(&mut self, p: &Prompt) -> Result<(), String> {
+        if self.sid.is_empty() {
+            self.sid = format!("{:x}{:04x}", now(), std::process::id() & 0xffff);
+        }
+        let content = if p.imgs.is_empty() {
+            json!(p.text)
+        } else {
+            let mut parts = vec![json!({"type": "text", "text": p.text})];
+            for (m, b) in p.imgs {
+                parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{m};base64,{}", crate::img::b64(b))}}));
+            }
+            Value::Array(parts)
+        };
+        self.hist.push(json!({"role": "user", "content": content}));
+        // the resume hint names this session from now on, so it has to exist
+        self.save();
+        let (tx, rx) = channel();
+        let (atx, arx) = channel();
+        let ctl = Ctl::new(self.hist.clone(), atx, p.mode);
+        self.ctl = Some(ctl.clone());
+        let t = Turn {
+            spec: self.spec.clone(),
+            tools: defs_for(self.agent.as_ref()),
+            sys: system(&skills(&self.skills), self.agent.as_ref()),
+            ctl,
+            always: self.always.clone(),
+            tx,
+            ans: arx,
+        };
+        std::thread::spawn(move || t.run());
+        self.rx = Some(rx);
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Ev> {
+        let mut out = self
+            .pend
+            .lock()
+            .map(|mut p| std::mem::take(&mut *p))
+            .unwrap_or_default();
+        let evs: Vec<Ev> = match &self.rx {
+            Some(r) => r.try_iter().collect(),
+            None => return out,
+        };
+        for e in evs {
+            if matches!(e, Ev::Done) {
+                self.rx = None;
+                // no turn left means it was stopped and its history is already saved
+                if self.ctl.is_some() {
+                    self.take_hist();
+                    self.ctl = None;
+                    self.save();
+                }
+            }
+            out.push(e);
+        }
+        out
+    }
+
+    fn ingest(&mut self, _e: Value) -> Vec<Ev> {
+        vec![]
+    }
+
+    fn stop(&mut self) -> bool {
+        self.halt();
+        self.rx = None;
+        true
+    }
+
+    fn reset(&mut self) {
+        self.stop();
+        self.hist.clear();
+        self.sid.clear();
+        self.always = Arc::default();
+    }
+
+    fn resume(&mut self, id: &str) {
+        // its last lines may still be on their way
+        self.disk.wait(WRITTEN);
+        let f = self.dir.join(format!("{id}.jsonl"));
+        let mut got = load(&f);
+        if self.ctl.is_some() && (self.sid == id || got.is_some()) {
+            // the end of the running turn belongs to its session
+            self.stop();
+            self.disk.wait(WRITTEN);
+            got = load(&f);
+        }
+        match got {
+            Some((_, model, msgs)) => self.open(id, model, msgs),
+            None => self.note(Ev::Sys(format!("no native session {id}"))),
+        }
+    }
+
+    fn session(&self) -> Option<String> {
+        (!self.sid.is_empty()).then(|| self.sid.clone())
+    }
+
+    fn blank(&self) -> bool {
+        self.hist.is_empty()
+    }
+
+    fn rewind(&mut self, back: usize, _kept: &str) -> Result<Option<crate::engine::Cut>, String> {
+        self.stop();
+        if back == 0 {
+            return Ok(None);
+        }
+        let cut = cut(&self.hist, back)?;
+        self.hist.truncate(cut);
+        self.save();
+        Ok(None)
+    }
+
+    fn set_mode(&mut self, m: usize) {
+        if let Some(c) = &self.ctl {
+            c.mode.store(m, Ordering::Relaxed);
+        }
+    }
+
+    fn answer(&mut self, c: char) -> Vec<Ev> {
+        let tx = self
+            .ctl
+            .as_ref()
+            .and_then(|c| c.ans.lock().ok().and_then(|a| a.clone()));
+        if let Some(tx) = tx {
+            let _ = tx.send(c);
+        }
+        vec![]
+    }
+
+    fn command(&mut self, c: &str, arg: &str) -> Reply {
+        match c {
+            "model" if arg.is_empty() => Reply::Toast(format!(
+                "model {}  ·  /model PROVIDER/MODEL switches, /models lists",
+                self.spec
+            )),
+            "model" => {
+                self.spec = arg.to_string();
+                self.fixed = true;
+                if let Err(e) = std::fs::create_dir_all(crate::sys::cfgdir())
+                    .and_then(|()| std::fs::write(crate::sys::cfgfile("native-model"), arg))
+                {
+                    self.note(unsaved(
+                        "the model choice was not saved",
+                        &e,
+                        std::path::Path::new(&crate::sys::cfgdir()),
+                    ));
+                }
+                Reply::Model(arg.to_string())
+            }
+            "models" => {
+                self.models(arg);
+                Reply::Toast("asking for the model list...".into())
+            }
+            "providers" => {
+                // a key command may take long or ask for a password
+                let pend = self.pend.clone();
+                std::thread::spawn(move || {
+                    let t = providers_text();
+                    if let Ok(mut q) = pend.lock() {
+                        q.push(Ev::Reply(t));
+                    }
+                });
+                Reply::Toast("checking the provider keys...".into())
+            }
+            "agent" if arg.is_empty() => Reply::Toast(match &self.agent {
+                Some(a) => format!("agent {}  ·  /agent NAME switches, /agents lists", a.name),
+                None => "no agent  ·  /agent NAME switches, /agents lists".into(),
+            }),
+            "agent" => match self.use_agent(arg) {
+                Some(m) => Reply::Model(m),
+                None => Reply::Toast(format!("no agent {arg}")),
+            },
+            "agents" => {
+                let v = agent_names();
+                self.note(Ev::Reply(if v.is_empty() {
+                    format!(
+                        "no agent profiles yet: add `NAME.md` to `{}` (front matter `model:` and `tools:`, body = instructions)",
+                        agent_dir()
+                    )
+                } else {
+                    v.iter()
+                        .map(|n| format!("- {n}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }));
+                Reply::Toast("agents".into())
+            }
+            "skills" => {
+                let s = skills(&self.skills);
+                let t = if s.is_empty() {
+                    "no environment skills (start with `noname <env>`)".to_string()
+                } else {
+                    s.iter()
+                        .map(|(n, d, _)| format!("- **{n}**: {d}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                self.note(Ev::Reply(t));
+                Reply::Toast("skills".into())
+            }
+            _ => Reply::Unknown,
+        }
+    }
+
+    fn commands(&self) -> Vec<(String, String)> {
+        [
+            ("model", "show or switch: /model PROVIDER/MODEL"),
+            ("models", "list models: /models [PROVIDER]"),
+            ("providers", "configured providers and their keys"),
+            ("skills", "skills from the environment"),
+            ("agent", "show or switch the agent profile: /agent NAME"),
+            ("agents", "list agent profiles"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+    }
+
+    fn limits(&self) -> bool {
+        false
+    }
+
+    fn set_env(&mut self, dirs: Vec<PathBuf>) {
+        self.skills = dirs;
+    }
+}
+
+/// The providers with their addresses and whether each has its key.
+fn providers_text() -> String {
+    let v: Vec<String> = prov::names()
+        .iter()
+        .filter_map(|n| prov::get(n))
+        .map(|p| {
+            let k = if p.key.is_empty() {
+                "no key needed"
+            } else if prov::key(&p).is_ok() {
+                "key set"
+            } else {
+                "no key"
+            };
+            format!("{:<11} {:<52} {k}", p.name, p.url)
+        })
+        .collect();
+    format!(
+        "```\n{}\n```\n{}",
+        v.join("\n"),
+        providers_hint(&crate::engine::reg::dir())
+    )
+}
+
+/// How to add or change a provider: a file in the engines folder `dir`.
+fn providers_hint(dir: &str) -> String {
+    format!(
+        "add or change one: a file in `{dir}` with `url =`, `key = env:VAR`, `api = openai|anthropic`, `model =`"
+    )
+}
+
+fn unsaved(what: &str, e: &std::io::Error, d: &std::path::Path) -> Ev {
+    Ev::Err(format!(
+        "{what}: {}  ·  check that you may write in {}",
+        crate::sys::why(e),
+        crate::shown_path(&d.to_string_lossy())
+    ))
+}
+
+/// The server's error `e` with HTTP status `status`, with what the user can do about it.
+fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
+    let l = e.to_lowercase();
+    let long = [
+        "prompt is too long",
+        "context length",
+        "context_length",
+        "context window",
+    ];
+    if status == 413 || (status == 400 && long.iter().any(|w| l.contains(w))) {
+        return format!(
+            "the chat is too long for this model ({e})  ·  /clear starts a new one, /model picks one with more room"
+        );
+    }
+    match status {
+        401 | 403 => {
+            let k = p.key.trim();
+            let at = if let Some(v) = k.strip_prefix("env:") {
+                format!("check the variable {v}")
+            } else if let Some(f) = k.strip_prefix("file:") {
+                format!("check the key in {f}")
+            } else {
+                format!("check the key of the provider {}", p.name)
+            };
+            format!("the API key was refused ({e})  ·  {at}")
+        }
+        429 => format!("the limit is reached ({e})  ·  wait a moment and send the message again"),
+        500.. => format!("the server has a problem ({e})  ·  send the message again later"),
+        // the same message would only fail the same way
+        404 => format!("{e}  ·  pick another model with /model"),
+        400 | 422 => format!("{e}  ·  /clear starts a new chat, /model picks another model"),
+        _ => format!("{e}  ·  send the message again"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_model_variable_falls_back_to_the_saved_model() {
+        let f = Some("gpt-x\n".to_string());
+        assert_eq!(
+            first_set(Some(String::new()), f.clone()),
+            Some("gpt-x".into())
+        );
+        assert_eq!(first_set(Some(" m ".into()), f), Some("m".into()));
+        assert_eq!(first_set(None, Some("  ".into())), None);
+    }
+
+    #[test]
+    fn the_providers_hint_names_the_engines_folder() {
+        let h = providers_hint(&crate::engine::reg::dir());
+        assert!(h.contains("engines") && !h.contains("providers/"));
+    }
+
+    #[test]
+    fn a_rewind_cuts_before_the_first_dropped_user_message() {
+        let h = vec![
+            json!({"role": "user", "content": "one"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+            json!({"role": "tool", "content": "out"}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "two"}]}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        assert_eq!(cut(&h, 1), Ok(4));
+        assert_eq!(cut(&h, 2), Ok(0));
+        assert!(cut(&h, 3).is_err());
+        assert_eq!(user_text(&h[4]["content"]), "two");
+    }
+
+    #[test]
+    fn dates_are_civil() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_797_711_657), "2026-12-19");
+        assert_eq!(date(951_782_400), "2000-02-29");
+    }
+
+    #[test]
+    fn modes_decide_what_runs() {
+        assert_eq!(allowed(0, Need::Read), Ok(true));
+        assert_eq!(allowed(0, Need::Edit), Ok(false));
+        assert_eq!(allowed(1, Need::Edit), Ok(true));
+        assert_eq!(allowed(1, Need::Shell), Ok(false));
+        assert_eq!(allowed(0, Need::Guarded), Ok(false));
+        assert_eq!(allowed(1, Need::Guarded), Ok(false));
+        assert_eq!(allowed(3, Need::Guarded), Ok(true));
+        assert!(allowed(2, Need::Edit).is_err());
+        assert_eq!(allowed(2, Need::Read), Ok(true));
+        assert_eq!(allowed(3, Need::Shell), Ok(true));
+        assert_eq!(allowed(4, Need::Shell), Ok(true));
+    }
+
+    #[test]
+    fn skills_come_from_skill_files() {
+        let tmp = crate::scratch::Scratch::new("skills");
+        let d = tmp.path().to_path_buf();
+        let s = d.join(".claude").join("skills").join("deep");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(
+            s.join("SKILL.md"),
+            "---\nname: deep-research\ndescription: \"Dig deep.\"\n---\nbody",
+        )
+        .unwrap();
+        let v = skills(std::slice::from_ref(&d));
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            (v[0].0.as_str(), v[0].1.as_str()),
+            ("deep-research", "Dig deep.")
+        );
+        assert!(system(&v, None).contains("- deep-research: Dig deep."));
+    }
+
+    #[test]
+    fn agent_profiles_read_front_matter_and_body() {
+        let a = parse_agent(
+            "reviewer",
+            "---\nmodel: ollama/qwen3:8b\ntools: read, grep glob\n---\nReview only.\n",
+        );
+        assert_eq!(a.model, "ollama/qwen3:8b");
+        assert_eq!(a.tools, ["read", "grep", "glob"]);
+        assert_eq!(a.prompt, "Review only.");
+        let t = defs_for(Some(&a));
+        assert_eq!(t.as_array().unwrap().len(), 3);
+        assert!(
+            system(&[], Some(&a)).ends_with("# You are the agent \"reviewer\"\n\nReview only.")
+        );
+        let c = parse_agent("claude", "---\ntools: Read, Grep, Bash(git:*)\n---\n");
+        let defs = defs_for(Some(&c));
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "bash", "grep"]);
+        let b = parse_agent("plain", "Just do it.");
+        assert_eq!((b.prompt.as_str(), b.tools.len()), ("Just do it.", 0));
+        assert_eq!(defs_for(Some(&b)), tools::defs());
+    }
+
+    #[test]
+    fn session_files_load_back() {
+        let d = crate::scratch::Scratch::new("sess");
+        let f = d.join("s.jsonl");
+        std::fs::write(
+            &f,
+            "{\"cwd\":\"/w\",\"model\":\"ollama/q\",\"t\":1}\n{\"role\":\"user\",\"content\":\"hi\"}\nnot json\n",
+        )
+        .unwrap();
+        let (c, m, msgs) = load(&f).unwrap();
+        assert_eq!((c.as_str(), m.as_str(), msgs.len()), ("/w", "ollama/q", 1));
+        assert!(load(&d.join("missing.jsonl")).is_none());
+    }
+
+    #[test]
+    fn a_stopped_turn_leaves_no_tool_call_without_a_result() {
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}});
+        let mut h = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+            json!({"role": "tool", "tool_call_id": "a", "name": "bash", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [call("c")]}),
+        ];
+        close_calls(&mut h);
+        let tools: Vec<(&str, &str)> = h
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap(),
+                    m["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("a", "ok"),
+                ("b", "error: interrupted by the user"),
+                ("c", "error: interrupted by the user")
+            ]
+        );
+        assert_eq!(h[3]["tool_call_id"], "b");
+        assert_eq!(h[3]["name"], "bash");
+        assert_eq!(h.len(), 7);
+        let before = h.clone();
+        close_calls(&mut h);
+        assert_eq!(h, before);
+    }
+
+    fn engine() -> Native {
+        Native {
+            spec: "ollama/m".into(),
+            hist: vec![],
+            sid: String::new(),
+            rx: None,
+            ctl: None,
+            always: Arc::new(Mutex::new(HashSet::new())),
+            pend: Arc::new(Mutex::new(vec![])),
+            skills: vec![],
+            fixed: true,
+            agent: None,
+            dir: PathBuf::new(),
+            disk: crate::sys::Queue::new(),
+        }
+    }
+
+    #[test]
+    fn a_session_is_replaced_and_not_written_over() {
+        let d = crate::scratch::Scratch::new("replace");
+        let (f, before) = (d.join("s.jsonl"), d.join("before"));
+        std::fs::write(&f, "old\n").unwrap();
+        // a second name for the old file shows whether it was emptied and written again
+        std::fs::hard_link(&f, &before).unwrap();
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.sid = "s".into();
+        n.save();
+        n.disk.wait(WRITTEN);
+        assert_eq!(std::fs::read_to_string(&before).unwrap(), "old\n");
+        assert!(load(&f).is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn a_leftover_of_a_cut_short_save_is_no_session() {
+        let d = crate::scratch::Scratch::new("leftover");
+        let s = json!({"cwd": cwd()}).to_string();
+        std::fs::write(d.join("s.jsonl"), &s).unwrap();
+        // newer than the session, or as new, where it sorts last by name
+        std::fs::write(d.join("s.jsonl.1.tmp"), &s).unwrap();
+        assert_eq!(latest(d.path()).as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn an_answer_whose_stream_ends_early_says_so() {
+        let half = "data: {\"choices\":[{\"delta\":{\"content\":\"half of the\"}}]}\n\n";
+        let whole = format!(
+            "{half}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n"
+        );
+        let done = format!("{half}data: [DONE]\n\n");
+        for (text, want) in [(half.to_string(), true), (whole, false), (done, false)] {
+            let (port, _bodies) = http::serve(vec![(text.clone(), false)]);
+            let d = crate::scratch::Scratch::new("early");
+            let mut n = engine();
+            n.dir = d.path().to_path_buf();
+            n.spec = format!("test-port-{port}/m");
+            let p = Prompt {
+                text: "go",
+                imgs: &[],
+                mode: 0,
+                t: 0,
+                effort: "",
+            };
+            n.send(&p).unwrap();
+            let (mut err, t0) = (String::new(), std::time::Instant::now());
+            'turn: while t0.elapsed().as_secs() < 30 {
+                for e in n.poll() {
+                    match e {
+                        Ev::Err(t) => err.push_str(&t),
+                        Ev::Done => break 'turn,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(
+                err.contains("middle of the answer"),
+                want,
+                "{text:?} gave {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_that_reaches_the_step_limit_says_so() {
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"zz\\\"}\"}}]}}]}\n\ndata: [DONE]\n";
+        let (port, _bodies) = http::serve(vec![(call.to_string(), false); STEPS]);
+        let d = crate::scratch::Scratch::new("steps");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        let p = Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        n.send(&p).unwrap();
+        let (mut said, t0) = (String::new(), std::time::Instant::now());
+        'turn: while t0.elapsed().as_secs() < 60 {
+            for e in n.poll() {
+                match e {
+                    Ev::Reply(t) | Ev::Err(t) => said.push_str(&t),
+                    Ev::Done => break 'turn,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(said.contains("200 steps"), "{said:?}");
+    }
+
+    #[test]
+    fn saving_a_session_does_not_wait_for_the_disk() {
+        let d = crate::scratch::Scratch::new("slowsave");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.sid = "s".into();
+        let (go, gate) = channel::<()>();
+        // a disk that takes until it is told to
+        n.disk.run(move || gate.recv().unwrap());
+        n.save();
+        assert!(!d.join("s.jsonl").exists());
+        go.send(()).unwrap();
+        n.disk.wait(Duration::from_secs(60));
+        assert!(d.join("s.jsonl").exists());
+    }
+
+    #[test]
+    fn a_session_can_be_resumed_when_noname_quits_during_its_first_turn() {
+        let d = crate::scratch::Scratch::new("quitturn");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = "no-such-provider/m".into();
+        let p = Prompt {
+            text: "hi",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        };
+        n.send(&p).unwrap();
+        n.disk.wait(WRITTEN);
+        let f = d.join(format!("{}.jsonl", n.session().unwrap()));
+        assert_eq!(load(&f).unwrap().2.len(), 1);
+        if let Some(c) = &n.ctl
+            && let Ok(mut h) = c.hist.lock()
+        {
+            h.push(json!({"role": "assistant", "content": "half"}));
+        }
+        drop(n);
+        assert_eq!(load(&f).unwrap().2.len(), 2);
+    }
+
+    #[test]
+    fn a_stop_during_a_tool_keeps_a_closed_history() {
+        let mut n = engine();
+        let (atx, _arx) = channel();
+        let ctl = Ctl::new(
+            vec![
+                json!({"role": "user", "content": "go"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            ],
+            atx,
+            0,
+        );
+        n.ctl = Some(ctl);
+        assert!(n.stop());
+        assert_eq!(n.hist.len(), 3);
+        assert_eq!(n.hist[2]["tool_call_id"], "a");
+    }
+
+    #[test]
+    fn resuming_during_a_turn_keeps_its_history_out_of_the_new_session() {
+        let mut n = engine();
+        let (tx, rx) = channel();
+        let (atx, _arx) = channel();
+        let ctl = Ctl::new(vec![json!({"role": "user", "content": "from a"})], atx, 0);
+        n.ctl = Some(ctl.clone());
+        n.rx = Some(rx);
+        let b = vec![json!({"role": "user", "content": "from b"})];
+        n.open("b", String::new(), b.clone());
+        assert!(ctl.stop.load(Ordering::Relaxed));
+        // the old turn finishes after the switch
+        if let Ok(mut h) = ctl.hist.lock() {
+            h.push(json!({"role": "assistant", "content": "late"}));
+        }
+        assert!(tx.send(Ev::Reply("late".into())).is_err());
+        assert!(matches!(&n.poll()[..], [Ev::User(t)] if t == "from b"));
+        assert_eq!(n.hist, b);
+        assert_eq!(n.sid, "b");
+    }
+
+    /// A turn of `n` in permission mode `mode` that does not talk to a model, with what it reports
+    /// and where it takes answers from.
+    fn turn(n: &mut Native, mode: usize) -> (Turn, Receiver<Ev>, Sender<char>) {
+        let (tx, rx) = channel();
+        let (atx, ans) = channel();
+        let ctl = Ctl::new(vec![], atx.clone(), mode);
+        n.ctl = Some(ctl.clone());
+        let t = Turn {
+            spec: n.spec.clone(),
+            tools: tools::defs(),
+            sys: String::new(),
+            ctl,
+            always: n.always.clone(),
+            tx,
+            ans,
+        };
+        (t, rx, atx)
+    }
+
+    fn write_call(p: &std::path::Path) -> api::Ask {
+        api::Ask {
+            id: "c".into(),
+            name: "write".into(),
+            args: json!({"path": p, "content": "x"}).to_string(),
+            extra: Value::Null,
+        }
+    }
+
+    fn asked(rx: &Receiver<Ev>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Ev::Ask(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_mode_set_during_a_turn_counts_for_its_next_action() {
+        let d = crate::scratch::Scratch::new("midmode");
+        let f = d.join("x");
+        let mut n = engine();
+        let (t, _rx, _atx) = turn(&mut n, 4);
+        n.set_mode(2);
+        assert!(t.call("a", &write_call(&f)).contains("not allowed"));
+        assert!(!f.exists());
+        n.set_mode(4);
+        t.call("b", &write_call(&f));
+        assert!(f.exists());
+    }
+
+    #[test]
+    fn shift_tab_reaches_a_running_turn() {
+        let mut n = engine();
+        let (t, _rx, _atx) = turn(&mut n, 4);
+        let mut a = crate::App::with_engine(Box::new(n)).unwrap();
+        a.mode = 4;
+        a.key(crate::Ke::new(crate::K::BackTab, crate::M::NONE));
+        assert_eq!((a.mode, t.ctl.mode.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn accept_edits_asks_for_files_outside_the_project() {
+        let d = crate::scratch::Scratch::new("outside");
+        let (f, g) = (d.join("x"), d.join("y"));
+        let mut n = engine();
+        let (t, rx, atx) = turn(&mut n, 1);
+        atx.send('n').unwrap();
+        assert!(t.call("a", &write_call(&f)).contains("denied"));
+        assert!(!f.exists());
+        let q = asked(&rx);
+        assert!(q.len() == 1 && q[0].starts_with("write ") && q[0].ends_with('x'));
+        // "always" is for this one file
+        atx.send('a').unwrap();
+        t.call("b", &write_call(&f));
+        t.call("c", &write_call(&f));
+        assert_eq!(asked(&rx).len(), 1);
+        atx.send('n').unwrap();
+        t.call("d", &write_call(&g));
+        assert!(f.exists() && !g.exists());
+    }
+
+    #[test]
+    fn always_ends_with_the_session() {
+        let mut n = engine();
+        let allow = |n: &Native| n.always.lock().unwrap().insert("edit".into());
+        assert!(allow(&n));
+        n.reset();
+        assert!(allow(&n), "still allowed after /clear");
+        n.open("b", String::new(), vec![]);
+        assert!(allow(&n), "still allowed after /resume");
+    }
+
+    /// The data line of a streamed answer with `delta` and finish reason `fin`.
+    fn data(delta: Value, fin: &str) -> String {
+        let v = json!({"choices": [{"delta": delta, "finish_reason": fin}]});
+        format!("data: {v}\n\n")
+    }
+
+    /// An engine that talks to a test server with these `answers`, already sent a message.
+    fn talk(
+        d: &crate::scratch::Scratch,
+        answers: Vec<(String, bool)>,
+    ) -> (Native, Receiver<String>) {
+        let (port, got) = http::serve(answers);
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        (n, got)
+    }
+
+    /// Everything `n` reports until an event `last` picks.
+    fn until(n: &mut Native, last: impl Fn(&Ev) -> bool) -> Vec<Ev> {
+        let t0 = std::time::Instant::now();
+        let mut v = vec![];
+        while !v.iter().any(&last) {
+            assert!(t0.elapsed().as_secs() < 30, "the turn hangs");
+            v.extend(n.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v
+    }
+
+    #[test]
+    fn a_stop_keeps_the_answer_as_far_as_it_came() {
+        let d = crate::scratch::Scratch::new("partial");
+        let text = data(json!({"content": "\n"}), "")
+            + &data(json!({"content": "Step 1,"}), "")
+            + &data(json!({"content": " step 2"}), "");
+        let (mut n, _got) = talk(&d, vec![(text, true)]);
+        until(
+            &mut n,
+            |e| matches!(e, Ev::Delta { text, .. } if text == " step 2"),
+        );
+        n.stop();
+        n.disk.wait(WRITTEN);
+        let f = d.join(format!("{}.jsonl", n.session().unwrap()));
+        let last = load(&f).unwrap().2.pop().unwrap();
+        assert_eq!(
+            last,
+            json!({"role": "assistant", "content": "\nStep 1, step 2"})
+        );
+    }
+
+    #[test]
+    fn a_refused_key_and_a_reached_limit_say_what_to_do() {
+        let p = prov::Prov {
+            name: "x".into(),
+            url: "http://localhost".into(),
+            key: "env:X_API_KEY".into(),
+            api: prov::Api::Openai,
+            model: String::new(),
+        };
+        let m = advice(&p, 401, "HTTP 401 without a message");
+        assert!(m.ends_with("check the variable X_API_KEY"), "{m}");
+        assert!(advice(&p, 429, "slow down").starts_with("the limit is reached (slow down)"));
+        for s in [400, 404, 413] {
+            let m = advice(&p, s, "no such model");
+            assert!(m.contains("/model") && !m.contains("again"), "{m}");
+        }
+        let long = "prompt is too long: 210000 tokens > 200000 maximum";
+        assert!(advice(&p, 400, long).starts_with("the chat is too long"));
+    }
+
+    #[test]
+    fn an_answer_cut_at_the_token_limit_says_so_and_stays_once() {
+        let d = crate::scratch::Scratch::new("cut");
+        let text = data(json!({"content": "The first"}), "") + &data(json!({}), "length");
+        let (mut n, _got) = talk(&d, vec![(text, false)]);
+        let v = until(&mut n, |e| matches!(e, Ev::Done));
+        assert!(
+            v.iter()
+                .any(|e| matches!(e, Ev::Reply(t) if t.contains("token limit")))
+        );
+        assert_eq!(n.hist.len(), 2);
+        assert_eq!(n.hist[1]["content"], "The first");
+    }
+
+    #[test]
+    fn a_call_id_used_twice_makes_two_blocks() {
+        let d = crate::scratch::Scratch::new("twice");
+        let glob = |p: &str| {
+            let a = json!({"pattern": p}).to_string();
+            let c =
+                json!({"index": 0, "id": "call_0", "function": {"name": "glob", "arguments": a}});
+            (data(json!({"tool_calls": [c]}), "tool_calls"), false)
+        };
+        let end = (data(json!({"content": "done"}), "stop"), false);
+        let (mut n, _got) = talk(&d, vec![glob("a.none"), glob("b.none"), end]);
+        let keys: HashSet<String> = until(&mut n, |e| matches!(e, Ev::Done))
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::Call { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn always_remembers_edits_and_exact_commands() {
+        assert_eq!(always_key("edit", &json!({"path": "a"})), "edit");
+        assert_eq!(always_key("write", &json!({"path": "b"})), "edit");
+        let k = always_key("write", &json!({"path": "../b"}));
+        assert!(k.starts_with("edit:") && !k.contains(".."), "{k}");
+        assert_eq!(
+            always_key("bash", &json!({"command": "ls -l"})),
+            "bash:ls -l"
+        );
+    }
+
+    fn ok() -> (String, bool) {
+        (
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                .into(),
+            false,
+        )
+    }
+
+    fn wait(a: &mut crate::App) {
+        let t0 = std::time::Instant::now();
+        while a.busy {
+            a.epump();
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(t0.elapsed().as_secs() < 20);
+        }
+    }
+
+    #[test]
+    fn a_rewind_to_the_start_after_a_switch_keeps_the_old_chat() {
+        let d = crate::scratch::Scratch::new("hf2");
+        let (port, got) = http::serve(vec![ok(), ok()]);
+        let mut n = Native::new(vec![]);
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        let mut a = crate::App::with_engine(Box::new(n)).unwrap();
+        a.bs.push(crate::B::U("A-old-question".into(), String::new()));
+        a.bs.push(crate::B::T("A-old-answer".into()));
+        a.carry = Some("User: A-old-question".into());
+        a.mode = 4;
+        a.inp = "first".into();
+        a.submit();
+        wait(&mut a);
+        let one = got.recv().unwrap();
+        let i =
+            a.bs.iter()
+                .rposition(|b| matches!(b, crate::B::U(..)))
+                .unwrap();
+        a.rewind(i, 1);
+        a.inp = "again".into();
+        a.submit();
+        wait(&mut a);
+        let two = got.recv().unwrap();
+        assert!(one.contains("A-old-question"));
+        assert!(two.contains("A-old-question"), "{two}");
+    }
+
+    #[test]
+    fn resuming_the_running_session_keeps_its_turn() {
+        let d = crate::scratch::Scratch::new("hf2r");
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"Step 1\"}}]}\n\n".to_string();
+        let (port, _got) = http::serve(vec![(text, true)]);
+        let mut n = Native::new(vec![]);
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("test-port-{port}/m");
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        while !n.poll().iter().any(|e| matches!(e, Ev::Delta { .. })) {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(t0.elapsed().as_secs() < 20);
+        }
+        let id = n.session().unwrap();
+        n.resume(&id);
+        assert_eq!(n.hist.len(), 2, "history after resume: {:?}", n.hist);
+
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        n.resume("no-such-session");
+        assert!(n.ctl.is_some(), "the turn goes on");
+        n.stop();
+    }
+}

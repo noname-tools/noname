@@ -1,0 +1,501 @@
+//! Text layout: word wrapping, styled wrapping, the input box layout and the paste, `@` and image tokens in the input.
+
+use crate::*;
+
+pub(crate) fn tokend(cs: &[char]) -> Option<usize> {
+    if cs.last() != Some(&']') {
+        return None;
+    }
+    let o = cs.iter().rposition(|&c| c == '[')?;
+    let t: String = cs[o..].iter().collect();
+    atok(&t).filter(|&(_, l)| l == t.chars().count()).map(|_| o)
+}
+
+/// Reads a `[pasted #N]` token at the start of `s` as (N, length in characters).
+pub fn ptok(s: &str) -> Option<(usize, usize)> {
+    let r = s.strip_prefix(PTAG)?;
+    let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if d.is_empty() {
+        return None;
+    }
+    let e = r[d.len()..]
+        .chars()
+        .take(32)
+        .position(|c| c == ']' || c == '[' || c == '\n')?;
+    if r[d.len()..].chars().nth(e) != Some(']') {
+        return None;
+    }
+    Some((d.parse().ok()?, PTAG.chars().count() + d.len() + e + 1))
+}
+
+pub(crate) const PSEN: char = '\u{2060}';
+pub(crate) const PTAG: &str = "[\u{2060}pasted #";
+
+/// Reads an image or pasted token at the start of `s` as (N, length in characters).
+pub fn atok(s: &str) -> Option<(usize, usize)> {
+    imgtok(s).or_else(|| ptok(s))
+}
+
+/// Reads an `[image #N]` token at the start of `s` as (N, length in characters).
+pub fn imgtok(s: &str) -> Option<(usize, usize)> {
+    let r = s.strip_prefix("[image #")?;
+    let d: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if d.is_empty() || !r[d.len()..].starts_with(']') {
+        return None;
+    }
+    Some((d.parse().ok()?, 9 + d.len()))
+}
+
+/// Splits `s` into spans, using `hi` for image and pasted tokens and `base` for the rest.
+pub fn imgspans(s: &str, base: Style, hi: Style) -> Vec<Span<'static>> {
+    let mut v = vec![];
+    let mut cur = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some((_, l)) = atok(rest) {
+            if !cur.is_empty() {
+                v.push(Span::styled(std::mem::take(&mut cur), base));
+            }
+            let b: usize = rest.chars().take(l).map(char::len_utf8).sum();
+            v.push(Span::styled(rest[..b].replace(PSEN, ""), hi));
+            rest = &rest[b..];
+        } else {
+            let Some(c) = rest.chars().next() else { break };
+            cur.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    if !cur.is_empty() {
+        v.push(Span::styled(cur, base));
+    }
+    v
+}
+
+/// Splits the indentation off the line `s` that is wrapped to width `w`. A deep one is cut, so
+/// at least half the width is left for the text.
+pub(crate) fn indent(s: &str, w: usize) -> (String, &str) {
+    let t = s.trim_start_matches(' ');
+    (" ".repeat((s.len() - t.len()).min(w / 2)), t)
+}
+
+/// Word-wraps `s` to width `w`, keeping existing line breaks and the indentation of each line.
+/// A tab becomes four spaces.
+pub fn wrap(s: &str, w: usize) -> Vec<String> {
+    let mut o = vec![];
+    for para in s.replace('\t', "    ").split('\n') {
+        let (ind, t) = indent(para, w);
+        for l in wsegs(&[(t.to_string(), Style::default())], w - ind.len()) {
+            o.push(l.iter().fold(ind.clone(), |s, x| s + &x.content));
+        }
+    }
+    o
+}
+
+fn words(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    let mut sp = None;
+    for c in s.chars() {
+        let isp = c == ' ';
+        match v.last_mut() {
+            Some(last) if sp == Some(isp) => last.push(c),
+            _ => {
+                v.push(c.to_string());
+                sp = Some(isp);
+            }
+        }
+    }
+    v
+}
+
+/// Word-wraps styled text segments to width `w` into lines of spans.
+pub fn wsegs(segs: &[(String, Style)], w: usize) -> Vec<Vec<Span<'static>>> {
+    wsegs2(segs, w, w)
+}
+
+/// Word-wraps styled text segments into lines of spans: the first line `w0` wide, the
+/// others `w`. Text that touches across segments (no space between, as in a highlighted
+/// `https://...`) stays one word, so a line never breaks inside it except at the edge.
+pub fn wsegs2(segs: &[(String, Style)], w0: usize, w: usize) -> Vec<Vec<Span<'static>>> {
+    let (w0, w) = (w0.max(4), w.max(4));
+    // words across segments: (is space, pieces with their style)
+    let mut wds: Vec<(bool, Vec<(String, Style)>)> = vec![];
+    for (t, st) in segs {
+        for wd in words(t) {
+            let sp = wd.starts_with(' ');
+            match wds.last_mut() {
+                Some((s, p)) if *s == sp => p.push((wd, *st)),
+                _ => wds.push((sp, vec![(wd, *st)])),
+            }
+        }
+    }
+    let lim = |ls: &Vec<Vec<Span<'static>>>| if ls.is_empty() { w0 } else { w };
+    let mut ls = vec![];
+    let mut cur: Vec<Span<'static>> = vec![];
+    let mut cw = 0;
+    for (sp, ps) in wds {
+        let ww: usize = ps.iter().map(|p| p.0.width()).sum();
+        if sp {
+            if cw == 0 {
+                continue;
+            }
+            if cw + ww > lim(&ls) {
+                ls.push(std::mem::take(&mut cur));
+                cw = 0;
+                continue;
+            }
+            cur.extend(ps.into_iter().map(|(t, s)| Span::styled(t, s)));
+            cw += ww;
+            continue;
+        }
+        if cw + ww > lim(&ls) && cw > 0 {
+            while let Some(l) = cur.last() {
+                if l.content.trim().is_empty() {
+                    cur.pop();
+                } else {
+                    break;
+                }
+            }
+            ls.push(std::mem::take(&mut cur));
+            cw = 0;
+        }
+        if ww > lim(&ls) {
+            for (t, st) in ps {
+                let mut b = String::new();
+                for c in t.chars() {
+                    let x = c.width().unwrap_or(0);
+                    if cw + x > lim(&ls) {
+                        if !b.is_empty() {
+                            cur.push(Span::styled(std::mem::take(&mut b), st));
+                        }
+                        ls.push(std::mem::take(&mut cur));
+                        cw = 0;
+                    }
+                    b.push(c);
+                    cw += x;
+                }
+                if !b.is_empty() {
+                    cur.push(Span::styled(b, st));
+                }
+            }
+            continue;
+        }
+        cur.extend(ps.into_iter().map(|(t, s)| Span::styled(t, s)));
+        cw += ww;
+    }
+    if !cur.is_empty() || ls.is_empty() {
+        ls.push(cur);
+    }
+    ls
+}
+
+/// The width of each character of `s` as the screen draws it: a whole cluster, such as an emoji
+/// with a skin tone or a variation selector, counts on its first character, the rest is 0.
+pub(crate) fn charw(s: &str) -> Vec<usize> {
+    let mut o = vec![];
+    // control characters end a cluster and are not drawn
+    for part in s.split_inclusive(char::is_control) {
+        let text = part.trim_end_matches(char::is_control);
+        for g in Span::raw(text).styled_graphemes(Style::new()) {
+            o.push(g.symbol.width());
+            o.resize(o.len() + g.symbol.chars().count() - 1, 0);
+        }
+        o.resize(o.len() + part[text.len()..].chars().count(), 0);
+    }
+    o
+}
+
+/// Input box layout for width `w` as (start, end) character indices of each visual line.
+pub fn inlay(s: &str, w: usize) -> (Vec<usize>, Vec<usize>) {
+    let w = w.max(2);
+    let cs: Vec<char> = s.chars().collect();
+    let mut tk = vec![false; cs.len()];
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == '[' {
+            let t: String = cs[i..].iter().take(48).collect();
+            if let Some((_, l)) = atok(&t) {
+                for x in tk.iter_mut().take(i + l).skip(i + 1) {
+                    *x = true;
+                }
+                i += l;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let cw = charw(s);
+    let mut st = vec![0];
+    let mut en = vec![];
+    let mut col = 0;
+    let mut brk: Option<usize> = None;
+    for i in 0..cs.len() {
+        let c = cs[i];
+        if c == '\n' {
+            en.push(i);
+            st.push(i + 1);
+            col = 0;
+            brk = None;
+            continue;
+        }
+        let x = cw[i];
+        if c == ' ' && !tk[i] {
+            if col + x > w {
+                en.push(i + 1);
+                st.push(i + 1);
+                col = 0;
+                brk = None;
+            } else {
+                col += x;
+                brk = Some(i + 1);
+            }
+            continue;
+        }
+        if col + x > w {
+            let s0 = st.last().copied().unwrap_or(0);
+            let b = brk.filter(|&b| b > s0 && b <= i).unwrap_or(i);
+            en.push(b);
+            st.push(b);
+            col = cw[b..i].iter().sum();
+            brk = None;
+            // a wide character may not fit after the carried word either
+            if col + x > w {
+                en.push(i);
+                st.push(i);
+                col = 0;
+            }
+        }
+        col += x;
+    }
+    en.push(cs.len());
+    (st, en)
+}
+
+/// Wraps the input `s` to width `w`: the visual lines and the cursor as (column, line) for character index `cur`.
+pub fn inwrap(s: &str, cur: usize, w: usize) -> (Vec<String>, (usize, usize)) {
+    let w = w.max(2);
+    let cs: Vec<char> = s.chars().collect();
+    let (st, en) = inlay(s, w);
+    let mut ls: Vec<String> = st
+        .iter()
+        .zip(&en)
+        .map(|(&a, &b)| {
+            cs[a..b]
+                .iter()
+                .collect::<String>()
+                .trim_end_matches(' ')
+                .to_string()
+        })
+        .collect();
+    let cur = cur.min(cs.len());
+    let mut cy = st.iter().rposition(|&a| a <= cur).unwrap_or(0);
+    let mut cx: usize = charw(s)[st[cy]..cur].iter().sum();
+    if cx >= w {
+        if cur == cs.len() {
+            ls.push(String::new());
+            cy = ls.len() - 1;
+            cx = 0;
+        } else {
+            cx = w - 1;
+        }
+    }
+    (ls, (cx, cy))
+}
+
+/// The visible stand-in for a control character.
+fn visible(c: char) -> char {
+    match c {
+        '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+        '\u{7f}' => '\u{2421}',
+        _ => '\u{fffd}',
+    }
+}
+
+/// Replaces every control character except the newline with a visible stand-in.
+pub(crate) fn defang(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c != '\n' && c.is_control() {
+                visible(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// A command as the permission prompt shows it: controls and line breaks are visible, nothing is cut.
+pub fn askline(s: &str) -> String {
+    defang(s).replace('\n', "\u{23ce}")
+}
+
+/// Cuts `s` into rows at most `w` columns wide and keeps every character, unlike `wrap`.
+pub fn chop(s: &str, w: usize) -> Vec<String> {
+    let mut o = vec![];
+    let mut l = String::new();
+    let mut n = 0;
+    for c in s.chars() {
+        // U+FE0F turns the character before it into an emoji, which is one column wider
+        let x = if c == '\u{fe0f}' {
+            1
+        } else {
+            c.width().unwrap_or(0)
+        };
+        if n + x > w && n > 0 {
+            o.push(std::mem::take(&mut l));
+            n = 0;
+        }
+        l.push(c);
+        n += x;
+    }
+    o.push(l);
+    o
+}
+
+/// Drops every control character, for text that goes into the window title.
+pub(crate) fn untitled(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Replaces any cell whose symbol holds a control character with a visible stand-in.
+pub(crate) fn defang_buf(b: &mut Buffer) {
+    for c in &mut b.content {
+        if let Some(x) = c.symbol().chars().find(|x| x.is_control()) {
+            c.set_char(visible(x));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::Paragraph;
+
+    #[test]
+    fn prompt_commands_show_every_character() {
+        assert_eq!(
+            askline("echo ok\nrm -rf ~\x1b[2J"),
+            "echo ok\u{23ce}rm -rf ~\u{241b}[2J"
+        );
+    }
+
+    #[test]
+    fn wrapped_lines_keep_their_indentation() {
+        assert_eq!(
+            wrap("list:\n  one two three\n\nend", 9),
+            ["list:", "  one two", "  three", "", "end"]
+        );
+        assert_eq!(wrap("if x:\n\treturn", 20), ["if x:", "    return"]);
+        assert!(
+            wrap(&format!("{}a b c", " ".repeat(50)), 10)
+                .iter()
+                .all(|l| l.len() <= 10)
+        );
+    }
+
+    #[test]
+    fn chopped_rows_fit_the_width_and_keep_every_character() {
+        let s = "a  b 界界界 \u{2764}\u{fe0f}\u{2764}\u{fe0f}\u{2764}\u{fe0f}   c";
+        for w in 2..20 {
+            let v = chop(s, w);
+            assert_eq!(v.concat(), s);
+            for l in v {
+                let sp = Span::raw(l);
+                let n: usize = sp
+                    .styled_graphemes(Style::new())
+                    .map(|g| g.symbol.width())
+                    .sum();
+                assert!(n <= w, "{n} > {w}: {sp:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn controls_become_visible() {
+        assert_eq!(
+            defang("a\x1b]52;c;QQ==\x07b\nc"),
+            "a\u{241b}]52;c;QQ==\u{2407}b\nc"
+        );
+        assert_eq!(untitled("x\x1b]52;c;QQ==\x07y"), "x]52;c;QQ==y");
+    }
+
+    #[test]
+    fn drawn_text_has_no_control_cells() {
+        let mut t = Terminal::new(TestBackend::new(40, 3)).expect("the test backend cannot fail");
+        t.draw(|f| {
+            f.render_widget(Paragraph::new("a\x1b]0;x\x07b\u{9b}c"), f.area());
+            f.buffer_mut()
+                .set_stringn(0, 2, "\x1b[2J", 10, Style::new());
+            f.buffer_mut()[(5, 2)].set_symbol("\x1b");
+            defang_buf(f.buffer_mut());
+        })
+        .expect("the test backend cannot fail");
+        let b = t.backend().buffer();
+        assert!(
+            b.content
+                .iter()
+                .all(|c| !c.symbol().chars().any(char::is_control))
+        );
+        assert_eq!(b[(5, 2)].symbol(), "\u{241b}");
+    }
+
+    #[test]
+    fn every_character_has_a_width() {
+        let odd = [
+            "a",
+            "\u{e9}",
+            "e\u{301}",
+            "\u{301}",
+            "\u{200d}",
+            "\u{200b}",
+            "\u{feff}",
+            "\u{ad}",
+            "\r",
+            "\n",
+            "\t",
+            "\u{85}",
+            "\u{7f}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{1f1e8}\u{1f1ed}",
+            "\u{1f1e8}",
+            "\u{2764}\u{fe0f}",
+            "\u{fe0f}",
+            "\u{1f3fd}",
+            "\u{65e5}",
+            "\u{1100}\u{1161}\u{11a8}",
+            "\u{0e33}",
+            "\u{202e}",
+            "\u{2028}",
+            "\u{600}",
+            " ",
+        ];
+        let mut x = 7u64;
+        for _ in 0..2_000 {
+            let mut s = String::new();
+            for _ in 0..6 {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                s += odd[(x >> 33) as usize % odd.len()];
+            }
+            let v = charw(&s);
+            assert_eq!(v.len(), s.chars().count(), "{s:?}");
+            let n = s.chars().count();
+            for w in [2, 3, 5, 8] {
+                for cur in 0..=n {
+                    let (ls, (cx, cy)) = inwrap(&s, cur, w);
+                    assert!(
+                        cy < ls.len().max(1) + 1 && cx <= w.max(2),
+                        "{s:?} {cur} {w} {cy} {cx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_characters_stay_inside_the_input() {
+        let v = inwrap(" [image #1]\u{65e5} /", 0, 11).0;
+        assert!(v.iter().all(|l| l.width() <= 11), "{v:?}");
+    }
+}

@@ -1,152 +1,131 @@
 <div align="center">
 
-<pre>
-   ____  ____  ____  ____ _____ ___  ___
-  / __ \/ __ \/ __ \/ __ `/ __ `__ \/ _ \
- / / / / /_/ / / / / /_/ / / / / / /  __/
-/_/ /_/\____/_/ /_/\__,_/_/ /_/ /_/\___/
-</pre>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png"><img src="assets/logo-dark.png" width="420" alt="noname"></picture>
 
-**A quiet terminal UI for Claude Code, written in Rust**
+**The quiet terminal UI for coding agents.**
 
-[![Rust](https://img.shields.io/badge/rust-2024-b497ff?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![Claude Code](https://img.shields.io/badge/engine-Claude%20Code-d0a9ff?style=flat-square)](https://claude.com/claude-code)
-[![kitty](https://img.shields.io/badge/terminal-kitty-a6e3a1?style=flat-square)](https://sw.kovidgoyal.net/kitty)
-[![license](https://img.shields.io/badge/license-AGPL--3.0-f38ba8?style=flat-square)](LICENSE)
+<a href="https://github.com/noname-tools/noname/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/noname-tools/noname/release.svg?variant=outline&mode=dark"><source media="(prefers-color-scheme: light)" srcset="https://shieldcn.dev/github/noname-tools/noname/release.svg?variant=outline&mode=light"><img src="https://shieldcn.dev/github/noname-tools/noname/release.svg?variant=outline&mode=dark" alt="release"></picture></a>
+<a href="https://crates.io/crates/noname"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/crates/noname.svg?variant=outline&mode=dark"><source media="(prefers-color-scheme: light)" srcset="https://shieldcn.dev/crates/noname.svg?variant=outline&mode=light"><img src="https://shieldcn.dev/crates/noname.svg?variant=outline&mode=dark" alt="crates.io"></picture></a>
+<a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/noname-tools/noname/license.svg?variant=outline&mode=dark"><source media="(prefers-color-scheme: light)" srcset="https://shieldcn.dev/github/noname-tools/noname/license.svg?variant=outline&mode=light"><img src="https://shieldcn.dev/github/noname-tools/noname/license.svg?variant=outline&mode=dark" alt="license"></picture></a>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/noname-tools/noname/main/assets/demo-dark.gif"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/noname-tools/noname/main/assets/demo-light.gif"><img src="https://raw.githubusercontent.com/noname-tools/noname/main/assets/demo-dark.gif" width="860" alt="noname terminal UI for Claude Code: streaming answers, tool calls and an animated starfield background"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif"><source media="(prefers-color-scheme: light)" srcset="assets/demo-light.gif"><img src="assets/demo-dark.gif" width="860" alt="noname terminal UI: streaming answers, tool calls and an animated starfield background"></picture>
+
+<a href="#install">Install</a> · <a href="#getting-started">Getting started</a> · <a href="#documentation">Docs</a> · <a href="#faq">FAQ</a> · <a href="#contributing">Contributing</a>
 
 </div>
 
----
+noname is a terminal UI for coding agents. It runs the real CLI underneath, Claude Code by default, so your login, plan and setup keep working. You just get a calmer, nicer place to work in.
 
-## About
+- see how much context and usage limit you have left, and what each answer cost
+- a cleaner chat: readable diffs and markdown, themes, calm animated backgrounds
+- a code editor over the chat on `ctrl+e`
+- switch to another engine with `/model`, the chat comes along
 
-noname is a terminal UI (TUI) for [Claude Code](https://claude.com/claude-code), built in Rust with ratatui. It replaces the interface of Claude Code, not the engine. `claude` runs underneath, so your subscription, plugins, skills, MCP servers and hooks keep working. Made for kitty with a transparent background, works in any terminal: true colour where the terminal has it, the 256 or 16 colour palette where not (Terminal.app, tmux, the Linux console), and plain stand-ins for symbols that basic fonts lack. Override with `NONAME_COLOR=truecolor|256|16` and `NONAME_ASCII=1|0`.
-
-- streaming text, thinking and tools, diffs that write themselves in
-- inline permissions and questions, rewind with `esc esc`, `/btw` side questions
-- live context and limit bars, cost under every answer
-- themes (default, dracula, tokyo-night, catppuccin mocha, sunflower, or your own), animated backgrounds, self updates
-- image paste, `@` file mentions, background shells and subagents, `/diff`, `/mcp`, `/resume`
-- Linux, macOS and Windows; optional Codex engine with `--codex`, opencode engine with `--opencode` and Antigravity engine with `--agy`
+One binary for Linux, macOS and Windows.
 
 ## Install
 
+Linux, macOS
+
 ```sh
-curl -fsSL https://github.com/noname-tools/noname/releases/latest/download/install.sh | sh
+curl -fsSL noname-tools.github.io/install | sh
 ```
+
+Windows (PowerShell)
+
 ```powershell
-irm https://github.com/noname-tools/noname/releases/latest/download/install.ps1 | iex
+irm noname-tools.github.io/install.ps1 | iex
 ```
 
-Also: Homebrew (`brew tap noname-tools/noname && brew trust noname-tools/noname && brew install noname`), [Scoop](https://github.com/noname-tools/scoop-noname), `.deb` and `.rpm` from the [releases](https://github.com/noname-tools/noname/releases/latest), or `cargo install noname`. AUR is coming. Needs a logged-in [Claude Code](https://claude.com/claude-code).
-
-Docker (Claude Code is installed into the volume with Anthropic's installer on first start, then you sign in once):
+Homebrew
 
 ```sh
-docker run -it --rm -v noname-home:/root -v "$PWD":/work ghcr.io/noname-tools/noname
+brew tap noname-tools/noname && brew trust noname-tools/noname && brew install noname
 ```
 
-### Release channels
-
-`0.4.0`, `0.5.0` and every other `0.MINOR.0` release is **stable**. Releases in between, like `0.3.21`, are **nightly** builds from `main`. The install scripts, Homebrew, Scoop, crates.io and the Docker `latest` tag ship stable releases only. Nightlies are GitHub pre-releases and the Docker `nightly` tag.
-
-noname updates itself. Pick the track in `/noname` → **updates**: `stable` (default), `nightly` or `off`. Details are in [CONTRIBUTING.md](CONTRIBUTING.md#releases-and-versions).
-
-## Usage
+Scoop
 
 ```sh
-noname              # new session
-noname -c           # continue the latest session
-noname -r <id>      # resume a session
-noname --codex      # use Codex as the engine
-noname --opencode   # use opencode as the engine (one `opencode run` per message)
-noname --agy        # use the Antigravity CLI as the engine (one `agy -p` per message)
-noname code [path]  # only the code view, no chat
-noname design       # start in the environment "design" (see Environments)
+scoop bucket add noname https://github.com/noname-tools/scoop-noname && scoop install noname
 ```
 
-With `--opencode` the `/` menu also lists opencode's own commands `/models` (`/models provider/model` switches), `/sessions`, `/agents`, `/mcps` and `/stats`, plus its custom commands and skills.
+npm
 
-The other engines run one process per message. They cannot ask for permission, so allow trusted commands in their own config or use auto / bypass mode. Debug any engine with `NONAME_ENGINE_LOG=/tmp/events.log`.
-
-Other flags go straight to `claude`.
-
-| key | | command | |
-|---|---|---|---|
-| `enter` | send | `/noname` | settings |
-| `shift+enter`, `ctrl+j`, `\` + `enter` | new line | `/theme` | color theme |
-| `esc` | stop | `/background` | animated background |
-| `esc esc` | rewind | `/default-permission` | starting mode |
-| `shift+tab` | cycle mode (manual, accept edits, plan, auto) | `/resume` | older sessions |
-| `ctrl+o` | details | `/btw` | side question |
-| `→` | accept suggestion | `/model` | cycle models |
-| `ctrl+v`, `alt+v` | paste image | `/stats` | usage and stats tabs (`←/→` or `v` view, `r` date range) |
-| `ctrl+backspace` | delete word | `/tasks` | background tasks |
-| `ctrl+g` | edit in $EDITOR | `/mcp` | mcp servers |
-| `ctrl+b` | move to background | `/diff` | workspace diff |
-| `@` | mention a file | `/effort` | effort level |
-| `↓` | tasks | `/rename` | name the session |
-| `drag` | select and copy | `double / triple click` | copy word / line |
-| `ctrl+z` / `ctrl+y` | undo / redo input | `/copy` | copy last answer |
-| `ctrl+f` | find in chat | `/copy code` | copy last code block |
-| `alt+↑` / `alt+↓` | jump between prompts | `/voice` | dictate (see below) |
-| `ctrl+o` on a paste | unfold pasted text | `/rc` | remote control from claude.ai or the app |
-| `ctrl+e` | code view | `/code` | code view |
-
-Every Claude Code command and skill works as usual, except Claude Code's own `/voice`, which only works in its interactive screen; noname has its own.
-
-### Code view
-
-`ctrl+e` (or `/code`) puts a code editor over the chat: a file tree, tabs, syntax highlighting, find, go to line, undo and the usual shortcuts. The chat keeps running behind it, and `ctrl+e` brings it back. When the agent changes an open file, the view reloads it and marks the changed lines; if you have unsaved edits it asks first. Select some code and press `ctrl+l` to send it to the chat. `f1` lists every key. `noname code [path]` opens the editor on its own.
-
-The gutter shows git changes against `HEAD`, and the status line shows the branch. When a language server is installed (rust-analyzer, clangd, gopls, pyright, typescript-language-server and a few others), errors and warnings are underlined, completions pop up while you type (`ctrl+space` asks for them), `f12` jumps to a definition and `ctrl+o` jumps back, and `f8` goes to the next problem. `ctrl+t` searches text in all files (ripgrep, or `git grep` without it).
-
-Language servers can run a project's code (rust-analyzer runs build scripts and follows the project's toolchain and cargo config, pyright and pylsp run its Python, typescript-language-server loads its tsserver), so they only start once you trust the folder with `ctrl+k` (press it again to stop trusting it). Trusted folders are kept in `trusted` in the config folder. clangd only reads files and starts everywhere.
-
-`f2` switches to vim keys: normal, insert and visual modes (`v`, `V`), motions with counts (`hjkl w b e 0 ^ $ gg G f t`), operators (`d c y > <` with a motion or doubled), `x r J p P u ctrl+r`, `/` with `n N`, and `:w :q :wq :q! :qa :e!` or `:<line>`. Open tabs, cursors, open folders and the vim setting are saved per folder and come back the next time.
-
-### Environments
-
-An environment is a set of skills that only loads when you ask for it, so a design session does not carry your video skills and the other way round. Make a folder per environment with its skills in it:
-
-```
-~/.config/noname/envs/design/.claude/skills/<skill>/SKILL.md     (Windows: %APPDATA%\noname\envs\...)
+```sh
+npm i -g @nettersilver/noname
 ```
 
-Start it with `noname design`, `noname --env design` or `NONAME_ENV=design`. A first word only counts as an environment when that folder exists, so anything else still goes to `claude`; `code` stays the code view, so an environment named code needs `--env code`. noname passes the folder to `claude` with `--add-dir`, which loads its skills next to your global ones, and the window title shows the environment (`noname design · project`). Unlike `--profile`, it keeps your one Claude config: same login, sessions and settings. Environments only work with the claude engine; `NONAME_ENV` is ignored in the code view and with `--codex`, `--opencode` or `--agy`.
+Cargo
 
-### Extras
-
-- `/voice whisper|parakeet`: local dictation, model downloaded once (Linux only for now). Build with `--no-default-features` to leave it out.
-- `/phone`: text dropped as `.txt` into `~/.cache/slashphone/text/` lands in the input box.
-- `/noname` → **session files on /clear**: keep, move or delete Claude Code's session files on `/clear`. Moved sessions still count in the `/stats` Stats tab.
-
-### Custom themes
-
-Drop a `<name>.theme` into `~/.config/noname/themes/` (`%APPDATA%\noname\themes\` on Windows). Missing keys fall back to the default.
-
-```ini
-desc    = black, steel, red
-fg      = #ececec
-bright  = #ffffff
-muted   = #b4b4b4
-faint   = #7a7a7a
-accent  = #e0362b
-accent2 = #c9ccd1
-soft    = #d6d9de
-cyan    = #9aa7b4
-green   = #a9c4b0
-red     = #ff6b5e
-pink    = #d08a8a
-base    = #0a0a0a
+```sh
+cargo binstall noname
 ```
+
+Or build it yourself with `cargo install noname`.
+
+`.deb`, `.rpm` and plain binaries are on the [releases page](https://github.com/noname-tools/noname/releases/latest). There is also a Docker image: `ghcr.io/noname-tools/noname`.
+
+noname keeps itself up to date. Pick `stable`, `nightly` or `off` in `/noname` → **updates**.
+
+## Getting started
+
+**1. Start it.** Open a terminal in your project and run `noname`. It uses your Claude Code login, so there is nothing to set up.
+
+```sh
+noname              # new chat
+noname -c           # continue the last one
+noname -r <id>      # resume a chat
+```
+
+**2. Find your way.** Keys work like in Claude Code. Type <kbd>/</kbd> and every command shows up with a short description.
+
+| | |
+|---|---|
+| <kbd>ctrl+e</kbd> | code editor over the chat |
+| <kbd>ctrl+f</kbd> | search the chat |
+| `/model` | switch engines, the chat comes along |
+| `/noname` | settings and updates |
+| `/theme`, `/background` | looks |
+| `/stats` | your usage over time |
+
+## Documentation
+
+Everything is in [docs](docs/README.md). The most used pages:
+
+| Guide | |
+|---|---|
+| [Install and update](docs/install.md) | every way to install, updates, uninstalling |
+| [Chat](docs/chat.md) | input, images, `@` files, permission modes, rewind |
+| [Engines](docs/engines.md) | switching with `/model`, what each engine can do, adding your own |
+| [Code editor](docs/editor.md) | keys, vim mode, language servers, sending code to the chat |
+| [Looks](docs/looks.md) | themes, backgrounds, layout, opacity |
+| [Keys](docs/keys.md) and [Commands](docs/commands.md) | every key and every command |
+| [Troubleshooting](docs/troubleshooting.md) | common problems and reporting a bug |
+
+## FAQ
+
+**Do I need an API key?**\
+No. noname uses whatever `claude` is logged in with: a Pro or Max plan, or an API key.
+
+**Does it change my Claude Code setup?**\
+No. Plain `claude` keeps working next to it.
+
+**Which terminal?**\
+Any. It looks best with true colour: kitty, WezTerm, Ghostty, iTerm2.
+
+**Missing an engine?**\
+One small file in `~/.config/noname/engines/` adds it, see [Add your own](docs/engines.md#add-your-own). If others could use it too, open a pull request and it ships with noname.
 
 ## Contributing
 
-Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first; coding agents follow [AGENTS.md](AGENTS.md).
+Pull requests welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Coding agents read [AGENTS.md](AGENTS.md).
+
+Found a bug, want a feature, or just like it? [Open an issue](https://github.com/noname-tools/noname/issues). We read all of them.
 
 ## License
 
-[AGPL-3.0](LICENSE). noname bundles nothing; Claude Code, Codex and the background programs run from your own installation.
+[AGPL-3.0](LICENSE)
+
+---
+
+noname is an independent open source project, not made by Anthropic.

@@ -4,12 +4,13 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
 
 use super::buf::Pos;
+use crate::sys::Pipe;
 
 /// Severity of a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +49,9 @@ pub struct Item {
     pub filter: String,
     /// Key the server wants the list sorted by.
     pub sort: String,
+    /// What `text` replaces instead of that word, when the server names it: the first column, and
+    /// how many characters after the cursor.
+    pub over: Option<(usize, usize)>,
 }
 
 /// What a server sent that the view has to act on.
@@ -55,18 +59,18 @@ pub struct Item {
 pub enum Event {
     /// New diagnostics for a file.
     Diags(PathBuf, Vec<Diag>),
-    /// Completion suggestions for the request at this position.
-    Items(PathBuf, Pos, Vec<Item>),
-    /// Where a definition is.
-    Def(PathBuf, Pos),
+    /// Completion suggestions for the request at this position, with that line as it was then.
+    Items(PathBuf, Pos, String, Vec<Item>),
+    /// Where a definition is, and the file and position that was asked about.
+    Def(PathBuf, Pos, (PathBuf, Pos)),
     /// A status line message, such as the server failing.
     Note(String),
 }
 
 enum Req {
     Init,
-    Complete(PathBuf, Pos),
-    Def,
+    Complete(PathBuf, Pos, String),
+    Def(PathBuf, Pos),
 }
 
 /// Command line of the language server for language `lang`, when one is installed.
@@ -94,10 +98,11 @@ pub fn server(lang: &str) -> Option<Vec<&'static str>> {
 /// A file path as a `file://` URI.
 pub fn uri(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    let s = if s.starts_with('/') {
-        s
-    } else {
-        format!("/{s}")
+    // the server of a network share is the host part of the URI
+    let s = match s.strip_prefix("//") {
+        Some(share) => share.to_string(),
+        None if s.starts_with('/') => s,
+        None => format!("/{s}"),
     };
     let mut o = String::from("file://");
     for b in s.bytes() {
@@ -118,8 +123,8 @@ pub fn path(u: &str) -> Option<PathBuf> {
     let mut i = 0;
     while i < raw.len() {
         if raw[i] == b'%'
-            && i + 2 < raw.len()
-            && let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(h) = s.get(i + 1..i + 3)
+            && let Ok(x) = u8::from_str_radix(h, 16)
         {
             b.push(x);
             i += 3;
@@ -130,7 +135,11 @@ pub fn path(u: &str) -> Option<PathBuf> {
     }
     let s = String::from_utf8(b).ok()?;
     if cfg!(windows) {
-        return Some(PathBuf::from(s.trim_start_matches('/')));
+        return Some(PathBuf::from(if s.starts_with('/') {
+            s.trim_start_matches('/').to_string()
+        } else {
+            format!("//{s}")
+        }));
     }
     Some(PathBuf::from(s))
 }
@@ -155,7 +164,7 @@ pub fn charcol(s: &str, u: usize) -> usize {
 /// A running language server.
 pub struct Lsp {
     child: Child,
-    inp: ChildStdin,
+    inp: Pipe,
     rx: Receiver<Value>,
     id: i64,
     reqs: HashMap<i64, Req>,
@@ -181,7 +190,13 @@ fn trust_file() -> String {
 
 /// Whether the folder `root` was trusted with [`trust`].
 pub fn trusted(root: &Path) -> bool {
-    std::fs::read_to_string(trust_file()).is_ok_and(|s| s.lines().any(|l| Path::new(l) == root))
+    std::fs::read_to_string(trust_file()).is_ok_and(|s| s.lines().any(|l| names(l, root)))
+}
+
+/// Whether line `l` of the trust list is the folder `root`. Older versions wrote Windows folders
+/// with the prefix of resolved paths.
+fn names(l: &str, root: &Path) -> bool {
+    crate::sys::unverbatim(l.into()) == root
 }
 
 /// Forgets that the folder `root` was trusted.
@@ -198,7 +213,7 @@ pub fn untrust(root: &Path) -> std::io::Result<()> {
     };
     let keep: String = s
         .lines()
-        .filter(|l| Path::new(l) != root)
+        .filter(|l| !names(l, root))
         .map(|l| format!("{l}\n"))
         .collect();
     std::fs::write(f, keep)
@@ -225,33 +240,34 @@ fn frame(v: &Value) -> Vec<u8> {
     o
 }
 
+const MAXMSG: usize = 64 << 20;
+const MAXHEAD: u64 = 8192;
+
+/// Reads one framed message body, `None` when the stream ends, breaks or announces too much.
+fn readmsg(r: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.by_ref().take(MAXHEAD).read_line(&mut h).ok()? == 0 || !h.ends_with('\n') {
+            return None;
+        }
+        let h = h.trim();
+        if h.is_empty() {
+            break;
+        }
+        if let Some(n) = h.strip_prefix("Content-Length:") {
+            len = n.trim().parse().ok().filter(|&n| n <= MAXMSG)?;
+        }
+    }
+    let mut b = vec![0u8; len];
+    r.read_exact(&mut b).ok()?;
+    Some(b)
+}
+
 fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(out);
-        loop {
-            let mut len = 0usize;
-            loop {
-                let mut h = String::new();
-                match r.read_line(&mut h) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                let h = h.trim();
-                if h.is_empty() {
-                    break;
-                }
-                if let Some(n) = h.strip_prefix("Content-Length:") {
-                    // lint-allow(swallowed-error): a broken header means the stream is out of sync; the reader stops and `poll` reports the server as stopped
-                    let Ok(n) = n.trim().parse() else {
-                        return;
-                    };
-                    len = n;
-                }
-            }
-            let mut b = vec![0u8; len];
-            if r.read_exact(&mut b).is_err() {
-                return;
-            }
+        while let Some(b) = readmsg(&mut r) {
             if let Ok(v) = serde_json::from_slice::<Value>(&b)
                 && tx.send(v).is_err()
             {
@@ -261,6 +277,14 @@ fn reader(out: impl Read + Send + 'static, tx: std::sync::mpsc::Sender<Value>) {
     });
 }
 
+/// The command line `cmd` with its program looked up as `which` does: npm installs servers as
+/// `.cmd` files on Windows, which a bare name does not find.
+fn program(cmd: &[&str]) -> Command {
+    let mut c = Command::new(crate::sys::bin(cmd[0]));
+    c.args(&cmd[1..]);
+    c
+}
+
 impl Lsp {
     /// Starts the server `cmd` for the project at `root` and sends `initialize`.
     ///
@@ -268,17 +292,17 @@ impl Lsp {
     ///
     /// Fails when the server cannot be started.
     pub fn start(cmd: &[&str], root: &Path) -> std::io::Result<Lsp> {
-        let mut c = Command::new(cmd[0]);
-        c.args(&cmd[1..])
-            .current_dir(root)
+        let mut c = program(cmd);
+        c.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = crate::sys::guard(&mut c).spawn()?;
-        crate::live::track_child(&child);
+        crate::engine::claude::track_child(&child);
         let inp = child
             .stdin
             .take()
+            .map(Pipe::new)
             .ok_or_else(|| std::io::Error::other("no stdin"))?;
         let out = child
             .stdout
@@ -448,11 +472,15 @@ impl Lsp {
         if !self.ready {
             return Ok(());
         }
+        // a server can only complete in a file it was sent
+        let Some(line) = self.lines.get(p).and_then(|l| l.get(at.0)).cloned() else {
+            return Ok(());
+        };
         let ps = json!({"textDocument": {"uri": uri(p)}, "position": self.pos(p, at)});
         self.request(
             "textDocument/completion",
             ps,
-            Req::Complete(p.to_path_buf(), at),
+            Req::Complete(p.to_path_buf(), at, line),
         )
     }
 
@@ -466,7 +494,7 @@ impl Lsp {
             return Ok(());
         }
         let ps = json!({"textDocument": {"uri": uri(p)}, "position": self.pos(p, at)});
-        self.request("textDocument/definition", ps, Req::Def)
+        self.request("textDocument/definition", ps, Req::Def(p.to_path_buf(), at))
     }
 
     /// Handles everything the server sent since the last call.
@@ -477,7 +505,18 @@ impl Lsp {
                 ev.push(e);
             }
         }
-        if let Ok(Some(s)) = self.child.try_wait() {
+        if self.inp.stuck() {
+            // reaped at once, so that `dead` says so in the same tick
+            if let Err(e) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
+                ev.push(Event::Note(format!(
+                    "language server: {}",
+                    crate::sys::why(&e)
+                )));
+            }
+            ev.push(Event::Note(
+                "language server stopped: it does not read any more".into(),
+            ));
+        } else if let Ok(Some(s)) = self.child.try_wait() {
             let why = self.err.lock().map(|g| g.clone()).unwrap_or_default();
             let why = if why.is_empty() { s.to_string() } else { why };
             ev.push(Event::Note(format!("language server stopped: {why}")));
@@ -501,7 +540,10 @@ impl Lsp {
             };
             let r = json!({"jsonrpc": "2.0", "id": id, "result": result});
             if let Err(e) = self.write(&r) {
-                return Some(Event::Note(format!("language server: {e}")));
+                return Some(Event::Note(format!(
+                    "language server: {}",
+                    crate::sys::why(&e)
+                )));
             }
             return None;
         }
@@ -549,12 +591,15 @@ impl Lsp {
                 q.insert(0, init);
                 for m in q {
                     if let Err(e) = self.write(&m) {
-                        return Some(Event::Note(format!("language server: {e}")));
+                        return Some(Event::Note(format!(
+                            "language server: {}",
+                            crate::sys::why(&e)
+                        )));
                     }
                 }
                 None
             }
-            Req::Complete(p, at) => {
+            Req::Complete(p, at, line) => {
                 let arr = r["items"].as_array().or_else(|| r.as_array())?;
                 let items = arr
                     .iter()
@@ -565,8 +610,13 @@ impl Lsp {
                             .as_str()
                             .or_else(|| it["insertText"].as_str())
                             .unwrap_or(&label)
-                            .to_string();
+                            // the buffer keeps its own line ends
+                            .replace("\r\n", "\n");
+                        let r = &it["textEdit"]["range"];
+                        let (a, b) = (self.unpos(&p, &r["start"]), self.unpos(&p, &r["end"]));
+                        let ok = r.is_object() && (a.0, b.0) == (at.0, at.0);
                         Item {
+                            over: (ok && a.1 <= at.1 && at.1 <= b.1).then(|| (a.1, b.1 - at.1)),
                             filter: it["filterText"].as_str().unwrap_or(&label).to_string(),
                             detail: it["detail"]
                                 .as_str()
@@ -581,9 +631,9 @@ impl Lsp {
                         }
                     })
                     .collect();
-                Some(Event::Items(p, at, items))
+                Some(Event::Items(p, at, line, items))
             }
-            Req::Def => {
+            Req::Def(from, was) => {
                 let loc = if r.is_array() {
                     r.get(0)
                 } else {
@@ -600,7 +650,7 @@ impl Lsp {
                 };
                 let p = path(u)?;
                 let at = self.unpos(&p, &rng["start"]);
-                Some(Event::Def(p, at))
+                Some(Event::Def(p, at, (from, was)))
             }
         }
     }
@@ -608,10 +658,8 @@ impl Lsp {
 
 impl Drop for Lsp {
     fn drop(&mut self) {
-        // lint-allow(drop-call-result): the server is killed right after, so a failed goodbye changes nothing
-        let _ = self.write(&json!({"jsonrpc": "2.0", "id": 0, "method": "shutdown"}));
         let _ = self.child.kill();
-        crate::live::untrack_pid(i32::try_from(self.child.id()).unwrap_or(0));
+        crate::engine::claude::untrack_pid(i32::try_from(self.child.id()).unwrap_or(0));
     }
 }
 
@@ -649,6 +697,30 @@ mod tests {
     }
 
     #[test]
+    fn a_server_starts_from_the_path_which_found() {
+        let sh = if cfg!(windows) { "cmd" } else { "sh" };
+        let c = program(&[sh, "--stdio"]);
+        assert!(Path::new(c.get_program()).is_absolute());
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--stdio"]);
+    }
+
+    #[test]
+    fn a_network_share_is_the_host_of_its_uri() {
+        let u = uri(Path::new(r"\\srv\share\a b.rs"));
+        assert_eq!(u, "file://srv/share/a%20b.rs");
+        if cfg!(windows) {
+            assert_eq!(path(&u).unwrap(), Path::new(r"\\srv\share\a b.rs"));
+        }
+    }
+
+    #[test]
+    fn folders_trusted_with_the_windows_prefix_stay_trusted() {
+        assert!(names(r"\\?\C:\me\p", Path::new(r"C:\me\p")));
+        assert!(names("/home/me/p", Path::new("/home/me/p")));
+        assert!(!names("/home/me/p", Path::new("/home/me/q")));
+    }
+
+    #[test]
     fn utf16_columns() {
         assert_eq!(u16col("a😀b", 2), 3);
         assert_eq!(charcol("a😀b", 3), 2);
@@ -675,17 +747,17 @@ mod tests {
         assert_eq!(f, b"Content-Length: 7\r\n\r\n{\"a\":1}");
     }
 
-    #[test]
-    fn parses_diagnostics_and_answers_server_requests() {
+    /// A server that knows the file `x` with the line `t`, and the sender of its messages.
+    fn fake(t: &str) -> (Lsp, std::sync::mpsc::Sender<Value>, PathBuf) {
         let x = PathBuf::from(if cfg!(windows) { "C:\\x.rs" } else { "/x.rs" });
         let (tx, rx) = channel();
         let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .unwrap();
-        let inp = child.stdin.take().unwrap();
-        let mut l = Lsp {
+            .expect("the program is there");
+        let inp = Pipe::new(child.stdin.take().expect("its input is piped"));
+        let l = Lsp {
             child,
             inp,
             rx,
@@ -694,10 +766,52 @@ mod tests {
             ready: true,
             queue: Vec::new(),
             ver: HashMap::new(),
-            lines: HashMap::new(),
+            lines: HashMap::from([(x.clone(), vec![t.into()])]),
             err: Default::default(),
         };
-        l.lines.insert(x.clone(), vec!["a😀bad".into()]);
+        (l, tx, x)
+    }
+
+    #[test]
+    fn completions_name_what_they_replace() {
+        let (mut l, tx, x) = fake("😀obj.ab");
+        l.complete(&x, (0, 5)).unwrap();
+        let item = |a: Value, b: Value| json!({"label": "x", "textEdit": {"newText": "x", "range": {"start": a, "end": b}}});
+        let at = |y: u32, c: u32| json!({"line": y, "character": c});
+        tx.send(json!({"id": l.id, "result": [
+            item(at(0, 5), at(0, 8)),
+            item(at(0, 6), at(0, 6)),
+            // neither of these holds the cursor, and the last one names no range
+            item(at(0, 7), at(0, 8)),
+            item(at(1, 0), at(1, 2)),
+            {"label": "x"},
+        ]}))
+        .unwrap();
+        let ev = l.poll();
+        let [Event::Items(p, pos, _, v)] = &ev[..] else {
+            panic!("no completions: {ev:?}");
+        };
+        assert_eq!((p, *pos), (&x, (0, 5)));
+        let over: Vec<_> = v.iter().map(|i| i.over).collect();
+        assert_eq!(over, [Some((4, 2)), Some((5, 0)), None, None, None]);
+    }
+
+    #[test]
+    fn completion_text_carries_no_carriage_returns() {
+        let (mut l, tx, x) = fake("a");
+        l.complete(&x, (0, 1)).unwrap();
+        tx.send(json!({"id": l.id, "result": [{"label": "a", "insertText": "a {\r\n}"}]}))
+            .unwrap();
+        let ev = l.poll();
+        let [Event::Items(_, _, _, v)] = &ev[..] else {
+            panic!("no completions: {ev:?}");
+        };
+        assert_eq!(v[0].text, "a {\n}");
+    }
+
+    #[test]
+    fn parses_diagnostics_and_answers_server_requests() {
+        let (mut l, tx, x) = fake("a😀bad");
         tx.send(
             json!({"method": "workspace/configuration", "id": 5, "params": {"items": [{"section": "rust-analyzer"}, {}]}}),
         )
@@ -721,5 +835,49 @@ mod tests {
                 msg: "bad thing".into()
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_does_not_read_holds_nothing_up() {
+        let t = std::time::Instant::now();
+        let mut l = Lsp::start(&["sleep", "60"], Path::new("/")).unwrap();
+        l.ready = true;
+        let text = vec!["x".repeat(1 << 20)];
+        l.sync(Path::new("/x.rs"), "rust", &text).unwrap();
+        l.sync(Path::new("/x.rs"), "rust", &text).unwrap();
+        assert!(!l.dead());
+        drop(l);
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_stuck_server_is_ended_and_said_so() {
+        let (mut l, _tx, _x) = fake("x");
+        l.inp = Pipe::hung();
+        let ev = l.poll();
+        assert!(
+            matches!(&ev[..], [Event::Note(m)] if m.contains("does not read")),
+            "{ev:?}"
+        );
+        assert!(l.dead());
+    }
+
+    #[test]
+    fn odd_uris_do_not_panic() {
+        let p = |s: &str| Some(PathBuf::from(if cfg!(windows) { &s[1..] } else { s }));
+        assert_eq!(path("file:///%\u{20ac}"), p("/%\u{20ac}"));
+        assert_eq!(path("file:///a%20b"), p("/a b"));
+        assert_eq!(path("file:///a%2"), p("/a%2"));
+    }
+
+    #[test]
+    fn frames_are_capped() {
+        let mut ok: &[u8] = b"Content-Length: 2\r\n\r\n{}";
+        assert_eq!(readmsg(&mut ok), Some(b"{}".to_vec()));
+        let mut big: &[u8] = b"Content-Length: 100000000000\r\n\r\n";
+        assert_eq!(readmsg(&mut big), None);
+        let long = vec![b'x'; 100_000];
+        assert_eq!(readmsg(&mut &long[..]), None);
     }
 }

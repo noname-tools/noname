@@ -4,7 +4,7 @@ Rules for AI coding agents (Claude Code, Codex, Cursor and others) working on no
 
 ## Project
 
-noname is a terminal UI for Claude Code, written in Rust (ratatui and crossterm). It also drives Codex, opencode and Antigravity as alternative engines. Single crate: sources in `src/`, integration tests in `tests/`, packaging templates in `packaging/`.
+noname is a terminal UI for Claude Code, written in Rust (ratatui and crossterm). It also runs any model through its own native engine (`src/engine/native/`) and drives Codex, opencode and Antigravity as alternative engines. Single crate: sources in `src/`, integration tests in `tests/`, packaging templates in `packaging/`.
 
 ## Hard rules
 

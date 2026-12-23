@@ -1,8 +1,10 @@
 //! Platform glue: home folder, binary lookup, process tracking and cleanup, clipboard access and
 //! local time, with one implementation per operating system.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 /// Writes `b` to a new file `name` in the temp folder that only this user can read (the
 /// shared /tmp would make it 0644). A file of that name that is in the way is removed first;
@@ -20,15 +22,108 @@ pub fn tmp_write(name: &str, b: &[u8]) -> Option<PathBuf> {
     Some(f)
 }
 
+/// Makes files that `o` creates readable by their owner only (Unix; nothing elsewhere).
+pub(crate) fn owner_only(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
+    o
+}
+
+/// Creates `d` and any missing parents; on Unix the new folders are readable by their owner only.
+pub(crate) fn private_dir(d: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(d)
+}
+
+/// Removes the folders of Code Mode sessions that this process made in temp folder `dir`, for an exit that
+/// leaves nothing time to clean up.
+pub(crate) fn rmtmp(dir: &std::path::Path) {
+    let own = ["cs", "cm"].map(|t| format!("noname-{t}-{}-", std::process::id()));
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if own.iter().any(|o| name.starts_with(o)) {
+            // lint-allow(drop-call-result): noname is ending, nobody is left to tell
+            let _ = std::fs::remove_dir_all(f.path());
+        }
+    }
+}
+
+/// Makes a new, empty temp folder with an unpredictable name that only the owner can enter (Unix).
+pub(crate) fn tmpdir(tag: &str) -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..8 {
+        let r = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let d = std::env::temp_dir().join(format!("noname-{tag}-{}-{r:016x}", std::process::id()));
+        let b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let b = {
+            let mut b = b;
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b
+        };
+        match b.create(&d) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            r => return r.map(|()| d),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free temp folder name",
+    ))
+}
+
+/// `p` without the `\\?\` prefix `canonicalize` puts on Windows paths, which breaks file URIs,
+/// `cmd` working folders and the comparison with paths other programs name. Paths that only exist
+/// with the prefix, such as a volume by its id, keep it.
+pub(crate) fn unverbatim(p: PathBuf) -> PathBuf {
+    let Some(r) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    if let Some(share) = r.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match r.as_bytes() {
+        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => PathBuf::from(r),
+        _ => p,
+    }
+}
+
+/// The file that saving to `p` replaces: `p` itself or, when `p` is a link, the file it points to,
+/// even one that is not there yet.
+fn target(p: &std::path::Path) -> std::io::Result<PathBuf> {
+    if !p.is_symlink() {
+        return Ok(p.to_path_buf());
+    }
+    match std::fs::canonicalize(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let t = std::fs::read_link(p)?;
+            Ok(p.parent().map_or_else(|| t.clone(), |d| d.join(&t)))
+        }
+        r => r,
+    }
+}
+
+/// Replaces the file `p` with `b` in one step, so it is never seen half written. A link stays a link.
 pub(crate) fn save(p: impl AsRef<std::path::Path>, b: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
-    let p = p.as_ref();
+    let p = &target(p.as_ref())?;
     let mut n = p.as_os_str().to_owned();
     n.push(format!(".{}.tmp", std::process::id()));
     let t = PathBuf::from(n);
-    let r = std::fs::File::create(&t)
-        .and_then(|mut f| f.write_all(b.as_ref()).and_then(|_| f.sync_all()))
-        .and_then(|_| std::fs::rename(&t, p));
+    let r = owner_only(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .open(&t)
+    .and_then(|mut f| f.write_all(b.as_ref()).and_then(|_| f.sync_all()))
+    .and_then(|_| std::fs::rename(&t, p));
     if r.is_err() {
         // lint-allow(drop-call-result): the write error in r is returned, a leftover temp file matters less
         let _ = std::fs::remove_file(&t);
@@ -49,21 +144,63 @@ pub fn tilde(p: &str, h: &str) -> Option<String> {
     (r.is_empty() || r.starts_with(['/', '\\'])).then(|| format!("~{r}"))
 }
 
-/// The home folder from `HOME` or `USERPROFILE`, or an empty string when neither is set.
+/// Whether this process may use the folders of the user who runs it, see [`live`].
+static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets this process read and write the user's settings, sessions and caches. Only `main` calls it: in
+/// everything else, above all in tests, those folders lie in a temporary one, so no test can change them.
+pub fn live() {
+    LIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The environment variable `k`, which names a folder of the user. Unset until [`live`].
+pub(crate) fn uservar(k: &str) -> Option<String> {
+    let live = LIVE.load(std::sync::atomic::Ordering::SeqCst);
+    std::env::var(k).ok().filter(|_| live)
+}
+
+/// The home folder from `HOME` or `USERPROFILE`, or an empty string when neither is set. Until [`live`]
+/// it is a folder in the temporary one that no other process uses.
 pub fn home() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default()
+    static TEMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if LIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return uservar("HOME")
+            .or_else(|| uservar("USERPROFILE"))
+            .unwrap_or_default();
+    }
+    TEMP.get_or_init(|| {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let d = std::env::temp_dir().join(format!("noname-home-{}-{t:x}", std::process::id()));
+        d.to_string_lossy().into_owned()
+    })
+    .clone()
+}
+
+/// `v` when it is an absolute path. An empty or relative value counts as unset, as the XDG rules
+/// ask: it would put noname's folders into whatever folder it was started in.
+fn absdir(v: Option<String>) -> Option<String> {
+    v.filter(|p| std::path::Path::new(p).is_absolute())
+}
+
+/// The folder in the environment variable `k`, when that is an absolute path.
+pub(crate) fn envdir(k: &str) -> Option<String> {
+    absdir(uservar(k))
+}
+
+/// The base folder in the XDG variable `k`, or `d` in the home folder when it names none.
+pub(crate) fn xdg(k: &str, d: &str) -> String {
+    envdir(k).unwrap_or_else(|| format!("{}/{d}", home()))
 }
 
 /// noname's config folder: `%APPDATA%\noname` on Windows, otherwise `noname` under `XDG_CONFIG_HOME` or `~/.config`.
 pub fn cfgdir() -> String {
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("APPDATA") {
+    if let Some(a) = envdir("APPDATA") {
         return format!("{a}\\noname");
     }
-    let b = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{}/.config", home()));
-    format!("{b}/noname")
+    format!("{}/noname", xdg("XDG_CONFIG_HOME", ".config"))
 }
 
 /// Path of the file `n` inside the config folder, written with the separator of this platform.
@@ -76,14 +213,40 @@ pub fn cfgfile(n: &str) -> String {
     }
 }
 
-/// Path of the panic log: `noname\\panic.log` under `LOCALAPPDATA` on Windows, otherwise `noname/panic.log` under `XDG_CACHE_HOME` or `~/.cache`.
-pub fn panic_log() -> PathBuf {
+/// noname's cache folder: `%LOCALAPPDATA%\noname` on Windows, otherwise `noname` under `XDG_CACHE_HOME` or `~/.cache`.
+pub(crate) fn cachedir() -> PathBuf {
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(a).join("noname").join("panic.log");
+    if let Some(a) = envdir("LOCALAPPDATA") {
+        return PathBuf::from(a).join("noname");
     }
-    let b = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| format!("{}/.cache", home()));
-    PathBuf::from(b).join("noname").join("panic.log")
+    PathBuf::from(xdg("XDG_CACHE_HOME", ".cache")).join("noname")
+}
+
+/// Path of the panic log: `panic.log` in the cache folder.
+pub fn panic_log() -> PathBuf {
+    cachedir().join("panic.log")
+}
+
+/// Whether `p` lies below the absolute path `own`.
+fn inside(p: &std::path::Path, own: &std::path::Path) -> bool {
+    use std::path::Component;
+    own.is_absolute()
+        && p.strip_prefix(own).is_ok_and(|r| {
+            r.components().next().is_some()
+                && r.components().all(|c| matches!(c, Component::Normal(_)))
+        })
+}
+
+/// Best-effort removal of the file or folder `p`. A folder is only removed below `own`, one of
+/// noname's own folders, so a wrong path never takes a folder of the user with it.
+pub(crate) fn rm_in(p: &std::path::Path, own: &std::path::Path) {
+    let _ = std::fs::remove_file(p).or_else(|e| {
+        if inside(p, own) {
+            std::fs::remove_dir_all(p)
+        } else {
+            Err(e)
+        }
+    });
 }
 
 /// Appends one panic report (Unix time, version, `what` and a backtrace) to the file `path`. Errors are ignored: the
@@ -92,20 +255,18 @@ pub fn log_panic_to(path: &std::path::Path, what: &str) {
     use std::io::Write;
     if let Some(d) = path.parent() {
         // lint-allow(drop-call-result): already panicking with nowhere to report, the open below fails the same way
-        let _ = std::fs::create_dir_all(d);
+        let _ = private_dir(d);
     }
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    if let Ok(mut f) = owner_only(std::fs::OpenOptions::new().create(true).append(true)).open(path)
     {
         let _ = writeln!(
             f,
-            "[unix {t}] noname {}\n{what}\n{}\n",
+            "[unix {t}] noname {}\n{}\n{}\n",
             env!("CARGO_PKG_VERSION"),
+            crate::text::defang(what),
             std::backtrace::Backtrace::force_capture()
         );
     }
@@ -231,6 +392,161 @@ pub fn guard(c: &mut Command) -> &mut Command {
     c.creation_flags(0x0800_0000 | 0x0000_0200)
 }
 
+/// Why something with a file or a program did not work, in plain words.
+pub(crate) fn why(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    // an error noname wrote itself already says it
+    if e.get_ref().is_some() {
+        return e.to_string();
+    }
+    match e.kind() {
+        K::NotFound => "it does not exist".into(),
+        K::AlreadyExists => "something with that name is already there".into(),
+        K::PermissionDenied => "no permission".into(),
+        K::StorageFull | K::QuotaExceeded => "the disk is full".into(),
+        K::ReadOnlyFilesystem => "the disk is read-only".into(),
+        K::IsADirectory => "it is a folder".into(),
+        K::NotADirectory => "part of the path is a file".into(),
+        K::InvalidData => "it is not text".into(),
+        _ => {
+            let m = e.to_string();
+            m.split(" (os error").next().unwrap_or(&m).to_string()
+        }
+    }
+}
+
+/// The top of the main checkout when `top` is the top of a git worktree.
+pub(crate) fn main_checkout(top: &std::path::Path) -> Option<PathBuf> {
+    // lint-allow(swallowed-error): a `.git` folder fails to read as a file, and only a worktree's `.git` file names a main checkout
+    let g = std::fs::read_to_string(top.join(".git")).ok()?;
+    let p = g.trim().strip_prefix("gitdir:")?.trim();
+    p.find("/.git/worktrees/").map(|i| PathBuf::from(&p[..i]))
+}
+
+/// The git branch of the current folder, or nothing outside of a repository.
+pub(crate) fn branch() -> String {
+    guard(Command::new("git").args(["branch", "--show-current"]))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        // no git, no branch to show
+        .unwrap_or_default()
+}
+
+/// How long a child may leave what waits in its stdin before that counts as not reading.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+/// The stdin of a child, written on a thread: a child that does not read must never hold up the window.
+/// It closes once this is dropped and everything written has gone out.
+pub(crate) struct Pipe {
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Since when the child has not taken the next piece.
+    since: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+impl Pipe {
+    pub(crate) fn new(mut w: impl Write + Send + 'static) -> Pipe {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let since = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let at = since.clone();
+        std::thread::spawn(move || {
+            let mark = |t| {
+                if let Ok(mut a) = at.lock() {
+                    *a = t;
+                }
+            };
+            for b in rx {
+                for p in b.chunks(4096) {
+                    mark(Some(Instant::now()));
+                    // the next write reports that the child is gone
+                    if w.write_all(p).is_err() {
+                        return mark(None);
+                    }
+                }
+                if w.flush().is_err() {
+                    return mark(None);
+                }
+                mark(None);
+            }
+        });
+        Pipe { tx, since }
+    }
+
+    /// A pipe to a child that has not read for a while.
+    #[cfg(test)]
+    pub(crate) fn hung() -> Pipe {
+        let p = Pipe::new(std::io::sink());
+        *p.since.lock().expect("nobody panicked") = Instant::now().checked_sub(PATIENCE * 2);
+        p
+    }
+
+    /// Whether the child has read nothing of what waits for it for a while.
+    pub(crate) fn stuck(&self) -> bool {
+        self.since
+            .lock()
+            .is_ok_and(|t| t.is_some_and(|t| t.elapsed() > PATIENCE))
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self.tx.send(b.to_vec()) {
+            Ok(()) => Ok(b.len()),
+            Err(_) => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+/// Runs jobs one after another on a thread, so slow ones keep their order without holding up the window.
+pub(crate) struct Queue(std::sync::mpsc::Sender<Task>);
+
+impl Queue {
+    pub(crate) fn new() -> Queue {
+        let (tx, rx) = std::sync::mpsc::channel::<Task>();
+        std::thread::spawn(move || {
+            for f in rx {
+                f();
+            }
+        });
+        Queue(tx)
+    }
+
+    pub(crate) fn run(&self, f: impl FnOnce() + Send + 'static) {
+        // the thread is only gone when a job panicked, then the next ones run here
+        if let Err(e) = self.0.send(Box::new(f)) {
+            (e.0)();
+        }
+    }
+
+    /// Waits until everything asked for so far is done, at most `d`.
+    pub(crate) fn wait(&self, d: Duration) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // the sender is dropped when the job's turn comes, which ends the wait
+        self.run(move || drop(tx));
+        // lint-allow(drop-call-result): done and timed out both mean that waiting is over
+        let _ = rx.recv_timeout(d);
+    }
+}
+
+/// Runs `c` to its end without input or output and returns whether it succeeded. It ends early when noname quits.
+pub(crate) fn ran(c: &mut Command) -> bool {
+    let null = std::process::Stdio::null;
+    match guard(c).stdin(null()).stdout(null()).stderr(null()).spawn() {
+        Ok(mut ch) => {
+            crate::engine::claude::track_child(&ch);
+            let r = ch.wait().is_ok_and(|s| s.success());
+            crate::engine::claude::untrack_pid(ch.id() as i32);
+            r
+        }
+        Err(_) => false,
+    }
+}
+
 /// Does nothing on Unix; `guard` already puts the child in its own process group.
 #[cfg(unix)]
 pub fn adopt(_: &Child) {}
@@ -249,11 +565,106 @@ pub fn adopt(c: &Child) {
     }
 }
 
+/// How many events an engine reader queues before it waits for the interface to catch up.
+pub(crate) const QCAP: usize = 8192;
+
+/// The longest line `lines` returns; a longer one is skipped without being kept in memory.
+pub(crate) const MAXLINE: usize = 32 << 20;
+
+/// The lines of a reader, like `BufRead::lines`, but a line over `MAXLINE` is dropped and a read error ends the stream.
+pub(crate) struct Lines<R>(std::io::BufReader<R>);
+
+/// Reads `r` line by line with a cap on the length of one line.
+pub(crate) fn lines<R: std::io::Read>(r: R) -> Lines<R> {
+    Lines(std::io::BufReader::new(r))
+}
+
+impl<R: std::io::Read> Iterator for Lines<R> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        use std::io::{BufRead, Read};
+        loop {
+            let mut b = Vec::new();
+            let n = (&mut self.0)
+                .take(MAXLINE as u64 + 1)
+                .read_until(b'\n', &mut b)
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            if b.last() != Some(&b'\n') && b.len() > MAXLINE {
+                drop(b);
+                loop {
+                    let buf = self.0.fill_buf().ok()?;
+                    if buf.is_empty() {
+                        return None;
+                    }
+                    match buf.iter().position(|&c| c == b'\n') {
+                        Some(p) => {
+                            self.0.consume(p + 1);
+                            break;
+                        }
+                        None => {
+                            let k = buf.len();
+                            self.0.consume(k);
+                        }
+                    }
+                }
+                continue;
+            }
+            while matches!(b.last(), Some(b'\n' | b'\r')) {
+                b.pop();
+            }
+            return Some(String::from_utf8_lossy(&b).into_owned());
+        }
+    }
+}
+
+/// Whether process `id` is running. One that belongs to another user counts too.
+#[cfg(unix)]
+pub(crate) fn alive(id: i32) -> bool {
+    // SAFETY: signal 0 sends nothing, kill(2) then only checks that the process exists.
+    id > 0
+        && (unsafe { libc::kill(id, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Whether process `id` is running. One that belongs to another user counts too.
+#[cfg(windows)]
+pub(crate) fn alive(id: i32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Ok(id) = u32::try_from(id) else {
+        return false;
+    };
+    // SAFETY: the handle is checked before use and closed once, and `code` outlives the call
+    // that writes it.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        // an exit code that cannot be read says nothing, so the process counts as running
+        !ok || code == STILL_ACTIVE as u32
+    }
+}
+
 /// Asks process `id` and its process group to stop (SIGTERM).
 #[cfg(unix)]
 pub fn term(id: i32) {
+    if id <= 1 {
+        return;
+    }
     // SAFETY: kill(2) has no memory-safety preconditions. A negative pid signals a whole
-    // process group; callers pass the pid of a child they spawned (from `Child::id`), never 0 or 1.
+    // process group; `id > 1` here, so this never reaches our own group, init or every process.
     unsafe {
         libc::kill(-id, libc::SIGTERM);
         libc::kill(id, libc::SIGTERM);
@@ -263,7 +674,10 @@ pub fn term(id: i32) {
 /// Forcibly ends process `id` and its process group (SIGKILL).
 #[cfg(unix)]
 pub fn kill(id: i32) {
-    // SAFETY: same as `term`: kill(2) only sends a signal.
+    if id <= 1 {
+        return;
+    }
+    // SAFETY: same as `term`: kill(2) only sends a signal, and `id > 1`.
     unsafe {
         libc::kill(-id, libc::SIGKILL);
         libc::kill(id, libc::SIGKILL);
@@ -485,9 +899,19 @@ mod win {
     };
 }
 
+/// The `NONAME_OPEN` template `v`, when its first word names a program. In a blank one, or one that
+/// starts with `{}`, the opened file itself would be the program.
+fn opener(v: Option<String>) -> Option<String> {
+    v.filter(|t| {
+        t.split_whitespace()
+            .next()
+            .is_some_and(|w| !w.contains("{}"))
+    })
+}
+
 /// Opens `path` at `line` (may be empty) with the command in `NONAME_OPEN` (`{}` is the path, `{line}` the line) or else the system opener. The opener runs detached.
 pub fn open(path: &str, line: &str) {
-    let mut c = if let Ok(t) = std::env::var("NONAME_OPEN") {
+    let mut c = if let Some(t) = opener(std::env::var("NONAME_OPEN").ok()) {
         let mut v = open_cmd(&t, path, line).into_iter();
         let mut c = Command::new(v.next().unwrap_or_default());
         c.args(v);
@@ -500,8 +924,10 @@ pub fn open(path: &str, line: &str) {
         c.arg(path);
         c
     } else if cfg!(windows) {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut c = Command::new("explorer");
-        c.arg(path.replace('/', "\\"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut c, quoted(path));
         c
     } else {
         let mut c = Command::new("xdg-open");
@@ -576,6 +1002,16 @@ pub fn split_line(s: &str) -> (&str, &str) {
             _ => (a, b),
         },
         _ => (s, ""),
+    }
+}
+
+/// `p` with a leading `~` as the home folder; unchanged otherwise or when there is no home folder.
+pub(crate) fn untilde(p: &str) -> String {
+    let h = home();
+    match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        Some(r) if !h.is_empty() => format!("{h}/{r}"),
+        None if p == "~" && !h.is_empty() => h,
+        _ => p.to_string(),
     }
 }
 
@@ -874,6 +1310,13 @@ fn quiet(c: &mut Command) -> &mut Command {
         .stderr(std::process::Stdio::null())
 }
 
+/// `path` as `explorer` takes it: a bare comma would separate two arguments, and Windows file names
+/// cannot hold a quote.
+#[cfg(any(windows, test))]
+fn quoted(path: &str) -> String {
+    format!("\"{}\"", path.replace('/', "\\"))
+}
+
 fn reveal(path: &str) {
     if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
@@ -886,7 +1329,7 @@ fn reveal(path: &str) {
     {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("explorer");
-        c.raw_arg(format!("/select,\"{}\"", path.replace('/', "\\")));
+        c.raw_arg(format!("/select,{}", quoted(path)));
         quiet(&mut c);
         detach(&mut c);
     }
@@ -946,9 +1389,28 @@ pub fn utc_offset() -> i64 {
         i64::from(tm.tm_gmtoff)
     }
     #[cfg(windows)]
-    {
-        0
+    // SAFETY: both are valid, zeroed SYSTEMTIMEs that the calls fill in.
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let mut l: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        let mut u = l;
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+        let clock = |t: windows_sys::Win32::Foundation::SYSTEMTIME| {
+            [t.wDayOfWeek, t.wHour, t.wMinute, t.wSecond].map(i64::from)
+        };
+        offset(clock(l), clock(u))
     }
+}
+
+/// Seconds from the clock `u` to the clock `l`, each as day of the week, hour, minute and second,
+/// read at about the same moment less than a day apart.
+#[cfg(any(windows, test))]
+fn offset(l: [i64; 4], u: [i64; 4]) -> i64 {
+    let day = (l[0] - u[0] + 8).rem_euclid(7) - 1;
+    let secs = |t: [i64; 4]| t[1] * 3600 + t[2] * 60 + t[3];
+    // offsets are whole quarter hours, the two reads may be a moment apart
+    (day * 86_400 + secs(l) - secs(u) + 450).div_euclid(900) * 900
 }
 
 /// The current local month, counted from 0 (January) to 11 (December).
@@ -999,7 +1461,7 @@ pub fn setclip(t: &str) -> bool {
     let Some((p, a)) = c else {
         return false;
     };
-    let Ok(mut ch) = Command::new(p)
+    let Ok(ch) = Command::new(p)
         .args(a)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -1008,13 +1470,23 @@ pub fn setclip(t: &str) -> bool {
     else {
         return false;
     };
-    if let Some(mut i) = ch.stdin.take() {
-        use std::io::Write;
-        // lint-allow(drop-call-result): the clipboard tool may exit before reading, and launching it is all this reports
-        let _ = i.write_all(t.as_bytes());
-    }
-    std::thread::spawn(move || ch.wait());
+    pour(p, ch, t.as_bytes().to_vec());
     true
+}
+
+/// Writes `b` into `ch`, the clipboard tool `p`, on a thread: one that hangs must not hold up the window.
+fn pour(p: &'static str, mut ch: Child, b: Vec<u8>) {
+    std::thread::spawn(move || {
+        if let Some(mut i) = ch.stdin.take() {
+            // lint-allow(drop-call-result): a tool that does not read also fails, which is reported below
+            let _ = i.write_all(&b);
+        }
+        if !ch.wait().is_ok_and(|s| s.success()) {
+            crate::report(format!(
+                "copying did not work: {p} failed  ·  mark the text with shift and the mouse instead"
+            ));
+        }
+    });
 }
 
 fn u16le(t: &str) -> Vec<u8> {
@@ -1177,6 +1649,9 @@ fn al(a: &[&str]) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
+
+/// Held while a command changes the opacity, so quitting puts it back only after that.
+static OPONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static OPON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -1372,8 +1847,22 @@ pub fn opacity_ok() -> bool {
     tm().is_some()
 }
 
+/// Whether setting the opacity runs a program, which can take a while. Otherwise it is a sequence
+/// written to the terminal, which must come from the thread that draws.
+pub fn opacity_runs() -> bool {
+    let by_seq = |t: &Tm| {
+        matches!(t, Tm::Kt(_))
+            && (std::env::var("KITTY_LISTEN_ON").map_or(true, |v| v.is_empty())
+                || which("kitten").is_none())
+    };
+    tm().is_some_and(|t| !by_seq(&t))
+}
+
 /// Sets the opacity of this terminal to `pct` percent and returns whether that worked. Where needed it saves the old setting first so it can be restored.
 pub fn opacity_apply(pct: u8) -> bool {
+    let _one = OPONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(t) = tm() else { return false };
     let v = pct as f32 / 100.0;
     let ok = match &t {
@@ -1404,6 +1893,9 @@ pub fn opacity_apply(pct: u8) -> bool {
 
 /// Puts the terminal opacity back to what it was before `opacity_apply`.
 pub fn opacity_restore() {
+    let _one = OPONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(t) = tm() else { return };
     let p = OPON.swap(0, std::sync::atomic::Ordering::SeqCst);
     match &t {
@@ -1434,14 +1926,261 @@ pub fn opacity_back() {
         Some(_) => false,
         None => return,
     };
-    if !sh {
-        opacity_restore();
+    if sh {
+        return;
     }
+    if !opacity_runs() {
+        opacity_restore();
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        opacity_restore();
+        let _ = tx.send(());
+    });
+    // lint-allow(drop-call-result): a terminal that does not answer in time must not hold up the exit
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_keeps_what_noname_said_and_drops_the_error_number() {
+        let own = std::io::Error::new(std::io::ErrorKind::NotFound, "claude not found, install it");
+        assert_eq!(why(&own), "claude not found, install it");
+        let os = std::io::Error::from_raw_os_error(2);
+        assert_eq!(why(&os), "it does not exist");
+    }
+
+    #[test]
+    fn explorer_gets_a_path_with_commas_in_quotes() {
+        assert_eq!(quoted("C:/me/a,b c.txt"), r#""C:\me\a,b c.txt""#);
+    }
+
+    #[test]
+    fn the_offset_of_local_time_spans_days_and_weeks() {
+        assert_eq!(offset([2, 14, 0, 0], [2, 12, 0, 0]), 7200);
+        // Sunday in local time, still Saturday in UTC, and the other way round
+        assert_eq!(offset([0, 1, 30, 0], [6, 23, 30, 0]), 7200);
+        assert_eq!(offset([6, 20, 0, 0], [0, 3, 0, 0]), -7 * 3600);
+        assert_eq!(offset([3, 1, 0, 0], [2, 11, 0, 0]), 14 * 3600);
+        // Nepal, read across a second
+        assert_eq!(offset([2, 17, 44, 59], [2, 12, 0, 0]), 20_700);
+        assert_eq!(offset([2, 8, 29, 59], [2, 12, 0, 0]), -12_600);
+    }
+
+    #[test]
+    fn unverbatim_drops_the_prefix_of_resolved_windows_paths() {
+        for (p, want) in [
+            (r"\\?\C:\me\a.rs", r"C:\me\a.rs"),
+            (r"\\?\UNC\srv\share\a.rs", r"\\srv\share\a.rs"),
+            (r"\\?\Volume{1a}\a.rs", r"\\?\Volume{1a}\a.rs"),
+            (r"C:\me\a.rs", r"C:\me\a.rs"),
+            ("/home/me/a.rs", "/home/me/a.rs"),
+        ] {
+            assert_eq!(unverbatim(PathBuf::from(p)), PathBuf::from(want), "{p}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // lint-allow(smoke-test): surviving the calls is the proof, a signal to pid 0 would end this test process
+    fn signals_refuse_low_pids() {
+        term(0);
+        term(1);
+        term(-5);
+        kill(0);
+        kill(1);
+        kill(-5);
+    }
+
+    #[test]
+    fn a_running_process_is_told_from_a_gone_one() {
+        assert!(alive(i32::try_from(std::process::id()).unwrap()));
+        for id in [i32::MAX, 0, -1] {
+            assert!(!alive(id), "{id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_run_is_guarded_and_reports_how_it_ended() {
+        assert!(ran(Command::new("sh").args(["-c", "exit 0"])));
+        assert!(!ran(Command::new("sh").args(["-c", "exit 3"])));
+        assert!(!ran(&mut Command::new("/nonexistent/noname-test")));
+        let s = crate::scratch::Scratch::new("ran");
+        let f = s.join("pid");
+        let p = f.clone();
+        let t = std::thread::spawn(move || {
+            ran(Command::new("sh")
+                .args(["-c", "echo $$ > \"$0\"; exec sleep 100"])
+                .arg(p))
+        });
+        let mut pid = 0;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            if let Some(n) = std::fs::read_to_string(&f)
+                .ok()
+                .and_then(|x| x.trim().parse::<i32>().ok())
+            {
+                pid = n;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: getpgid(2) only reads the process group of a process id.
+        let own = pid > 1 && unsafe { libc::getpgid(pid) } == pid;
+        kill(pid);
+        assert!(!t.join().unwrap());
+        assert!(own, "{pid} shares the group of noname");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_and_folders_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::scratch::Scratch::new("save");
+        let sub = d.join("a/b");
+        private_dir(&sub).unwrap();
+        save(sub.join("c.txt"), b"x").unwrap();
+        let m = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(m(&sub), 0o700);
+        assert_eq!(m(&sub.join("c.txt")), 0o600);
+        let log = d.join("p/panic.log");
+        log_panic_to(&log, "boom");
+        assert_eq!(m(&log), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_linked_file_linked() {
+        let s = crate::scratch::Scratch::new("save-link");
+        let (cfg, dot) = (s.join("cfg"), s.join("dotfiles"));
+        for d in [&cfg, &dot] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(dot.join("theme"), "old").unwrap();
+        // the second one points to a file that is not there yet
+        for n in ["theme", "model"] {
+            let l = cfg.join(n);
+            std::os::unix::fs::symlink(format!("../dotfiles/{n}"), &l).unwrap();
+            save(&l, "new").unwrap();
+            assert!(l.is_symlink(), "{n}");
+            assert_eq!(std::fs::read_to_string(dot.join(n)).unwrap(), "new");
+        }
+        assert_eq!(std::fs::read_dir(&dot).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_tool_that_hangs_holds_nothing_up() {
+        let ch = Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(ch.id()).unwrap();
+        let t = Instant::now();
+        pour("sleep", ch, vec![b'x'; 1 << 20]);
+        assert!(t.elapsed() < Duration::from_secs(30));
+        // SAFETY: kill only sends a signal to the pid of our own child
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn queued_jobs_run_in_order_without_holding_up_the_caller() {
+        let q = Queue::new();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = tx.clone();
+        q.run(move || {
+            gate.recv().unwrap();
+            first.send(0).unwrap();
+        });
+        for i in 1..3 {
+            let tx = tx.clone();
+            q.run(move || tx.send(i).unwrap());
+        }
+        q.wait(Duration::from_millis(1));
+        assert!(rx.try_recv().is_err());
+        go.send(()).unwrap();
+        q.wait(Duration::from_secs(30));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_exit_removes_its_own_code_mode_folders_only() {
+        let d = tmpdir("t").unwrap();
+        let id = std::process::id();
+        let names = ["cs", "cm", "img"].map(|t| format!("noname-{t}-{id}-1"));
+        let other = format!("noname-cs-{id}0-1");
+        for n in names.iter().chain([&other]) {
+            std::fs::create_dir(d.join(n)).unwrap();
+        }
+        rmtmp(&d);
+        let left = |n: &String| d.join(n).exists();
+        assert_eq!(names.each_ref().map(left), [false, false, true]);
+        assert!(left(&other), "of another process");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn temp_folders_are_unique_and_private() {
+        let a = tmpdir("t").unwrap();
+        let b = tmpdir("t").unwrap();
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        std::fs::remove_dir(&a).unwrap();
+        std::fs::remove_dir(&b).unwrap();
+    }
+
+    #[test]
+    fn folder_variables_need_an_absolute_path() {
+        let abs = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(absdir(Some(abs.clone())), Some(abs));
+        for v in ["", " ", "cache", "./cache", "../cache", "~/.cache"] {
+            assert_eq!(absdir(Some(v.into())), None, "{v:?}");
+        }
+        assert_eq!(absdir(None), None);
+    }
+
+    #[test]
+    fn folders_are_only_removed_below_our_own() {
+        let s = crate::scratch::Scratch::new("rm-in");
+        let own = s.join("noname");
+        for d in ["noname/src/a", "other/a"] {
+            std::fs::create_dir_all(s.join(d)).unwrap();
+        }
+        rm_in(&s.join("other"), &own);
+        rm_in(&own.join("../other"), &own);
+        rm_in(&own, &own);
+        assert!(s.join("other/a").is_dir() && own.join("src/a").is_dir());
+        rm_in(&own.join("src"), &own);
+        assert!(own.is_dir() && !own.join("src").exists());
+        // an empty variable once made both of these relative
+        let rel = std::path::Path::new("noname");
+        assert!(!inside(&rel.join("src"), rel));
+    }
+
+    #[test]
+    fn long_lines_are_skipped() {
+        use std::io::Read;
+        let big = std::io::repeat(b'x')
+            .take(MAXLINE as u64 + 10)
+            .chain(&b"\nok\r\nlast"[..]);
+        let v: Vec<String> = lines(big).collect();
+        assert_eq!(v, ["ok", "last"]);
+        assert_eq!(lines(&b"a\nb\nrest"[..]).count(), 3);
+    }
 
     fn env(v: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let v: Vec<(String, String)> = v
@@ -1532,6 +2271,17 @@ mod tests {
         let s = std::fs::read_to_string(&f).unwrap();
         assert!(s.contains("src/a.rs:1:2") && s.contains("src/b.rs:3:4"));
         assert_eq!(s.matches("] noname ").count(), 2);
+    }
+
+    #[test]
+    fn an_open_command_without_a_program_counts_as_unset() {
+        for t in ["", " ", "\t ", "{}", " {} --wait", "{}:{line}"] {
+            assert_eq!(opener(Some(t.into())), None, "{t:?}");
+        }
+        assert_eq!(opener(None), None);
+        for t in ["code", "code -g {}:{line}", "nvim +{line} {}"] {
+            assert_eq!(opener(Some(t.into())).as_deref(), Some(t));
+        }
     }
 
     #[test]

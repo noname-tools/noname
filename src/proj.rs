@@ -27,13 +27,18 @@ fn mapfile() -> String {
     sys::cfgfile("session-projects")
 }
 
-/// The text of `p`; a file that is not there yet is empty, any other failure is reported.
+/// The text of `p`; a file that is not there yet is empty, any other failure is reported. A letter
+/// that is not UTF-8 is replaced, so it does not hide the rest of the file.
 fn read(p: impl AsRef<Path>) -> String {
-    match std::fs::read_to_string(p.as_ref()) {
-        Ok(t) => t,
+    match std::fs::read(p.as_ref()) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            eprintln!("noname: cannot read {}: {e}", p.as_ref().display());
+            crate::report(format!(
+                "the project list could not be read: {}  ·  check {}",
+                sys::why(&e),
+                crate::shown_path(&p.as_ref().to_string_lossy())
+            ));
             String::new()
         }
     }
@@ -48,8 +53,42 @@ fn put(f: impl AsRef<Path>, t: impl AsRef<[u8]>) {
     }
     .and_then(|()| std::fs::write(f, t));
     if let Err(e) = r {
-        eprintln!("noname: cannot write {}: {e}", f.display());
+        lost(f, &e);
     }
+}
+
+fn lost(f: &Path, e: &std::io::Error) {
+    crate::report(format!(
+        "the project was not saved: {}  ·  check that you may write {}",
+        sys::why(e),
+        crate::shown_path(&f.to_string_lossy())
+    ));
+}
+
+/// Adds the line `l` to the end of `f` (making its folder first) and returns whether that worked; a
+/// failure is reported. The file is never written anew, so what another window adds at the same
+/// time stays, and so does what noname cannot read.
+fn add(f: &Path, l: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let r = match f.parent() {
+        Some(d) => std::fs::create_dir_all(d),
+        None => Ok(()),
+    }
+    .and_then(|()| {
+        let mut o = std::fs::OpenOptions::new();
+        let mut h = sys::owner_only(o.read(true).append(true).create(true)).open(f)?;
+        let mut end = *b"\n";
+        if h.metadata()?.len() > 0 {
+            h.seek(SeekFrom::End(-1))?;
+            h.read_exact(&mut end)?;
+        }
+        let nl = if &end == b"\n" { "" } else { "\n" };
+        h.write_all(format!("{nl}{l}\n").as_bytes())
+    });
+    if let Err(e) = &r {
+        lost(f, e);
+    }
+    r.is_ok()
 }
 
 /// Removes `p`; a file that is already gone is fine, any other failure is reported.
@@ -57,15 +96,11 @@ fn rm(p: impl AsRef<Path>) {
     if let Err(e) = std::fs::remove_file(p.as_ref())
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("noname: cannot remove {}: {e}", p.as_ref().display());
-    }
-}
-
-fn expand(p: &str) -> String {
-    match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
-        Some(r) => format!("{}/{r}", sys::home()),
-        None if p == "~" => sys::home(),
-        None => p.to_string(),
+        crate::report(format!(
+            "a file could not be removed: {}  ·  delete {} by hand",
+            sys::why(&e),
+            crate::shown_path(&p.as_ref().to_string_lossy())
+        ));
     }
 }
 
@@ -92,7 +127,7 @@ pub(crate) fn parse(text: &str) -> Vec<(String, Vec<String>)> {
         if let Some(n) = l.strip_prefix('-') {
             skip.push(n.trim().to_lowercase());
         } else if let Some(g) = l.strip_prefix("scan ") {
-            let g = expand(g.trim().trim_end_matches('*'));
+            let g = sys::untilde(g.trim().trim_end_matches('*'));
             let (dir, pre) = match g.rfind(['/', '\\']) {
                 Some(i) => (&g[..i.max(1)], &g[i + 1..]),
                 None => (".", g.as_str()),
@@ -175,62 +210,95 @@ pub(crate) fn find(text: &str) -> Option<String> {
 /// The known spelling of `name`, or `name` itself after adding it to the projects file.
 /// The bool says whether the project is new.
 pub(crate) fn learn(name: &str) -> (String, bool) {
+    learn_in(Path::new(&file()), name)
+}
+
+fn learn_in(f: &Path, name: &str) -> (String, bool) {
     let name = name.trim();
-    let ps = list();
+    let ps = parse(&read(f));
     if let Some(e) = ps.iter().find(|e| {
         e.0.eq_ignore_ascii_case(name) || e.1.iter().any(|a| a.eq_ignore_ascii_case(name))
     }) {
         return (e.0.clone(), false);
     }
-    let f = file();
-    let mut t = read(&f);
-    if !t.is_empty() && !t.ends_with('\n') {
-        t.push('\n');
-    }
-    t += name;
-    t.push('\n');
-    put(&f, t);
-    (name.to_string(), true)
+    (name.to_string(), add(f, name))
 }
 
 /// The project saved for session `sid`.
 pub(crate) fn of_session(sid: &str) -> Option<String> {
+    of_in(&read(mapfile()), sid)
+}
+
+fn of_in(t: &str, sid: &str) -> Option<String> {
     if sid.is_empty() {
         return None;
     }
-    read(mapfile())
-        .lines()
+    t.lines()
         .filter_map(|l| l.split_once('\t'))
         .rfind(|(s, _)| *s == sid)
         .map(|(_, p)| p.to_string())
         .filter(|p| !p.is_empty())
 }
 
+/// Lines a full `session-projects` file is cut back to; it is full at twice as many.
+const KEEP: usize = 2000;
+
 /// Saves `p` as the project of session `sid` (empty `p` clears it).
 pub(crate) fn save_session(sid: &str, p: &str) {
-    if sid.is_empty() || of_session(sid).as_deref().unwrap_or("") == p {
+    save_in(Path::new(&mapfile()), sid, p);
+}
+
+fn save_in(f: &Path, sid: &str, p: &str) {
+    let t = read(f);
+    if sid.is_empty() || of_in(&t, sid).as_deref().unwrap_or("") == p {
         return;
     }
-    let f = mapfile();
-    let mut t = read(&f);
-    // keep the file small: the newest 2000 lines
     let n = t.lines().count();
-    if n > 2000 {
-        t = t.lines().skip(n - 2000).map(|l| format!("{l}\n")).collect();
+    // shortcut: a line another window adds right during this rare cut is lost
+    if n >= 2 * KEEP {
+        let t: String = t.lines().skip(n - KEEP).map(|l| format!("{l}\n")).collect();
+        if let Err(e) = sys::save(f, t) {
+            lost(f, &e);
+        }
     }
-    t += &format!("{sid}\t{p}\n");
-    put(&f, t);
+    add(f, &format!("{sid}\t{p}"));
 }
 
 fn live_dir() -> String {
-    let b = std::env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().to_string());
+    let b = sys::envdir("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
     format!("{b}/noname-projects")
+}
+
+/// Whether `d` is a real folder (no symlink) that this user owns, so nobody else planted it.
+fn safe(d: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(d).is_ok_and(|m| {
+            // SAFETY: geteuid(2) takes no arguments and cannot fail.
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        d.is_dir()
+    }
 }
 
 /// Tells the other noname windows that this one works on `p` (empty `p`: on nothing).
 pub(crate) fn announce(p: &str) {
     let d = live_dir();
+    if let Err(e) = crate::sys::private_dir(Path::new(&d)) {
+        crate::report(format!(
+            "other noname windows cannot see this project: {}  ·  check {d}",
+            sys::why(&e)
+        ));
+        return;
+    }
+    if !safe(Path::new(&d)) {
+        return;
+    }
     let f = format!("{d}/{}", std::process::id());
     if p.is_empty() {
         rm(f);
@@ -245,7 +313,11 @@ pub(crate) fn others(p: &str) -> usize {
         return 0;
     }
     let me = std::process::id().to_string();
-    let Ok(rd) = std::fs::read_dir(live_dir()) else {
+    let d = live_dir();
+    if !safe(Path::new(&d)) {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(d) else {
         return 0;
     };
     let mut n = 0;
@@ -268,6 +340,18 @@ pub(crate) fn others(p: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn announce_folder_must_be_ours_and_not_a_link() {
+        let s = crate::scratch::Scratch::new("live");
+        let real = s.join("real");
+        crate::sys::private_dir(&real).unwrap();
+        assert!(safe(&real));
+        let link = s.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(!safe(&link));
+    }
 
     fn ps() -> Vec<(String, Vec<String>)> {
         parse(
@@ -308,6 +392,77 @@ mod tests {
         let p = parse("A: x\nA: y\n");
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].1, vec!["x".to_string(), "y".to_string()]);
+    }
+
+    #[test]
+    fn a_new_project_leaves_the_rest_of_the_file_alone() {
+        let d = crate::scratch::Scratch::new("learn");
+        let f = d.join("noname/projects");
+        assert_eq!(learn_in(&f, " One "), ("One".into(), true));
+        // written by hand as Latin-1, with no line end at the end
+        let old = b"BananaSplit: banana split\nB\xfcro\nnoname";
+        std::fs::write(&f, old).unwrap();
+        assert_eq!(learn_in(&f, "banana split"), ("BananaSplit".into(), false));
+        assert_eq!(std::fs::read(&f).unwrap(), old);
+        assert_eq!(learn_in(&f, "Two"), ("Two".into(), true));
+        assert_eq!(std::fs::read(&f).unwrap(), [&old[..], b"\nTwo\n"].concat());
+        // a list that cannot be written is not called saved
+        assert_eq!(learn_in(d.path(), "Two"), ("Two".into(), false));
+        let _g = crate::ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let file = d.join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(crate::heard(|| {
+            assert!(!add(&file.join("list"), "Three"));
+            save_in(&file.join("map"), "0123abcd", "Three");
+            let said = crate::errs().clone();
+            ["file/list", "file/map"].iter().all(|f| {
+                let f = f.replace('/', std::path::MAIN_SEPARATOR_STR);
+                said.iter()
+                    .any(|m| m.starts_with("the project was not saved: ") && m.ends_with(&f))
+            })
+        }));
+    }
+
+    #[test]
+    fn saves_from_several_windows_lose_no_line() {
+        let d = crate::scratch::Scratch::new("sess-proj");
+        let f = d.join("session-projects");
+        let old: String = (0..1500).map(|i| format!("old-{i}\tp\n")).collect();
+        std::fs::write(&f, old).unwrap();
+        let go = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for w in 0..4 {
+                let (f, go) = (&f, &go);
+                s.spawn(move || {
+                    go.wait();
+                    for i in 0..50 {
+                        save_in(f, &format!("new-{w}-{i}"), "p");
+                    }
+                });
+            }
+        });
+        let t = read(&f);
+        assert_eq!(t.lines().count(), 1700);
+        assert!((0..1500).all(|i| of_in(&t, &format!("old-{i}")).is_some()));
+        assert!((0..200).all(|i| of_in(&t, &format!("new-{}-{}", i / 50, i % 50)).is_some()));
+    }
+
+    #[test]
+    fn a_long_session_list_is_cut_back_to_the_newest() {
+        let d = crate::scratch::Scratch::new("sess-cut");
+        let f = d.join("session-projects");
+        let old: String = (0..2 * KEEP).map(|i| format!("s-{i}\tp\n")).collect();
+        std::fs::write(&f, old).unwrap();
+        save_in(&f, "s-1", "");
+        save_in(&f, "new", "q");
+        let t = read(&f);
+        assert_eq!(t.lines().count(), KEEP + 2);
+        assert_eq!(of_in(&t, "s-1"), None);
+        assert_eq!(of_in(&t, "new").as_deref(), Some("q"));
+        assert_eq!(
+            of_in(&t, &format!("s-{}", 2 * KEEP - 1)).as_deref(),
+            Some("p")
+        );
     }
 
     #[test]

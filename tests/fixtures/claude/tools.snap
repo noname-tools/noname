@@ -1,0 +1,84 @@
+[
+    Tl(
+        Tool {
+            k: Read,
+            nm: "read",
+            a: "/tmp/nn-play/notes.txt",
+            sum: "4 lines",
+            body: [],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Tl(
+        Tool {
+            k: Bash,
+            nm: "bash",
+            a: "wc -l notes.txt",
+            sum: "3 notes.txt",
+            body: [
+                P(
+                    "3 notes.txt",
+                ),
+            ],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Th(
+        "",
+    ),
+    Tl(
+        Tool {
+            k: Edit,
+            nm: "edit",
+            a: "/tmp/nn-play/notes.txt",
+            sum: "+2 -1",
+            body: [
+                D(
+                    0,
+                    "gamma",
+                ),
+                A(
+                    0,
+                    "gamma",
+                ),
+                A(
+                    0,
+                    "delta",
+                ),
+            ],
+            st: Ok,
+            t0: 1,
+            t1: 1,
+        },
+    ),
+    Ask(
+        Ask {
+            cmd: "edit  /tmp/nn-play/notes.txt",
+            ans: None,
+            grant: [
+                "mode accept edits  ·  for this session",
+            ],
+        },
+    ),
+    T(
+        "Done. `notes.txt` had 3 lines (`alpha`, `beta`, `gamma`), and I added `delta` after `gamma`.",
+    ),
+    Rc(
+        "3.7s  ·  9.2k new  ·  56.6k cached  ·  $0.00  ·  +65% week  ·  1 edit",
+        1,
+    ),
+]
+busy false ctx 34 h5 21 d7 69
+model haiku 5.5 effs high
+todo []
+ask Some(4)
+qa None
+sug None
+toast None
+tasks []
+tokens 0 0 0 0
+hooks []

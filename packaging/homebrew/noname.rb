@@ -1,5 +1,5 @@
 class Noname < Formula
-  desc "Calm, beautiful terminal front end for Claude Code"
+  desc "Quiet terminal UI for Claude Code, written in Rust"
   homepage "https://github.com/noname-tools/noname"
   version "@VERSION@"
   license "AGPL-3.0-only"
