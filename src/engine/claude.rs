@@ -1599,8 +1599,9 @@ fn strip(s: &str) -> String {
                         break;
                     }
                 }
-            } else if it.peek() == Some(&']') {
-                // OSC (hyperlink, title): runs to BEL or ESC \
+            } else if matches!(it.peek(), Some(']' | 'P' | 'X' | '^' | '_')) {
+                // OSC (hyperlink, title), DCS, SOS, PM and APC (sixel and kitty images, tmux
+                // passthrough) carry a string that runs to BEL or ESC \
                 it.next();
                 while let Some(n) = it.next() {
                     if n == '\x07' {
@@ -8082,6 +8083,15 @@ mod strip_tests {
         );
         assert_eq!(strip("\x1b]0;title\x07ok"), "ok");
         assert_eq!(strip("\x1b[1mbold\x1b[0m"), "bold");
+    }
+
+    #[test]
+    fn strings_of_images_and_passthrough_are_removed_whole() {
+        // a sixel image (DCS), a kitty image (APC) and an OSC 52 wrapped for tmux
+        assert_eq!(strip("a\x1bPq#0;2;0;0;0#0~~\x1b\\b"), "ab");
+        assert_eq!(strip("x\x1b_Gf=24,s=1;AAAA\x1b\\y"), "xy");
+        assert_eq!(strip("1\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\2"), "12");
+        assert_eq!(strip("p\x1b^note\x1b\\q\x1bXs\x1b\\r"), "pqr");
     }
 
     #[test]
