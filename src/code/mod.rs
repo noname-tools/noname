@@ -457,10 +457,13 @@ impl Code {
             if !p.is_file() || self.tabs.iter().any(|b| b.path == p) {
                 continue;
             }
-            if let Ok(mut b) = Buf::open(&p) {
-                b.goto((num(&t["y"]), num(&t["x"])));
-                b.top = num(&t["top"]).min(b.l.len().saturating_sub(1));
-                self.tabs.push(b);
+            match Buf::open(&p) {
+                Ok(mut b) => {
+                    b.goto((num(&t["y"]), num(&t["x"])));
+                    b.top = num(&t["top"]).min(b.l.len().saturating_sub(1));
+                    self.tabs.push(b);
+                }
+                Err(e) => self.say(format!("cannot open {}: {e}", self.rel(&p))),
             }
         }
         if !self.tabs.is_empty() {
@@ -3152,6 +3155,22 @@ mod tests {
         std::fs::write(&c.sf, all.to_string()).unwrap();
         c.restore();
         assert_eq!(c.tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_saved_tab_that_cannot_open_says_why() {
+        let s = crate::scratch::Scratch::new("code-keep-binary");
+        std::fs::write(s.join("b.rs"), "x\0y\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.sf = s.join("state.json").to_string_lossy().into_owned();
+        let key = c.tree.root.to_string_lossy().into_owned();
+        let tab = serde_json::json!({"path": c.tree.root.join("b.rs")});
+        let all = serde_json::json!({"roots": {key: {"tabs": [tab]}}});
+        std::fs::write(&c.sf, all.to_string()).unwrap();
+        c.restore();
+        assert!(c.tabs.is_empty());
+        let msg = c.msg.as_ref().map(|m| m.0.as_str());
+        assert_eq!(msg, Some("cannot open b.rs: binary file"));
     }
 
     #[test]
