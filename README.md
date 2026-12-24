@@ -116,6 +116,14 @@ Any. It looks best with true colour: kitty, WezTerm, Ghostty, iTerm2.
 **Missing an engine?**\
 One small file in `~/.config/noname/engines/` adds it, see [Add your own](docs/engines.md#add-your-own). If others could use it too, open a pull request and it ships with noname.
 
+## Known risk in 0.4.0 stable
+
+0.4.0 still has a hidden `/switch` command for a second Claude account. It reads a Claude token you saved in your system keyring yourself and passes it to `claude`. Anthropic does not allow tools to store or pass on Claude login tokens, so in theory using it could cause trouble for your account.
+
+The risk is very, very small: `/switch` only shows up if you saved such a token for noname yourself. If you never did, it does nothing and you are not affected.
+
+It is gone since 0.4.1 (nightly). On 0.4.0, just don't use `/switch`, or pick `nightly` in `/noname` → **updates**. For a second account, use a [profile](docs/sessions.md) with its own login.
+
 ## Contributing
 
 Pull requests welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Coding agents read [AGENTS.md](AGENTS.md).
