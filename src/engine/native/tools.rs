@@ -424,13 +424,15 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
         out.push_str(&er);
     }
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-    let (ok, sum, note) = match st.and_then(|s| s.code()) {
-        Some(0) => (
+    let (ok, sum, note) = match st.map(|s| (s, s.code())) {
+        Some((_, Some(0))) => (
             true,
             ls.last().map(|l| one(l, 48)).unwrap_or_else(|| "ok".into()),
             String::new(),
         ),
-        Some(c) => (false, format!("exit {c}"), format!("\n[exit code {c}]")),
+        Some((_, Some(c))) => (false, format!("exit {c}"), format!("\n[exit code {c}]")),
+        // ended by a signal: a crash, or a kill from outside
+        Some((s, None)) => (false, s.to_string(), format!("\n[{s}]")),
         None if stopped => (
             false,
             "interrupted".into(),
@@ -866,6 +868,14 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(25));
         let o = bash(&json!({"command": "sleep 30"}), &AtomicBool::new(true));
         assert_eq!(o.sum, "interrupted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_ended_by_a_signal_is_not_a_timeout() {
+        let o = bash(&json!({"command": "kill -9 $$"}), &AtomicBool::new(false));
+        assert!(!o.ok && o.sum.starts_with("signal: 9"), "{}", o.sum);
+        assert!(o.text.contains("[signal: 9"), "{}", o.text);
     }
 
     #[test]
