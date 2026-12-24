@@ -4731,6 +4731,8 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
         }
     };
     let r = lp(&mut term, &mut v);
+    // a pid left in the list could later belong to another program and count as an open window
+    proj::announce("");
     restore()?;
     sys::opacity_back();
     claude::buried();
@@ -5409,6 +5411,7 @@ fn bye() {
     let k = std::thread::spawn(|| {
         claude::killall();
         sys::rmtmp(&std::env::temp_dir());
+        proj::announce("");
     });
     // hold stdout until the process exits, so the drawing loop cannot paint over the shell
     let o = io::stdout();
