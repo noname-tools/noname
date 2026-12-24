@@ -153,16 +153,22 @@ fn take(d: &std::path::Path) -> Got {
         if std::fs::rename(&p, &to).is_err() {
             continue;
         }
-        let mut t = String::new();
-        if let Err(e) = std::fs::File::open(&to).and_then(|f| {
-            std::io::Read::read_to_string(&mut std::io::Read::take(f, MAXTEXT), &mut t)
-        }) {
+        let mut b = vec![];
+        if let Err(e) = std::fs::File::open(&to)
+            .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, MAXTEXT), &mut b))
+        {
             crate::report(format!(
                 "the text from the phone could not be read: {}  ·  say it again",
                 crate::sys::why(&e)
             ));
         }
-        let t = t
+        // the cap can cut a letter in two: only that half goes, not the whole text
+        if let Err(e) = std::str::from_utf8(&b)
+            && e.error_len().is_none()
+        {
+            b.truncate(e.valid_up_to());
+        }
+        let t = String::from_utf8_lossy(&b)
             .split_whitespace()
             .map(crate::text::untitled)
             .collect::<Vec<_>>()
@@ -201,6 +207,21 @@ mod tests {
         assert!(t.starts_with("a]52;c;QQ==b "));
         assert!(t.len() <= MAXTEXT as usize);
         assert!(!t.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_long_text_cut_inside_a_letter_is_kept() {
+        let d = crate::scratch::Scratch::new("phone-cut");
+        std::fs::create_dir_all(d.join("text")).unwrap();
+        std::fs::create_dir_all(d.join("done")).unwrap();
+        // "é" takes two bytes, so the cap falls in the middle of one
+        std::fs::write(d.join("text/1.txt"), format!("a{}", "é".repeat(40_000))).unwrap();
+        let Got::Text(t) = take(d.path()) else {
+            panic!("text expected");
+        };
+        assert!(t.starts_with("aéé"), "{}", &t[..8]);
+        // the half letter at the cut is dropped, not shown as a replacement mark
+        assert!(!t.contains('\u{fffd}') && t.len() == MAXTEXT as usize - 1);
     }
 
     #[cfg(target_os = "linux")]

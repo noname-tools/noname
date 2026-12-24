@@ -244,7 +244,15 @@ impl<P: Proto> Cli<P> {
             .enumerate()
             .filter_map(|(k, (m, b))| {
                 let (id, t, x) = (std::process::id(), p.t, crate::img::ext(m));
-                crate::sys::tmp_write(&format!("noname-{id}-{t}-{k}.{x}"), b)
+                let f = crate::sys::tmp_write(&format!("noname-{id}-{t}-{k}.{x}"), b);
+                if f.is_none() {
+                    crate::report(format!(
+                        "image {} was not sent: no file could be made for it in {}",
+                        k + 1,
+                        crate::shown_path(&std::env::temp_dir().to_string_lossy())
+                    ));
+                }
+                f
             })
             .collect();
         self.imgs.extend(v.iter().cloned().map(Img));
@@ -1018,5 +1026,36 @@ mod tests {
         assert!(c.last && c.tid.is_none());
         assert_eq!(c.args, ["-m", "m1", "--effort", "high"]);
         assert_eq!(c.model(), "m1");
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_saved_is_said() {
+        let _g = crate::ERRS_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        let mut c = Cli::new(Fake(RefCell::new(vec![]), vec![]), vec![]);
+        let t = u64::MAX - 7;
+        // a folder where the image file goes makes the write fail
+        // lint-allow(fixed-temp-path): it is the path tmp_write makes, and the pid in it keeps runs apart
+        let f = std::env::temp_dir().join(format!("noname-{}-{t}-0.png", std::process::id()));
+        std::fs::create_dir_all(&f).unwrap();
+        let imgs = [("image/png", vec![1, 2, 3])];
+        let p = Prompt {
+            text: "hi",
+            imgs: &imgs,
+            mode: 0,
+            t,
+            effort: "",
+        };
+        let saved = c.save_imgs(&p);
+        let said = crate::heard(|| {
+            crate::errs()
+                .iter()
+                .any(|m| m.starts_with("image 1 was not sent: "))
+                || {
+                    c.save_imgs(&p);
+                    false
+                }
+        });
+        std::fs::remove_dir(&f).unwrap();
+        assert!(saved.is_empty() && said);
     }
 }
