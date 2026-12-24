@@ -102,6 +102,8 @@ pub struct Code {
     help: bool,
     msg: Option<(String, Instant)>,
     clip: String,
+    /// The system clipboard on its way for ctrl+v.
+    crx: Option<Receiver<crate::img::Clip>>,
     files: Option<Vec<String>>,
     frx: Option<Receiver<Vec<String>>>,
     git: HashMap<PathBuf, Git>,
@@ -190,6 +192,7 @@ impl Code {
             help: false,
             msg: None,
             clip: String::new(),
+            crx: None,
             files: None,
             frx: None,
             git: HashMap::new(),
@@ -322,6 +325,26 @@ impl Code {
             self.files = Some(v);
             if matches!(self.prompt, Some(Prompt::Open { .. })) {
                 self.requery();
+            }
+        }
+        if let Some(rx) = &self.crx {
+            match rx.try_recv() {
+                Ok(c) => {
+                    self.crx = None;
+                    let t = match c {
+                        crate::img::Clip::Text(t) => t,
+                        _ => self.clip.clone(),
+                    };
+                    if t.is_empty()
+                        && let Some(m) = crate::img::trouble()
+                    {
+                        self.say(m);
+                    } else {
+                        self.paste(&t);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.crx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let (was, asked) = (self.tree.sel, self.tree.loading());
@@ -998,6 +1021,20 @@ impl Code {
         }
     }
 
+    /// Reads the clipboard with `f` on a thread, so a clipboard tool that hangs does not freeze the
+    /// editor; `tick` pastes what it brings.
+    fn clipbg(&mut self, f: fn() -> crate::img::Clip) {
+        if self.crx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            // a failed send means the editor is gone: nothing is left to paste into
+            let _ = tx.send(f());
+        });
+        self.crx = Some(rx);
+    }
+
     fn requery(&mut self) {
         if let Some(Prompt::Grep { q, hits, .. }) = &mut self.prompt {
             if q.chars().count() < 2 {
@@ -1535,17 +1572,7 @@ impl Code {
                 });
             }
             K::Char('v') if ct => {
-                let t = match crate::img::clip() {
-                    crate::img::Clip::Text(t) => t,
-                    _ => self.clip.clone(),
-                };
-                if t.is_empty()
-                    && let Some(m) = crate::img::trouble()
-                {
-                    self.say(m);
-                    return;
-                }
-                self.paste(&t);
+                self.clipbg(crate::img::clip);
                 return;
             }
             K::Char('d') if ct => {
@@ -3085,6 +3112,31 @@ mod tests {
         }
         assert_eq!(press(&mut c, K::Enter, M::NONE), Out::Quit);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\nthree\ntwo\n");
+    }
+
+    #[test]
+    fn a_slow_clipboard_does_not_hold_up_the_editor() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static GO: AtomicBool = AtomicBool::new(false);
+        // a clipboard tool that answers only when the test lets it
+        fn slow() -> crate::img::Clip {
+            let t = Instant::now();
+            while !GO.load(SeqCst) && t.elapsed() < Duration::from_secs(60) {
+                std::thread::yield_now();
+            }
+            crate::img::Clip::Text("x".into())
+        }
+        let (_s, mut c) = view("ab\n");
+        c.clipbg(slow);
+        c.tick();
+        assert_eq!(c.tabs[0].l, ["ab"]);
+        GO.store(true, SeqCst);
+        let t = Instant::now();
+        while c.crx.is_some() && t.elapsed() < Duration::from_secs(60) {
+            c.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.tabs[0].l, ["xab"]);
     }
 
     #[test]
