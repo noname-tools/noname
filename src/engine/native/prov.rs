@@ -153,8 +153,9 @@ pub(crate) fn get(name: &str) -> Option<Prov> {
         return Some(parse(name, &src, None));
     }
     for d in [crate::engine::reg::dir(), dir()] {
-        if let Ok(src) = std::fs::read_to_string(std::path::Path::new(&d).join(name)) {
-            return Some(parse(name, &src, builtin(name)));
+        // a letter that is not UTF-8 is replaced: the built-in provider must not take the file's place
+        if let Ok(b) = std::fs::read(std::path::Path::new(&d).join(name)) {
+            return Some(parse(name, &String::from_utf8_lossy(&b), builtin(name)));
         }
     }
     builtin(name)
@@ -377,6 +378,18 @@ mod tests {
         );
         let (p, m) = split("deepseek");
         assert_eq!((p.name.as_str(), m.as_str()), ("deepseek", "deepseek-chat"));
+    }
+
+    #[test]
+    fn a_provider_file_with_a_letter_that_is_not_utf8_still_counts() {
+        // a dot file, so no list of engines takes it up while the other tests run
+        let d = crate::engine::reg::dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let f = std::path::Path::new(&d).join(".latin1");
+        std::fs::write(&f, b"# caf\xe9\nurl = http://127.0.0.1:9/v1\n").unwrap();
+        let p = get(".latin1");
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(p.map(|p| p.url).as_deref(), Some("http://127.0.0.1:9/v1"));
     }
 
     #[test]
