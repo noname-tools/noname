@@ -131,35 +131,64 @@ pub(crate) fn valid(sid: &str) -> bool {
 }
 
 /// Every file and folder of session `sid` under `base`, as paths relative to `base`.
-fn files(base: &Path, sid: &str) -> Vec<PathBuf> {
+///
+/// # Errors
+///
+/// Says which folder could not be read: it may hold some of them, so none should be touched.
+fn files(base: &Path, sid: &str) -> Result<Vec<PathBuf>, String> {
+    let list = |d: &str| {
+        let p = base.join(d);
+        match std::fs::read_dir(&p) {
+            Ok(rd) => Ok(rd.flatten().collect::<Vec<_>>()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(format!(
+                "{}  ·  check {}",
+                sys::why(&e),
+                crate::shown_path(&p.to_string_lossy())
+            )),
+        }
+    };
+    // a path that cannot be looked at may hold some of them too; a file in a folder's place holds none
+    let has = |p: &Path| match std::fs::metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(format!(
+            "{}  ·  check {}",
+            sys::why(&e),
+            crate::shown_path(&p.to_string_lossy())
+        )),
+    };
     let mut v = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(base.join("projects")) {
-        for e in rd.flatten() {
-            let p = Path::new("projects").join(e.file_name());
-            for n in [format!("{sid}.jsonl"), sid.to_string()] {
-                if base.join(&p).join(&n).exists() {
-                    v.push(p.join(n));
-                }
+    for e in list("projects")? {
+        let p = Path::new("projects").join(e.file_name());
+        for n in [format!("{sid}.jsonl"), sid.to_string()] {
+            if has(&base.join(&p).join(&n))? {
+                v.push(p.join(n));
             }
         }
     }
     for d in ["file-history", "session-env", "tasks"] {
         let p = Path::new(d).join(sid);
-        if base.join(&p).exists() {
+        if has(&base.join(&p))? {
             v.push(p);
         }
     }
     for (d, starts) in [("todos", true), ("debug", true), ("plans", false)] {
-        if let Ok(rd) = std::fs::read_dir(base.join(d)) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if (starts && n.starts_with(sid)) || (!starts && n.contains(sid)) {
-                    v.push(Path::new(d).join(n));
-                }
+        for e in list(d)? {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if (starts && n.starts_with(sid)) || (!starts && n.contains(sid)) {
+                v.push(Path::new(d).join(n));
             }
         }
     }
-    v
+    Ok(v)
 }
 
 /// `2026-11-24` for a count of days since 1970-01-01 (UTC).
@@ -232,11 +261,13 @@ fn in_use(base: &Path, sid: &str) -> bool {
 /// Moves or deletes the files of session `sid` under `base`; `to` is the move folder. Returns the
 /// line shown to the user, as an error when something could not be done.
 fn run(base: &Path, sid: &str, m: Mode, to: &Path) -> Result<String, String> {
-    let v = files(base, sid);
+    let short = &sid[..8];
+    let v = files(base, sid)
+        // lint-allow(flattened-error): the error is already the line `files` wrote for the user, it has no source
+        .map_err(|e| format!("the files of session {short} were not cleared: {e}"))?;
     if v.is_empty() {
         return Ok("no session files to clear".into());
     }
-    let short = &sid[..8];
     // our own claude was just stopped, but one behind a wrapper script can take a moment longer to end
     let mut tries = 5;
     while in_use(base, sid) {
@@ -348,6 +379,7 @@ mod tests {
     fn finds_only_the_sessions_files() {
         let b = tree();
         let mut v: Vec<String> = files(b.path(), SID)
+            .unwrap()
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
@@ -384,7 +416,7 @@ mod tests {
         let b = tree();
         let s = run(b.path(), SID, Mode::Delete, &b.join("unused")).unwrap();
         assert!(s.starts_with("deleted 5 items"), "{s}");
-        assert!(files(b.path(), SID).is_empty());
+        assert!(files(b.path(), SID).unwrap().is_empty());
         assert!(b.join("projects/-home-a/memory/MEMORY.md").exists());
         assert!(!b.join("unused").exists());
     }
@@ -403,11 +435,42 @@ mod tests {
             let s = run(b.path(), SID, m, &b.join("out")).unwrap();
             assert_eq!(s, "0123abcd is open in another window, its files stay");
         }
-        assert_eq!(files(b.path(), SID).len(), 5);
+        assert_eq!(files(b.path(), SID).unwrap().len(), 5);
         // a claude that crashed leaves its note behind, and one with another session does not count
         note(SID, i32::MAX as u32);
         note("0123abcd-0000-4000-8000-00000000cafe", me);
         std::fs::write(b.join("sessions/1.json"), "{").unwrap();
+        let s = run(b.path(), SID, Mode::Delete, &b.join("out")).unwrap();
+        assert!(s.starts_with("deleted 5 items"), "{s}");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_stops_the_clear() {
+        let b = tree();
+        std::fs::remove_dir_all(b.join("plans")).unwrap();
+        std::fs::write(b.join("plans"), "a file where the folder should be").unwrap();
+        let e = run(b.path(), SID, Mode::Delete, &b.join("out")).unwrap_err();
+        assert!(
+            e.starts_with("the files of session 0123abcd were not cleared: ")
+                && e.contains("plans"),
+            "{e}"
+        );
+        assert!(b.join(format!("projects/-home-a/{SID}.jsonl")).exists());
+        assert!(b.join(format!("file-history/{SID}/f@v1")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_folder_that_cannot_be_looked_in_stops_the_clear() {
+        let b = tree();
+        // a stray file next to the project folders is no folder to look in, and no reason to stop
+        std::fs::write(b.join("projects/notes.txt"), "x").unwrap();
+        // a link to itself cannot be looked in: it may hold the session's transcript
+        std::os::unix::fs::symlink("loop", b.join("projects/loop")).unwrap();
+        let e = run(b.path(), SID, Mode::Delete, &b.join("out")).unwrap_err();
+        assert!(e.contains("loop"), "{e}");
+        assert!(b.join(format!("file-history/{SID}/f@v1")).exists());
+        std::fs::remove_file(b.join("projects/loop")).unwrap();
         let s = run(b.path(), SID, Mode::Delete, &b.join("out")).unwrap();
         assert!(s.starts_with("deleted 5 items"), "{s}");
     }

@@ -1027,8 +1027,9 @@ fn message(t: &str) -> String {
 #[cfg(unix)]
 fn opening(a: &mut Vec<String>, fs: Vec<PathBuf>, first: &str) -> Option<(Vec<PathBuf>, String)> {
     // Linux takes at most 128 KiB in one argument
-    if fs.is_empty() && first.len() < 128 * 1024 {
-        a.extend(["--".into(), message(first)]);
+    let m = message(first);
+    if fs.is_empty() && m.len() < 128 * 1024 {
+        a.extend(["--".into(), m]);
         None
     } else {
         Some((fs, first.to_string()))
@@ -1863,6 +1864,9 @@ pub(crate) mod tests {
         let mut a = vec![];
         let big = "x".repeat(200_000);
         assert_eq!(opening(&mut a, vec![], &big), Some((vec![], big.clone())));
+        // the space that keeps a `!` from running as a command makes it one byte too long
+        let bang = format!("!{}", "x".repeat(128 * 1024 - 2));
+        assert_eq!(opening(&mut a, vec![], &bang), Some((vec![], bang.clone())));
         assert!(a.is_empty());
         assert_eq!(opening(&mut a, vec![], "hi"), None);
         assert_eq!(a, ["--", "hi"]);
@@ -2364,7 +2368,16 @@ pub(crate) mod tests {
             let n = f.read(&mut b).unwrap();
             got.extend_from_slice(&b[..n]);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // the esc counts as sent only once the thread that wrote it says so
+        let t = Instant::now();
+        while !s
+            .look
+            .as_ref()
+            .is_some_and(|l| l.1.load(std::sync::atomic::Ordering::SeqCst))
+            && t.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(looks(&mut s, "Press up to edit queued messages").is_empty());
         assert_eq!(looks(&mut s, "NEXT"), ["NEXT"]);
         assert!(!s.busy && !s.goes_next());

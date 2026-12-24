@@ -31,7 +31,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/default-permission` | Opens a picker for the permission mode new sessions start in. | All |
 | `/default-permission MODE` | Sets it directly: `default` (also `manual`, `ask`, `normal`), `accept edits` (also `edits`, `acceptedits`, `accept-edits`), `plan`, `auto`, or `bypass` (also `yolo`, `bypasspermissions`). The current session switches to it too. | All |
 | `/project` | Shows the project of this chat and the known projects. The project shows in the window title. | All |
-| `/project NAME` | Sets the project. A new name is added to the list of known projects. | All |
+| `/project NAME` | Sets the project. A new name is added to the list of known projects, unless the list would read it as a rule: a name that starts with `-`, `#` or `scan `, or holds a `:`. | All |
 | `/project off` | Clears the project. | All |
 | `/voice` | Starts dictation. `enter` puts the text in the input, `esc` cancels. Until you picked a speech model, it tells you how to pick one. Not on macOS. See [extras.md](extras.md#voice). | All |
 | `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. The first time, noname downloads the model and whisper.cpp once. noname remembers the choice. | All |

@@ -1423,7 +1423,7 @@ impl App {
     }
 
     /// `/project`: shows the project, `/project NAME` sets it (a new name is added to the
-    /// known projects), `/project off` clears it.
+    /// known projects, unless the projects file would read it as a rule), `/project off` clears it.
     fn projcmd(&mut self, a: &str) {
         if a.is_empty() {
             let ps: Vec<String> = proj::list().into_iter().map(|e| e.0).collect();
@@ -4694,7 +4694,11 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    // a setup that fails half way must not leave the shell in raw mode
+    if let Err(e) = execute!(out, EnterAlternateScreen, EnableMouseCapture) {
+        restore_logged();
+        return Err(e);
+    }
     MO.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = write!(out, "\x1b[22;0t");
     let _ = execute!(
@@ -4719,8 +4723,16 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
             sys::opacity_back();
         }
     }
-    let mut term = Terminal::new(CrosstermBackend::new(out))?;
+    let mut term = match Terminal::new(CrosstermBackend::new(out)) {
+        Ok(t) => t,
+        Err(e) => {
+            restore_logged();
+            return Err(e);
+        }
+    };
     let r = lp(&mut term, &mut v);
+    // a pid left in the list could later belong to another program and count as an open window
+    proj::announce("");
     restore()?;
     sys::opacity_back();
     claude::buried();
@@ -5399,6 +5411,7 @@ fn bye() {
     let k = std::thread::spawn(|| {
         claude::killall();
         sys::rmtmp(&std::env::temp_dir());
+        proj::announce("");
     });
     // hold stdout until the process exits, so the drawing loop cannot paint over the shell
     let o = io::stdout();
