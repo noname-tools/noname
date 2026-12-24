@@ -617,7 +617,12 @@ fn search(pat: &str, path: &Path, g: &str) -> String {
         if !g.is_empty() && !gmatch(g, &base(&r)) && !gmatch(g, &r) {
             continue;
         }
-        if let Ok(t) = std::fs::read_to_string(&f) {
+        if let Ok(b) = std::fs::read(&f) {
+            // a zero byte marks a binary file, as for ripgrep; text in another encoding counts
+            if b.contains(&0) {
+                continue;
+            }
+            let t = String::from_utf8_lossy(&b);
             for (i, l) in t.lines().enumerate().filter(|(_, l)| l.contains(pat)) {
                 s.push_str(&format!("{r}:{}:{}\n", i + 1, one(l, 300)));
             }
@@ -908,6 +913,16 @@ mod tests {
         let s = search("let x", &f, "");
         assert!(s.ends_with("a.rs:2:let x = 1;\n"), "{s}");
         assert!(search("let x", d.path(), "").contains(":2:let x"));
+    }
+
+    #[test]
+    fn the_search_without_ripgrep_reads_text_in_another_encoding() {
+        let d = crate::scratch::Scratch::new("grepenc");
+        std::fs::write(d.join("a.txt"), b"caf\xe9 x = 1\n").unwrap();
+        std::fs::write(d.join("b.bin"), b"\0x = 1\xff\n").unwrap();
+        let s = search("x = 1", d.path(), "");
+        assert!(s.contains("a.txt:1:caf\u{fffd} x = 1"), "{s}");
+        assert!(!s.contains("b.bin"), "{s}");
     }
 
     #[test]
