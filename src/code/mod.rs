@@ -1549,11 +1549,11 @@ impl Code {
                 return;
             }
             K::Char('d') if ct => {
-                let y = b.cur.0;
+                let (y, x) = b.cur;
                 let line = b.l[y].clone();
                 let n = b.len(y);
                 b.splice((y, n), (y, n), &format!("\n{line}"));
-                b.goto((y + 1, b.cur.1.min(n)));
+                b.goto((y + 1, x));
             }
             K::Enter => b.newline(),
             K::Tab => b.tab(),
@@ -3085,6 +3085,15 @@ mod tests {
         }
         assert_eq!(press(&mut c, K::Enter, M::NONE), Out::Quit);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\nthree\ntwo\n");
+    }
+
+    #[test]
+    fn duplicating_a_line_keeps_the_column() {
+        let (_s, mut c) = view("abc\n");
+        c.tabs[0].goto((0, 1));
+        press(&mut c, K::Char('d'), M::CONTROL);
+        assert_eq!(c.tabs[0].l, ["abc", "abc"]);
+        assert_eq!(c.tabs[0].cur, (1, 1));
     }
 
     /// A view of `t` after `ks` typed with vim keys on.
