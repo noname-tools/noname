@@ -73,10 +73,11 @@ pub fn parse(json: &str) -> Option<u64> {
 
 /// `2.87M`, `481.7k`, `950`.
 pub fn short(n: u64) -> String {
+    // each unit ends where rounding would show 1000 of it
     match n {
         0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.2}M", n as f64 / 1e6),
+        1_000..=999_949 => format!("{:.1}k", n as f64 / 1e3),
+        999_950..=999_994_999 => format!("{:.2}M", n as f64 / 1e6),
         _ => format!("{:.2}B", n as f64 / 1e9),
     }
 }
@@ -187,5 +188,13 @@ mod tests {
         assert_eq!(short(2_870_620), "2.87M");
         assert_eq!(short(3_100_000_000), "3.10B");
         assert_eq!(short(8_964_150_783), "8.96B");
+    }
+
+    #[test]
+    fn rounding_never_makes_a_thousand_of_a_unit() {
+        assert_eq!(short(999_949), "999.9k");
+        assert_eq!(short(999_960), "1.00M");
+        assert_eq!(short(999_994_999), "999.99M");
+        assert_eq!(short(999_999_000), "1.00B");
     }
 }

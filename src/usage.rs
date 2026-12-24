@@ -448,10 +448,11 @@ fn tokens(m: &Value) -> u64 {
 
 /// Token counts the way Claude Code prints them: `174.7k`, `76.4m`, `13.6b`.
 fn tk(n: u64) -> String {
+    // each unit ends where rounding would show 1000 of it
     match n {
         0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.1}m", n as f64 / 1e6),
+        1_000..=999_949 => format!("{:.1}k", n as f64 / 1e3),
+        999_950..=999_949_999 => format!("{:.1}m", n as f64 / 1e6),
         _ => format!("{:.1}b", n as f64 / 1e9),
     }
 }
@@ -1248,7 +1249,7 @@ pub(crate) fn stats_lines(
             ),
         ));
         // Brave New World is about 83,000 tokens
-        let io = sum("inputTokens") + sum("outputTokens");
+        let io = sum("inputTokens").saturating_add(sum("outputTokens"));
         if io >= 2 * 83_000 {
             v.push((' ', String::new()));
             v.push((
@@ -1447,6 +1448,11 @@ mod tests {
         assert_eq!(tk(174_700), "174.7k");
         assert_eq!(tk(76_400_000), "76.4m");
         assert_eq!(tk(13_600_000_000), "13.6b");
+        // rounding never shows 1000 of a unit
+        assert_eq!(tk(999_949), "999.9k");
+        assert_eq!(tk(999_950), "1.0m");
+        assert_eq!(tk(999_949_999), "999.9m");
+        assert_eq!(tk(999_950_000), "1.0b");
         let st = json!({"modelUsage": {"claude-opus-5-5":
             {"inputTokens": 174_700, "outputTokens": 76_400_000}}});
         let t: Vec<String> = stats_lines(&st, 20_000, |m| m.into(), 0, 0)
@@ -1458,6 +1464,13 @@ mod tests {
                 .any(|x| x.contains("~922x the tokens in Brave New World")),
             "{t:?}"
         );
+    }
+
+    #[test]
+    fn stats_survive_counters_at_the_limit() {
+        let st = json!({"modelUsage": {"m": {"inputTokens": u64::MAX, "outputTokens": 1}}});
+        let t = stats_lines(&st, 20_000, |m| m.into(), 0, 0);
+        assert!(t.iter().any(|x| x.1.contains("Brave New World")), "{t:?}");
     }
 
     #[test]

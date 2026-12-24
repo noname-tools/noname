@@ -407,8 +407,10 @@ impl Acp {
                         }
                         let u = &r["usage"];
                         let tok = u["totalTokens"].as_u64().unwrap_or_else(|| {
-                            u["inputTokens"].as_u64().unwrap_or(0)
-                                + u["outputTokens"].as_u64().unwrap_or(0)
+                            u["inputTokens"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_add(u["outputTokens"].as_u64().unwrap_or(0))
                         });
                         if tok > 0 {
                             v.push(Ev::Recap { tok, secs: None });
@@ -1372,6 +1374,18 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn huge_token_counts_do_not_crash() {
+        let (mut a, _s) = agent(0);
+        ready(&mut a);
+        let u = json!({"inputTokens": u64::MAX, "outputTokens": 5});
+        a.feed(
+            json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": u}}),
+        );
+        assert!(!a.busy);
+        assert!(a.bs.iter().any(|b| matches!(b, B::Rc(..))));
     }
 
     #[test]
