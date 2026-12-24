@@ -5816,7 +5816,7 @@ pub(crate) fn heard(mut act: impl FnMut() -> bool) -> bool {
 }
 
 /// Keeps `m` for the chat; without a window it also goes to stderr.
-pub(crate) fn report(m: String) {
+pub fn report(m: String) {
     let mut v = errs();
     if !v.contains(&m) {
         if !TERM_ON.load(std::sync::atomic::Ordering::SeqCst) {

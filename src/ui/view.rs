@@ -302,15 +302,23 @@ impl V for V1 {
         f.render_widget(Paragraph::new(bt), g.col(g.bty, g.bwh));
         self.draw_status(f, a, &g);
         self.lt = a.t;
-        if self.bg.as_ref().map(|b| b.name) != a.bgw {
-            self.bg = a
-                .bgw
-                .and_then(|k| noname::bg::Bg::new(k, ar.height, ar.width).ok());
+        let now = self.bg.as_ref().map(|b| match b {
+            Ok(b) => b.name,
+            Err(k) => *k,
+        });
+        if now != a.bgw {
+            self.bg = a.bgw.map(|k| {
+                // lint-allow(flattened-error): a frame has no caller to hand the error to; it goes whole into the message for the chat
+                noname::bg::Bg::new(k, ar.height, ar.width).map_err(|e| {
+                    report(format!("background {k} did not start: {e}"));
+                    k
+                })
+            });
         }
         if a.msel.is_some() || a.csel.is_some() {
             *a.txt.borrow_mut() = Some(f.buffer_mut().clone());
         }
-        if let Some(b) = &mut self.bg {
+        if let Some(Ok(b)) = &mut self.bg {
             b.paint(f.buffer_mut(), a.t);
         }
     }
@@ -445,5 +453,34 @@ mod enter_tests {
         let l = m(&["status", "statusline"]);
         assert_eq!(enter_text("/status", &l, 1), ("/statusline".into(), true));
         assert_eq!(enter_text("/sta", &l, 1), ("/statusline".into(), true));
+    }
+}
+
+#[cfg(test)]
+mod bg_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn a_background_that_does_not_start_is_not_started_on_every_frame() {
+        let mut a = App::new();
+        // no program has this name, so it fails like one that cannot run
+        a.bgw = Some("noname-test-no-such-background");
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+            sh: Sheet::default(),
+        };
+        let mut t = Terminal::new(TestBackend::new(80, 24)).expect("the test backend cannot fail");
+        t.draw(|f| v.draw(f, &a))
+            .expect("the test backend cannot fail");
+        assert!(matches!(v.bg, Some(Err("noname-test-no-such-background"))));
+        // another background is a real change and gets its own start
+        a.bgw = Some("stars");
+        t.draw(|f| v.draw(f, &a))
+            .expect("the test backend cannot fail");
+        assert!(matches!(&v.bg, Some(Ok(b)) if b.name == "stars"));
     }
 }
