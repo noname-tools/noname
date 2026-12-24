@@ -504,8 +504,18 @@ impl Turn {
                 &body,
                 &self.ctl.run,
                 &self.ctl.stop,
-                |l| match st.line(p.api, l) {
-                    Some(api::Piece::Text(t)) => {
+                |l| {
+                    // a line of text can carry the end of the thinking too
+                    let thought = st.think.len();
+                    let piece = st.line(p.api, l);
+                    if st.think.len() > thought {
+                        self.ev(Ev::Msg {
+                            key: hk.clone(),
+                            think: true,
+                            text: st.think.trim().to_string(),
+                        });
+                    }
+                    if let Some(api::Piece::Text(t)) = piece {
                         self.grow(&t, &st.text);
                         self.ev(Ev::Delta {
                             key: tk.clone(),
@@ -513,12 +523,6 @@ impl Turn {
                             done: false,
                         })
                     }
-                    Some(api::Piece::Think(_)) => self.ev(Ev::Msg {
-                        key: hk.clone(),
-                        think: true,
-                        text: st.think.trim().to_string(),
-                    }),
-                    None => {}
                 },
             );
             if self.stopped() {
@@ -1683,6 +1687,24 @@ mod tests {
         );
         assert_eq!(n.hist.len(), 2);
         assert_eq!(n.hist[1]["content"], "The first");
+    }
+
+    #[test]
+    fn thinking_that_ends_in_the_line_of_the_answer_shows_both() {
+        let d = crate::scratch::Scratch::new("thinktext");
+        let text = data(json!({"reasoning_content": "hm"}), "")
+            + &data(json!({"reasoning_content": " ok", "content": "Hi"}), "stop");
+        let (mut n, _got) = talk(&d, vec![(text, false)]);
+        let v = until(&mut n, |e| matches!(e, Ev::Done));
+        assert!(
+            v.iter()
+                .any(|e| matches!(e, Ev::Msg { think: true, text, .. } if text == "hm ok"))
+        );
+        assert!(
+            v.iter()
+                .any(|e| matches!(e, Ev::Delta { text, .. } if text == "Hi"))
+        );
+        assert_eq!(n.hist[1]["content"], "Hi");
     }
 
     #[test]
