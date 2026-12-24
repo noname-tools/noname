@@ -1027,8 +1027,9 @@ fn message(t: &str) -> String {
 #[cfg(unix)]
 fn opening(a: &mut Vec<String>, fs: Vec<PathBuf>, first: &str) -> Option<(Vec<PathBuf>, String)> {
     // Linux takes at most 128 KiB in one argument
-    if fs.is_empty() && first.len() < 128 * 1024 {
-        a.extend(["--".into(), message(first)]);
+    let m = message(first);
+    if fs.is_empty() && m.len() < 128 * 1024 {
+        a.extend(["--".into(), m]);
         None
     } else {
         Some((fs, first.to_string()))
@@ -1863,6 +1864,9 @@ pub(crate) mod tests {
         let mut a = vec![];
         let big = "x".repeat(200_000);
         assert_eq!(opening(&mut a, vec![], &big), Some((vec![], big.clone())));
+        // the space that keeps a `!` from running as a command makes it one byte too long
+        let bang = format!("!{}", "x".repeat(128 * 1024 - 2));
+        assert_eq!(opening(&mut a, vec![], &bang), Some((vec![], bang.clone())));
         assert!(a.is_empty());
         assert_eq!(opening(&mut a, vec![], "hi"), None);
         assert_eq!(a, ["--", "hi"]);
