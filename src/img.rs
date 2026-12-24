@@ -209,9 +209,8 @@ pub fn paths(s: &str) -> Vec<PathBuf> {
     }
 }
 
-/// Runs a clipboard tool and returns its output. It runs on the UI thread, so a tool
-/// that hangs (a clipboard owner that never answers) is killed after a few seconds
-/// instead of freezing noname.
+/// Runs a clipboard tool and returns its output. A tool that hangs (a clipboard owner
+/// that never answers) is killed after a few seconds, so a paste still ends.
 fn out(c: &mut Command) -> Option<Vec<u8>> {
     // lint-allow(swallowed-error): the Err only says the tool hung and was killed, so there is no clipboard
     run(c).ok().flatten()
