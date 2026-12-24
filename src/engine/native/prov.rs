@@ -179,9 +179,10 @@ pub(crate) fn names_in(engines: &str, old: &str) -> Vec<String> {
             .collect()
     };
     let api = |(n, p): &(String, std::path::PathBuf)| {
-        std::fs::read_to_string(p).is_ok_and(|src| {
+        // read like `get` reads it, a letter that is not UTF-8 replaced
+        std::fs::read(p).is_ok_and(|b| {
             matches!(
-                crate::engine::reg::parse(n, &src),
+                crate::engine::reg::parse(n, &String::from_utf8_lossy(&b)),
                 Some(crate::engine::reg::Kind::Api(_))
             )
         })
@@ -367,6 +368,16 @@ mod tests {
             (has("corp"), has("old"), has("groq"), has("mine")),
             (1, 1, 1, 0)
         );
+    }
+
+    #[test]
+    fn an_engine_file_with_a_letter_that_is_not_utf8_is_a_provider_too() {
+        let d = crate::scratch::Scratch::new("provlatin");
+        let e = d.join("engines");
+        std::fs::create_dir_all(&e).unwrap();
+        std::fs::write(e.join("corp"), b"# caf\xe9\nurl = https://x.test/v1").unwrap();
+        let v = names_in(&e.to_string_lossy(), &d.join("none").to_string_lossy());
+        assert!(v.iter().any(|n| n == "corp"), "{v:?}");
     }
 
     #[test]
