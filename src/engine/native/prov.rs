@@ -294,7 +294,15 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
     } else {
         k.to_string()
     };
-    let got = got.trim().to_string();
+    // the key is the first line: `pass show` and key files may put notes under it, and a line
+    // break inside a header would break the request
+    let got = got
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if got.is_empty() && !k.is_empty() {
         return Err(format!("{}: the API key is empty", p.name));
     }
@@ -411,6 +419,17 @@ mod tests {
         assert!(key(&p).unwrap_err().contains("NONAME_TEST_SURELY_UNSET"));
         p.key = "literal".into();
         assert_eq!(key(&p).unwrap(), "literal");
+    }
+
+    #[test]
+    fn only_the_first_line_of_a_key_file_is_the_key() {
+        // as `pass show` prints it: the secret first, then notes that are not part of it
+        let d = crate::scratch::Scratch::new("keylines");
+        let f = d.join("key");
+        std::fs::write(&f, "\n  sk-1  \nlogin: me\nurl: x\n").unwrap();
+        let mut p = builtin("ollama").unwrap();
+        p.key = format!("file:{}", f.display());
+        assert_eq!(key(&p).unwrap(), "sk-1");
     }
 
     #[cfg(unix)]

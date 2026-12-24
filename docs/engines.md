@@ -280,8 +280,8 @@ The key can come from four places:
 | Value | Where the key comes from |
 |---|---|
 | `env:VAR` | the environment variable `VAR` |
-| `cmd:COMMAND` | what the command prints, for example `cmd:pass show llm` |
-| `file:PATH` | the contents of a file |
+| `cmd:COMMAND` | the first line the command prints, for example `cmd:pass show llm` |
+| `file:PATH` | the first line of a file |
 | anything else | the value itself |
 
 Prefer `env:`, `cmd:` or `file:` over writing the key into the file. Leave `key` out for a server that needs none. If the key source is set but gives nothing, the tab does not show up.
