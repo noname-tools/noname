@@ -2364,7 +2364,16 @@ pub(crate) mod tests {
             let n = f.read(&mut b).unwrap();
             got.extend_from_slice(&b[..n]);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // the esc counts as sent only once the thread that wrote it says so
+        let t = Instant::now();
+        while !s
+            .look
+            .as_ref()
+            .is_some_and(|l| l.1.load(std::sync::atomic::Ordering::SeqCst))
+            && t.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(looks(&mut s, "Press up to edit queued messages").is_empty());
         assert_eq!(looks(&mut s, "NEXT"), ["NEXT"]);
         assert!(!s.busy && !s.goes_next());
