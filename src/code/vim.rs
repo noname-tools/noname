@@ -460,15 +460,29 @@ impl Vim {
                 return Act::Yank(t);
             }
             'J' => {
-                for _ in 0..n {
-                    let y = b.cur.0;
-                    if y + 1 >= b.l.len() {
-                        break;
+                // as in Vim: a count joins that many lines (at least two) in one undo step, and a
+                // space goes only between two words, never after a trailing space or before an
+                // empty line or a `)`
+                let y = b.cur.0;
+                let z = (y + n.max(2) - 1).min(b.l.len() - 1);
+                if z > y {
+                    let mut s = b.l[y].clone();
+                    let mut at = 0;
+                    for l in &b.l[y + 1..=z] {
+                        let l = l.trim_start();
+                        at = s.chars().count();
+                        if !(s.is_empty()
+                            || s.ends_with([' ', '\t'])
+                            || l.is_empty()
+                            || l.starts_with(')'))
+                        {
+                            s.push(' ');
+                        }
+                        s.push_str(l);
                     }
-                    let e = b.len(y);
-                    let ind = indent(b, y + 1);
-                    b.splice((y, e), (y + 1, ind), " ");
-                    b.goto((y, e));
+                    let e = b.len(z);
+                    b.splice((y, 0), (z, e), &s);
+                    b.goto((y, at));
                 }
             }
             'd' | 'c' | 'y' | '>' | '<' => {
@@ -893,6 +907,19 @@ mod tests {
         assert_eq!(b.l, ["WO threea", "xy", "third"]);
         keys(&mut v, &mut b, "kJ");
         assert_eq!(b.l, ["WO threea xy", "third"]);
+    }
+
+    #[test]
+    fn a_count_joins_that_many_lines_and_spaces_only_between_words() {
+        assert_eq!(after("a\nb\nc\nd\n", "3J"), ["a b c", "d"]);
+        assert_eq!(after("a\nb\nc\n", "2J"), ["a b", "c"]);
+        assert_eq!(after("a\nb\nc\n", "1J"), ["a b", "c"]);
+        assert_eq!(after("a \n  b\n", "J"), ["a b"]);
+        assert_eq!(after("a\n\nc\n", "J"), ["a", "c"]);
+        assert_eq!(after("f(x\n  )\n", "J"), ["f(x)"]);
+        assert_eq!(after("\nb\n", "J"), ["b"]);
+        // one undo step, like a counted >>
+        assert_eq!(after("a\nb\nc\nd\n", "3Ju"), ["a", "b", "c", "d"]);
     }
 
     #[test]

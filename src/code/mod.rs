@@ -82,6 +82,9 @@ struct Comp {
     of: (PathBuf, u64, Pos),
 }
 
+/// File, revision, cursor and selection a paste was asked for; it is void once one of them differs.
+type Spot = (PathBuf, u64, Pos, Option<Pos>);
+
 /// Git marks of a file and the buffer revision they were computed for.
 type Marks = (u64, Vec<Option<Mark>>);
 
@@ -102,6 +105,8 @@ pub struct Code {
     help: bool,
     msg: Option<(String, Instant)>,
     clip: String,
+    /// The system clipboard on its way for ctrl+v, and where it goes.
+    crx: Option<(Receiver<crate::img::Clip>, Spot)>,
     files: Option<Vec<String>>,
     frx: Option<Receiver<Vec<String>>>,
     git: HashMap<PathBuf, Git>,
@@ -190,6 +195,7 @@ impl Code {
             help: false,
             msg: None,
             clip: String::new(),
+            crx: None,
             files: None,
             frx: None,
             git: HashMap::new(),
@@ -322,6 +328,13 @@ impl Code {
             self.files = Some(v);
             if matches!(self.prompt, Some(Prompt::Open { .. })) {
                 self.requery();
+            }
+        }
+        if let Some((rx, _)) = &self.crx {
+            match rx.try_recv() {
+                Ok(c) => self.clipped(c),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.crx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let (was, asked) = (self.tree.sel, self.tree.loading());
@@ -457,10 +470,13 @@ impl Code {
             if !p.is_file() || self.tabs.iter().any(|b| b.path == p) {
                 continue;
             }
-            if let Ok(mut b) = Buf::open(&p) {
-                b.goto((num(&t["y"]), num(&t["x"])));
-                b.top = num(&t["top"]).min(b.l.len().saturating_sub(1));
-                self.tabs.push(b);
+            match Buf::open(&p) {
+                Ok(mut b) => {
+                    b.goto((num(&t["y"]), num(&t["x"])));
+                    b.top = num(&t["top"]).min(b.l.len().saturating_sub(1));
+                    self.tabs.push(b);
+                }
+                Err(e) => self.say(format!("cannot open {}: {e}", self.rel(&p))),
             }
         }
         if !self.tabs.is_empty() {
@@ -992,6 +1008,54 @@ impl Code {
                 b.insert(&s);
             }
             self.follow();
+        }
+    }
+
+    /// Where a paste goes now, if the keys go to a file.
+    fn spot(&self) -> Option<Spot> {
+        if self.prompt.is_some() || self.focus != Focus::Edit {
+            return None;
+        }
+        let b = self.tabs.get(self.act)?;
+        Some((b.path.clone(), b.rev, b.cur, b.anc))
+    }
+
+    /// Reads the clipboard with `f` on a thread, so a clipboard tool that hangs does not freeze the
+    /// editor. An answer that comes at once is pasted before the next key, a later one by `tick`.
+    fn clipbg(&mut self, f: fn() -> crate::img::Clip) {
+        if self.crx.is_some() {
+            return;
+        }
+        let Some(to) = self.spot() else { return };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            // a failed send means the editor is gone: nothing is left to paste into
+            let _ = tx.send(f());
+        });
+        let now = rx.recv_timeout(Duration::from_millis(150));
+        self.crx = Some((rx, to));
+        if let Ok(c) = now {
+            self.clipped(c);
+        }
+    }
+
+    /// Pastes what the clipboard brought, unless the place ctrl+v was pressed at is gone.
+    fn clipped(&mut self, c: crate::img::Clip) {
+        let Some((_, to)) = self.crx.take() else {
+            return;
+        };
+        let t = match c {
+            crate::img::Clip::Text(t) => t,
+            _ => self.clip.clone(),
+        };
+        if t.is_empty() {
+            if let Some(m) = crate::img::trouble() {
+                self.say(m);
+            }
+        } else if self.spot() == Some(to) {
+            self.paste(&t);
+        } else {
+            self.say("the clipboard was slow and the cursor moved on  ·  ctrl+v pastes here");
         }
     }
 
@@ -1532,25 +1596,15 @@ impl Code {
                 });
             }
             K::Char('v') if ct => {
-                let t = match crate::img::clip() {
-                    crate::img::Clip::Text(t) => t,
-                    _ => self.clip.clone(),
-                };
-                if t.is_empty()
-                    && let Some(m) = crate::img::trouble()
-                {
-                    self.say(m);
-                    return;
-                }
-                self.paste(&t);
+                self.clipbg(crate::img::clip);
                 return;
             }
             K::Char('d') if ct => {
-                let y = b.cur.0;
+                let (y, x) = b.cur;
                 let line = b.l[y].clone();
                 let n = b.len(y);
                 b.splice((y, n), (y, n), &format!("\n{line}"));
-                b.goto((y + 1, b.cur.1.min(n)));
+                b.goto((y + 1, x));
             }
             K::Enter => b.newline(),
             K::Tab => b.tab(),
@@ -3084,6 +3138,91 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\nthree\ntwo\n");
     }
 
+    /// Asks for a slow clipboard, does `act` while it is still on its way and lets it answer.
+    fn slow_paste(c: &mut Code, act: impl FnOnce(&mut Code)) {
+        use std::sync::Mutex;
+        // held while the clipboard must not answer; the outer lock keeps tests apart
+        static ONE: Mutex<()> = Mutex::new(());
+        static GATE: Mutex<()> = Mutex::new(());
+        fn slow() -> crate::img::Clip {
+            drop(GATE.lock().unwrap_or_else(|p| p.into_inner()));
+            crate::img::Clip::Text("x".into())
+        }
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        let gate = GATE.lock().unwrap_or_else(|p| p.into_inner());
+        c.clipbg(slow);
+        c.tick();
+        assert!(c.crx.is_some());
+        act(c);
+        drop(gate);
+        let t = Instant::now();
+        while c.crx.is_some() && t.elapsed() < Duration::from_secs(60) {
+            c.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(c.crx.is_none());
+    }
+
+    #[test]
+    fn a_slow_clipboard_does_not_hold_up_the_editor() {
+        let (_s, mut c) = view("ab\n");
+        slow_paste(&mut c, |c| assert_eq!(c.tabs[0].l, ["ab"]));
+        assert_eq!(c.tabs[0].l, ["xab"]);
+    }
+
+    #[test]
+    fn a_quick_clipboard_pastes_before_the_next_key() {
+        // a busy machine can miss the short wait now and then, but not every time
+        let quick = (0..50).any(|_| {
+            let (_s, mut c) = view("ab\n");
+            c.clipbg(|| crate::img::Clip::Text("x".into()));
+            press(&mut c, K::Char('y'), M::NONE);
+            c.tabs[0].l == ["xyab"]
+        });
+        assert!(quick);
+    }
+
+    #[test]
+    fn a_late_clipboard_goes_nowhere_else() {
+        let late = |c: &Code| c.msg.as_ref().is_some_and(|m| m.0.contains("was slow"));
+
+        let (s, mut c) = view("ab\n");
+        let p = s.join("other.rs");
+        std::fs::write(&p, "cd\n").unwrap();
+        slow_paste(&mut c, |c| {
+            c.tabs.push(Buf::open(&p).unwrap());
+            c.act = c.tabs.len() - 1;
+        });
+        assert!(c.tabs.iter().all(|b| !b.dirty) && late(&c));
+
+        let (_s, mut c) = view("ab\n");
+        slow_paste(&mut c, |c| {
+            press(c, K::Char('g'), M::CONTROL);
+        });
+        assert!(matches!(&c.prompt, Some(Prompt::Goto(q)) if q.is_empty()) && late(&c));
+
+        let (_s, mut c) = view("ab\n");
+        slow_paste(&mut c, |c| {
+            press(c, K::Right, M::NONE);
+        });
+        assert_eq!(c.tabs[0].l, ["ab"]);
+        assert!(late(&c));
+
+        let (_s, mut c) = view("ab\n");
+        slow_paste(&mut c, |c| c.focus = Focus::Tree);
+        assert_eq!(c.tabs[0].l, ["ab"]);
+        assert!(late(&c));
+    }
+
+    #[test]
+    fn duplicating_a_line_keeps_the_column() {
+        let (_s, mut c) = view("abc\n");
+        c.tabs[0].goto((0, 1));
+        press(&mut c, K::Char('d'), M::CONTROL);
+        assert_eq!(c.tabs[0].l, ["abc", "abc"]);
+        assert_eq!(c.tabs[0].cur, (1, 1));
+    }
+
     /// A view of `t` after `ks` typed with vim keys on.
     fn vim_view(t: &str, ks: &str) -> (crate::scratch::Scratch, Code) {
         let (s, mut c) = view(t);
@@ -3152,6 +3291,22 @@ mod tests {
         std::fs::write(&c.sf, all.to_string()).unwrap();
         c.restore();
         assert_eq!(c.tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_saved_tab_that_cannot_open_says_why() {
+        let s = crate::scratch::Scratch::new("code-keep-binary");
+        std::fs::write(s.join("b.rs"), "x\0y\n").unwrap();
+        let mut c = Code::new(s.path(), /* solo = */ false);
+        c.sf = s.join("state.json").to_string_lossy().into_owned();
+        let key = c.tree.root.to_string_lossy().into_owned();
+        let tab = serde_json::json!({"path": c.tree.root.join("b.rs")});
+        let all = serde_json::json!({"roots": {key: {"tabs": [tab]}}});
+        std::fs::write(&c.sf, all.to_string()).unwrap();
+        c.restore();
+        assert!(c.tabs.is_empty());
+        let msg = c.msg.as_ref().map(|m| m.0.as_str());
+        assert_eq!(msg, Some("cannot open b.rs: binary file"));
     }
 
     #[test]

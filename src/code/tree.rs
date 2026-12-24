@@ -350,15 +350,18 @@ pub fn status(root: &Path, trust: bool) -> HashMap<PathBuf, Git> {
     let Some(s) = git(root, &args) else {
         return m;
     };
-    let mut it = s.split('\0').filter(|x| x.len() > 3);
+    let mut it = s.split('\0');
     while let Some(e) = it.next() {
-        let (xy, p) = e.split_at(3);
+        let Some((xy, p)) = e.split_at_checked(3) else {
+            continue;
+        };
         let g = if xy.starts_with("??") {
             Git::New
         } else {
             Git::Mod
         };
-        if xy.starts_with('R') {
+        // a rename or copy, in the index or in the worktree, is followed by its old path
+        if xy.contains(['R', 'C']) {
             it.next();
         }
         let mut p = top.join(p);
@@ -648,6 +651,39 @@ mod tests {
         assert!(!sub.join("ran").exists());
         status(d, /* trust = */ true);
         assert!(sub.join("ran").exists());
+    }
+
+    #[test]
+    fn renames_and_copies_mark_their_new_paths() {
+        let s = crate::scratch::Scratch::new("code-rename");
+        // git names the top folder without Windows' \\?\ prefix, so the keys must be compared without it
+        let d = crate::sys::unverbatim(s.path().canonicalize().unwrap());
+        repo(&d);
+        for (f, t) in [
+            ("ab", "short\n"),
+            ("äöx.txt", "1\n2\n3\n4\n5\n"),
+            ("z.txt", "z\n"),
+        ] {
+            std::fs::write(d.join(f), t).unwrap();
+        }
+        run(&d, &["add", "."]);
+        run(&d, &["commit", "-qm", "y"]);
+        // git puts the old path after the new one: a short or non-ASCII old path must not be read as an entry
+        run(&d, &["config", "status.renames", "copies"]);
+        run(&d, &["mv", "ab", "m.txt"]);
+        std::fs::rename(d.join("äöx.txt"), d.join("n.txt")).unwrap();
+        run(&d, &["add", "-N", "n.txt"]);
+        std::fs::copy(d.join("a.txt"), d.join("c.txt")).unwrap();
+        std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&d, &["add", "a.txt", "c.txt"]);
+        std::fs::write(d.join("z.txt"), "zz\n").unwrap();
+        let m = status(&d, /* trust = */ true);
+        let mut got: Vec<_> = m.keys().map(|p| p.strip_prefix(&d).unwrap()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            ["", "a.txt", "c.txt", "m.txt", "n.txt", "z.txt"].map(Path::new)
+        );
     }
 
     #[test]
