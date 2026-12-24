@@ -4474,6 +4474,12 @@ impl App {
     }
 
     fn bev(&mut self, e: Value) {
+        // esc may have closed the window already, the ended claude still has to be waited for
+        if e["type"] == "_eof"
+            && let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take())
+        {
+            bury(&mut c, || ());
+        }
         let Some(b) = &mut self.btw else { return };
         match e["type"].as_str().unwrap_or("") {
             "stream_event" => {
@@ -4494,9 +4500,6 @@ impl App {
                         .into();
                 }
                 b.fin = true;
-                if let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take()) {
-                    bury(&mut c, || ());
-                }
             }
             _ => {}
         }
@@ -6400,6 +6403,17 @@ mod queue_tests {
         assert!(go.send(()).is_ok());
         buried();
         assert!(rx.try_recv() == Ok(true) && exited(&mut c));
+    }
+
+    #[test]
+    fn a_side_answer_closed_with_esc_still_ends_its_claude() {
+        let (mut a, _c) = fake();
+        let ch = Command::new("true").spawn().expect("true runs");
+        cl(&mut a.en).expect("claude runs").bch = Some(ch);
+        // esc closed the /btw window before that claude was done
+        a.btw = None;
+        a.bev(json!({"type": "_eof"}));
+        assert!(cl(&mut a.en).is_some_and(|l| l.bch.is_none()));
     }
 
     #[test]
