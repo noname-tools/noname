@@ -1614,6 +1614,8 @@ fn strip(s: &str) -> String {
                     }
                 }
             } else {
+                // a charset switch such as ESC ( B has bytes between ESC and its final byte
+                while it.next_if(|n| (' '..='/').contains(n)).is_some() {}
                 it.next();
             }
         } else if c == '\r' {
@@ -8043,5 +8045,12 @@ mod strip_tests {
         );
         assert_eq!(strip("\x1b]0;title\x07ok"), "ok");
         assert_eq!(strip("\x1b[1mbold\x1b[0m"), "bold");
+    }
+
+    #[test]
+    fn charset_escapes_are_removed_whole() {
+        // what tput sgr0 prints for xterm-256color
+        assert_eq!(strip("\x1b[1mbold\x1b(B\x1b[m"), "bold");
+        assert_eq!(strip("a\x1b)0b\x1b7c"), "abc");
     }
 }
