@@ -445,7 +445,7 @@ pub(crate) fn part(
                 l.extend(decode(&arg, ea, a.t, sd, st(FG()), &gd()));
                 let line = lr(l, r, w);
                 if matches!(t.k, Tk::Read | Tk::Edit) && !t.a.is_empty() {
-                    link(v.len(), 11, arg.width().min(w.saturating_sub(12)), &t.a);
+                    link(v.len(), x0, arg.width().min(w.saturating_sub(x0 + 1)), &t.a);
                 } else if arg.len() < t.a.len() {
                     // a link that the edge cuts still opens whole
                     let to = arg.width();
@@ -889,6 +889,28 @@ mod group_tests {
             false,
         );
         assert!(v[0].ends_with("~ ") && v[0].width() == 80, "{v:?}");
+    }
+
+    #[test]
+    fn a_file_link_sits_on_the_path_after_a_long_tool_name() {
+        // Antigravity and opencode give their file tools names like `view_file` or `apply_patch`
+        let mut b = call(Tk::Read, "src/main.rs", St::Ok, &[]);
+        if let B::Tl(t) = &mut b {
+            t.nm = "view_file".into();
+        }
+        let v = shown(vec![b], false);
+        let (i, x) = v
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| Some((i, l[..l.find("src/main.rs")?].width())))
+            .expect("the path shows");
+        LK.with(|l| {
+            let l = l.borrow();
+            let on = l
+                .iter()
+                .any(|k| k.0 == i && usize::from(k.1) == x && k.3 == "src/main.rs");
+            assert!(on, "{i} {x} {l:?}");
+        });
     }
 
     #[test]
