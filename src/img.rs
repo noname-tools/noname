@@ -339,7 +339,7 @@ mod wclip {
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_BITMAP: u32 = 2;
     const CF_DIB: u32 = 8;
@@ -385,7 +385,7 @@ mod wclip {
             return None;
         }
         // SAFETY: the clipboard is open; the handle belongs to it and is only locked, read up to
-        // its NUL terminator and unlocked here, never freed.
+        // its NUL terminator but never past the end of its block, and unlocked here, never freed.
         let s = unsafe {
             let h: HANDLE = GetClipboardData(CF_UNICODETEXT);
             let p = if h.is_null() {
@@ -396,8 +396,10 @@ mod wclip {
             let s = if p.is_null() {
                 None
             } else {
+                // the program that put the text there may have left out the NUL
+                let max = GlobalSize(h) / 2;
                 let mut n = 0;
-                while *p.add(n) != 0 {
+                while n < max && *p.add(n) != 0 {
                     n += 1;
                 }
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
