@@ -4895,6 +4895,7 @@ impl App {
                             s["linesAdded"].as_u64().unwrap_or(0),
                             s["linesRemoved"].as_u64().unwrap_or(0)
                         );
+                        k.sel = k.sel.min(rows.len().saturating_sub(1));
                         k.items = rows;
                     }
                     if r["subtype"] == "error" {
@@ -6499,6 +6500,27 @@ mod queue_tests {
         assert_eq!((a.inp.as_str(), a.users().len()), ("next", 1));
         a.ev(json!({"type": "control_response", "response": {"subtype": "success", "request_id": "rwf-1", "response": {"canRewind": true}}}));
         assert!(clr(&a.en).is_some_and(|l| !l.rewinding()));
+    }
+
+    #[test]
+    fn a_shorter_diff_answer_keeps_the_pick_on_a_row() {
+        let (mut a, _c) = fake();
+        a.pk = Some(crate::Pk {
+            kind: 3,
+            title: "diff".into(),
+            ..Default::default()
+        });
+        let answer = |n: usize| {
+            let fs: Vec<Value> = (0..n)
+                .map(|i| json!({"path": format!("f{i}"), "added": 1, "removed": 0}))
+                .collect();
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": format!("dif-{n}"), "response": {"diff": {"perFileStats": fs, "stats": {}}}}})
+        };
+        a.ev(answer(5));
+        a.pk.as_mut().expect("the list is open").sel = 4;
+        a.ev(answer(2));
+        let k = a.pk.as_ref().expect("the list is open");
+        assert_eq!((k.items.len(), k.sel), (2, 1));
     }
 
     #[test]
