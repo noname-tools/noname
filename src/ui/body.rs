@@ -591,7 +591,7 @@ pub(crate) fn part(
                                     .take(2)
                                     .collect::<Vec<_>>()
                                     .join(":");
-                                link(v.len(), 12, tok.chars().count(), &tg);
+                                link(v.len(), 12, tok.width(), &tg);
                             }
                         }
                         let mut sp = vec![
@@ -910,6 +910,34 @@ mod group_tests {
                 .iter()
                 .any(|k| k.0 == i && usize::from(k.1) == x && k.3 == "src/main.rs");
             assert!(on, "{i} {x} {l:?}");
+        });
+    }
+
+    // a Windows temp path has a colon after its drive letter, where the grep line is split
+    #[cfg(unix)]
+    #[test]
+    fn a_found_file_with_wide_characters_is_a_link_over_its_whole_name() {
+        let d = crate::scratch::Scratch::new("grep-link");
+        let f = d.join("資料.rs");
+        std::fs::write(&f, "x\n").expect("scratch is writable");
+        let tok = format!("{}:3:", f.display());
+        let mut a = App::new();
+        a.bs = vec![call(Tk::Grep, "x", St::Ok, &[&format!("{tok} x")])];
+        a.open = true;
+        a.t = 10_000;
+        // wide, so a long temp path (macOS keeps it deep in /var/folders) is not cut at the edge
+        let v: Vec<String> = body(&a, 400)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let i = v
+            .iter()
+            .position(|l| l.starts_with("    |") && l.contains(&tok))
+            .expect("the hit shows");
+        LK.with(|l| {
+            let l = l.borrow();
+            let to = usize::from(l.iter().find(|k| k.0 == i).expect("a link").2);
+            assert_eq!(to, 12 + tok.width(), "{l:?}");
         });
     }
 
