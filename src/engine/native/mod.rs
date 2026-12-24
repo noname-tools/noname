@@ -341,10 +341,15 @@ fn system(skills: &[(String, String, PathBuf)], agent: Option<&Agent>) -> String
         date(now())
     );
     for f in ["AGENTS.md", "CLAUDE.md"] {
-        if let Ok(t) = std::fs::read_to_string(f) {
-            let t: String = t.chars().take(20_000).collect();
-            s.push_str(&format!("\n\n# Project rules ({f})\n\n{t}"));
-            break;
+        match std::fs::read(f) {
+            // a letter that is not UTF-8 is replaced, so it does not hide the rules
+            Ok(b) => {
+                let t: String = String::from_utf8_lossy(&b).chars().take(20_000).collect();
+                s.push_str(&format!("\n\n# Project rules ({f})\n\n{t}"));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::report(format!("{f} could not be read: {}", crate::sys::why(&e))),
         }
     }
     if !skills.is_empty() {
