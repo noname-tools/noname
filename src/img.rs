@@ -429,17 +429,20 @@ fn clip_win_in(txt: bool, dir: &Path) -> Clip {
         _ => {}
     }
     let tmp = dir.join("clip.png");
-    let p = tmp.to_string_lossy().replace('\'', "''");
-    let sc = format!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $i=[System.Windows.Forms.Clipboard]::GetImage(); if($i){{$i.Save('{p}',[System.Drawing.Imaging.ImageFormat]::Png); 'ok'}} else {{ $f=[System.Windows.Forms.Clipboard]::GetFileDropList(); if($f.Count){{$f}} {t} }}",
-        t = if txt {
+    // the path goes in through the environment: in a '…' string PowerShell also ends at ‘ ’ ‚ ‛
+    let sc = [
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $i=[System.Windows.Forms.Clipboard]::GetImage(); if($i){$i.Save($env:NONAME_CLIP,[System.Drawing.Imaging.ImageFormat]::Png); 'ok'} else { $f=[System.Windows.Forms.Clipboard]::GetFileDropList(); if($f.Count){$f} ",
+        if txt {
             "elseif([System.Windows.Forms.Clipboard]::ContainsText()){ 'text'; [System.Windows.Forms.Clipboard]::GetText() }"
         } else {
             ""
-        }
-    );
+        },
+        " }",
+    ]
+    .concat();
     let mut c = Command::new("powershell");
-    c.args(["-NoProfile", "-STA", "-Command", &sc]);
+    c.args(["-NoProfile", "-STA", "-Command", &sc])
+        .env("NONAME_CLIP", &tmp);
     crate::sys::guard(&mut c);
     if let Some(o) = out(&mut c) {
         let s = String::from_utf8_lossy(&o).trim().to_string();
