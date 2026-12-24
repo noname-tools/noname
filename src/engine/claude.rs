@@ -1599,8 +1599,9 @@ fn strip(s: &str) -> String {
                         break;
                     }
                 }
-            } else if it.peek() == Some(&']') {
-                // OSC (hyperlink, title): runs to BEL or ESC \
+            } else if matches!(it.peek(), Some(']' | 'P' | 'X' | '^' | '_')) {
+                // OSC (hyperlink, title), DCS, SOS, PM and APC (sixel and kitty images, tmux
+                // passthrough) carry a string that runs to BEL or ESC \
                 it.next();
                 while let Some(n) = it.next() {
                     if n == '\x07' {
@@ -1614,10 +1615,13 @@ fn strip(s: &str) -> String {
                     }
                 }
             } else {
+                // a charset switch such as ESC ( B has bytes between ESC and its final byte
+                while it.next_if(|n| (' '..='/').contains(n)).is_some() {}
                 it.next();
             }
         } else if c == '\r' {
-            if it.peek() != Some(&'\n') {
+            // as in a terminal, the line only goes when something comes after the \r
+            if it.peek().is_some_and(|&n| n != '\n' && n != '\r') {
                 if let Some(p) = o.rfind('\n') {
                     o.truncate(p + 1);
                 } else {
@@ -4471,6 +4475,12 @@ impl App {
     }
 
     fn bev(&mut self, e: Value) {
+        // esc may have closed the window already, the ended claude still has to be waited for
+        if e["type"] == "_eof"
+            && let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take())
+        {
+            bury(&mut c, || ());
+        }
         let Some(b) = &mut self.btw else { return };
         match e["type"].as_str().unwrap_or("") {
             "stream_event" => {
@@ -4491,9 +4501,6 @@ impl App {
                         .into();
                 }
                 b.fin = true;
-                if let Some(mut c) = cl(&mut self.en).and_then(|l| l.bch.take()) {
-                    bury(&mut c, || ());
-                }
             }
             _ => {}
         }
@@ -4889,6 +4896,7 @@ impl App {
                             s["linesAdded"].as_u64().unwrap_or(0),
                             s["linesRemoved"].as_u64().unwrap_or(0)
                         );
+                        k.sel = k.sel.min(rows.len().saturating_sub(1));
                         k.items = rows;
                     }
                     if r["subtype"] == "error" {
@@ -6400,6 +6408,17 @@ mod queue_tests {
     }
 
     #[test]
+    fn a_side_answer_closed_with_esc_still_ends_its_claude() {
+        let (mut a, _c) = fake();
+        let ch = Command::new("true").spawn().expect("true runs");
+        cl(&mut a.en).expect("claude runs").bch = Some(ch);
+        // esc closed the /btw window before that claude was done
+        a.btw = None;
+        a.bev(json!({"type": "_eof"}));
+        assert!(cl(&mut a.en).is_some_and(|l| l.bch.is_none()));
+    }
+
+    #[test]
     fn what_claude_refuses_is_said_in_the_chat_with_its_whole_reason() {
         let (mut a, _c) = fake();
         a.bs.clear();
@@ -6482,6 +6501,27 @@ mod queue_tests {
         assert_eq!((a.inp.as_str(), a.users().len()), ("next", 1));
         a.ev(json!({"type": "control_response", "response": {"subtype": "success", "request_id": "rwf-1", "response": {"canRewind": true}}}));
         assert!(clr(&a.en).is_some_and(|l| !l.rewinding()));
+    }
+
+    #[test]
+    fn a_shorter_diff_answer_keeps_the_pick_on_a_row() {
+        let (mut a, _c) = fake();
+        a.pk = Some(crate::Pk {
+            kind: 3,
+            title: "diff".into(),
+            ..Default::default()
+        });
+        let answer = |n: usize| {
+            let fs: Vec<Value> = (0..n)
+                .map(|i| json!({"path": format!("f{i}"), "added": 1, "removed": 0}))
+                .collect();
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": format!("dif-{n}"), "response": {"diff": {"perFileStats": fs, "stats": {}}}}})
+        };
+        a.ev(answer(5));
+        a.pk.as_mut().expect("the list is open").sel = 4;
+        a.ev(answer(2));
+        let k = a.pk.as_ref().expect("the list is open");
+        assert_eq!((k.items.len(), k.sel), (2, 1));
     }
 
     #[test]
@@ -8043,5 +8083,28 @@ mod strip_tests {
         );
         assert_eq!(strip("\x1b]0;title\x07ok"), "ok");
         assert_eq!(strip("\x1b[1mbold\x1b[0m"), "bold");
+    }
+
+    #[test]
+    fn strings_of_images_and_passthrough_are_removed_whole() {
+        // a sixel image (DCS), a kitty image (APC) and an OSC 52 wrapped for tmux
+        assert_eq!(strip("a\x1bPq#0;2;0;0;0#0~~\x1b\\b"), "ab");
+        assert_eq!(strip("x\x1b_Gf=24,s=1;AAAA\x1b\\y"), "xy");
+        assert_eq!(strip("1\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\2"), "12");
+        assert_eq!(strip("p\x1b^note\x1b\\q\x1bXs\x1b\\r"), "pqr");
+    }
+
+    #[test]
+    fn charset_escapes_are_removed_whole() {
+        // what tput sgr0 prints for xterm-256color
+        assert_eq!(strip("\x1b[1mbold\x1b(B\x1b[m"), "bold");
+        assert_eq!(strip("a\x1b)0b\x1b7c"), "abc");
+    }
+
+    #[test]
+    fn a_line_stays_until_text_after_a_carriage_return_replaces_it() {
+        assert_eq!(strip("Step 1\rStep 2\rStep 3\r"), "Step 3");
+        assert_eq!(strip("a\r\r\nb\r\r\n"), "a\nb\n");
+        assert_eq!(strip("50%\r100%\r\ndone\r\x1b[K"), "100%\n");
     }
 }
