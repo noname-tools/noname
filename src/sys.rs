@@ -690,44 +690,6 @@ pub fn term(id: i32) {
     kill(id)
 }
 
-/// The secret of the generic Windows credential `target` (Credential Manager, `cmdkey /generic:`).
-#[cfg(windows)]
-pub fn cred(target: &str) -> Option<String> {
-    use windows_sys::Win32::Security::Credentials::{
-        CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
-    };
-    let t: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-    // SAFETY: `t` is NUL-terminated and outlives the call; on success `p` points to a block the
-    // system owns until CredFree, and the blob is read only within its stated size.
-    let b = unsafe {
-        if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 || p.is_null() {
-            return None;
-        }
-        let c = &*p;
-        let b = if c.CredentialBlob.is_null() {
-            vec![]
-        } else {
-            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
-        };
-        CredFree(p as _);
-        b
-    };
-    let s = if b.len() % 2 == 0 && b.iter().skip(1).step_by(2).all(|&x| x == 0) {
-        let w: Vec<u16> = b
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|x| u16::from_le_bytes(*x))
-            .collect();
-        String::from_utf16_lossy(&w)
-    } else {
-        String::from_utf8_lossy(&b).into_owned()
-    };
-    let s = s.trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
 /// Ends every child adopted into noname's job object at once; false when there is no job.
 #[cfg(windows)]
 pub fn killjob() -> bool {
