@@ -13,7 +13,7 @@
 //! `Name: alias, alias` names a project with other spellings, `scan DIR/PREFIX*` adds every folder in
 //! DIR whose name starts with PREFIX (the rest of the folder name is the project), and `-name` leaves
 //! a name out (a scanned folder with a too common name). A project set with `/project` that is not
-//! known yet is added to the file.
+//! known yet is added to the file, unless the file would read it as one of these rules.
 
 use crate::sys;
 use std::path::Path;
@@ -214,12 +214,17 @@ pub(crate) fn learn(name: &str) -> (String, bool) {
 }
 
 fn learn_in(f: &Path, name: &str) -> (String, bool) {
-    let name = name.trim();
+    // one line of the file per name: a pasted line break must not start another
+    let name = &name.split_whitespace().collect::<Vec<_>>().join(" ");
     let ps = parse(&read(f));
     if let Some(e) = ps.iter().find(|e| {
         e.0.eq_ignore_ascii_case(name) || e.1.iter().any(|a| a.eq_ignore_ascii_case(name))
     }) {
         return (e.0.clone(), false);
+    }
+    // the file reads these as a skip rule, a comment, a scan rule or a name with aliases
+    if name.starts_with(['-', '#']) || name.starts_with("scan ") || name.contains(':') {
+        return (name.to_string(), false);
     }
     (name.to_string(), add(f, name))
 }
@@ -421,6 +426,21 @@ mod tests {
                     .any(|m| m.starts_with("the project was not saved: ") && m.ends_with(&f))
             })
         }));
+    }
+
+    #[test]
+    fn a_name_the_file_would_misread_is_not_written_to_it() {
+        let d = crate::scratch::Scratch::new("learn-odd");
+        let f = d.join("projects");
+        std::fs::write(&f, "foo\n").unwrap();
+        for n in ["-foo", "#42", "Re: Zero", "scan ~/x"] {
+            assert_eq!(learn_in(&f, n), (n.into(), false), "{n}");
+        }
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\n");
+        assert_eq!(parse("foo\n").len(), 1);
+        // a pasted line break must not start a line of its own
+        assert_eq!(learn_in(&f, "a\nscan /"), ("a scan /".into(), true));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\na scan /\n");
     }
 
     #[test]

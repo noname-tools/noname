@@ -1423,7 +1423,7 @@ impl App {
     }
 
     /// `/project`: shows the project, `/project NAME` sets it (a new name is added to the
-    /// known projects), `/project off` clears it.
+    /// known projects, unless the projects file would read it as a rule), `/project off` clears it.
     fn projcmd(&mut self, a: &str) {
         if a.is_empty() {
             let ps: Vec<String> = proj::list().into_iter().map(|e| e.0).collect();
