@@ -884,19 +884,6 @@ pub(crate) fn profiles() -> Vec<String> {
 }
 
 static KIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-static TOK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-fn tsvc() -> String {
-    std::env::var("NONAME_WORK_TOKEN").unwrap_or_else(|_| "noname-work".into())
-}
-
-/// Plugin command that `/switch` stands in for (`NONAME_SWITCH_CMD`): hidden from the menu, and
-/// `/switch` is only offered while that plugin is loaded. Unset: offered whenever a work token exists.
-fn swcmd() -> Option<String> {
-    std::env::var("NONAME_SWITCH_CMD")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-}
 
 /// Drops the variables in the comma separated list `names` from the environment of `c`.
 fn strip_env(c: &mut Command, names: &str) {
@@ -905,92 +892,16 @@ fn strip_env(c: &mut Command, names: &str) {
     }
 }
 
-/// Whether the keyring has a work token, so the work account can be switched to.
-static WORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether [`look_for_work`] still waits for the keyring.
-static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Looks for the work token in the background: a locked keyring answers only once the user
-/// unlocks it. One look at a time.
-fn look_for_work() {
-    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    if ASKING.swap(true, AcqRel) {
-        return;
-    }
-    thread::spawn(|| {
-        WORK.store(work_token().is_some(), Relaxed);
-        ASKING.store(false, Release);
-    });
-}
-
-/// Waits until `asking` ends, at most `max`.
-fn wait_for(asking: &std::sync::atomic::AtomicBool, max: std::time::Duration) {
-    let t0 = Instant::now();
-    while asking.load(std::sync::atomic::Ordering::Acquire) && t0.elapsed() < max {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-fn work_token() -> Option<String> {
-    let s = tsvc();
-    #[cfg(windows)]
-    let t = crate::sys::cred(&s);
-    #[cfg(not(windows))]
-    let t = keyring(&s);
-    t
-}
-
-#[cfg(not(windows))]
-fn keyring(s: &str) -> Option<String> {
-    let o = if cfg!(target_os = "macos") {
-        Command::new("security")
-            .args(["find-generic-password", "-s", s, "-w"])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?
-    } else {
-        Command::new("secret-tool")
-            .args(["lookup", "service", s])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?
-    };
-    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    if o.status.success() && !t.is_empty() {
-        Some(t)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn tokenv_pub(c: &mut Command) {
     tokenv(c)
 }
 
 /// Prepares the environment every `claude` starts with: without the variables in `NONAME_STRIP_ENV`,
-/// with the active profile's folder and the active account's token.
+/// with the active profile's folder.
 fn tokenv(c: &mut Command) {
     strip_env(c, &std::env::var("NONAME_STRIP_ENV").unwrap_or_default());
     if let Some(n) = profile() {
         c.env("CLAUDE_CONFIG_DIR", profdir(&n));
-    }
-    let tok = TOK.lock().ok().and_then(|t| t.clone());
-    // whether a token from outside may stay is up to the keyring. The first claude asks right after noname
-    // did, and would run on another account than the ones after it
-    if tok.is_none() && std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some() {
-        wait_for(&ASKING, std::time::Duration::from_secs(1));
-    }
-    account(c, tok, WORK.load(std::sync::atomic::Ordering::Relaxed));
-}
-
-/// Signs `c` in with `tok`. Without one a token from outside stays, except when `/switch` can go to a `work`
-/// account: then it may be the token of that one.
-fn account(c: &mut Command, tok: Option<String>, work: bool) {
-    if let Some(t) = tok {
-        c.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-    } else if work {
-        c.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
     }
 }
 
@@ -2883,8 +2794,6 @@ impl App {
         a.mname = "…".into();
         a.effs = String::new();
         a.cwd = rel(&std::env::current_dir()?.to_string_lossy());
-        look_for_work();
-        a.work = TOK.lock().ok().is_some_and(|t| t.is_some());
         a.bgw = std::fs::read_to_string(crate::bgfile())
             // lint-allow(swallowed-error): no background file simply means no background is set
             .ok()
@@ -3110,21 +3019,7 @@ impl App {
                 ),
             ));
         }
-        if self.swok() {
-            let pc = swcmd();
-            v.retain(|x| Some(&x.0) != pc.as_ref());
-            v.push((
-                "switch".into(),
-                "switch between personal and work account".into(),
-            ));
-        }
         v
-    }
-
-    fn swok(&self) -> bool {
-        WORK.load(std::sync::atomic::Ordering::Relaxed)
-            && swcmd()
-                .is_none_or(|p| clr(&self.en).is_some_and(|l| l.cmds.iter().any(|c| c.0 == p)))
     }
 
     /// Whether messages go to a Claude Code session with Code Mode on.
@@ -3292,8 +3187,6 @@ impl App {
             }
             "quit" | "exit" => self.leave(),
             "profile" => self.lprofile(arg),
-            "switch" if self.swok() => self.lswitch(),
-            x if self.swok() && swcmd().as_deref() == Some(x) => self.lswitch(),
             "resume" | "continue" if arg.is_empty() => {
                 let cwd = std::env::current_dir()
                     .map(|d| d.to_string_lossy().to_string())
@@ -3550,67 +3443,6 @@ impl App {
             a: String::new(),
             full: String::new(),
             fin: false,
-        });
-    }
-
-    /// Switches between the personal and the work account, whose token the keyring gives in the background.
-    pub(crate) fn lswitch(&mut self) {
-        if self.busy {
-            // the restart would cut the running turn off
-            self.toast("a turn is running, /switch again when it is done");
-        } else if self.work {
-            self.account(None);
-        } else if self.wtq.is_none() {
-            self.wtq = Some(crate::job(work_token));
-            self.toast("asking the keyring...");
-        }
-    }
-
-    /// Finishes a switch to the work account once the keyring has answered.
-    pub(crate) fn swpoll(&mut self) {
-        let Some(r) = &self.wtq else { return };
-        let got = match r.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Ok(t) => t,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-        };
-        self.wtq = None;
-        match got {
-            None => self.fail(format!(
-                "the work account was not switched on: the keyring holds no token  ·  store one as {}",
-                tsvc()
-            )),
-            // a restart would cut off the message sent in the meantime
-            // another engine was picked in the meantime
-            Some(_) if !self.claude() => {}
-            Some(_) if self.busy => self.toast("a turn is running, /switch again when it is done"),
-            Some(t) => self.account(Some(t)),
-        }
-    }
-
-    /// Restarts Claude with the work account's token `tok`, or with the personal account.
-    fn account(&mut self, tok: Option<String>) {
-        let to_work = tok.is_some();
-        if let Ok(mut t) = TOK.lock() {
-            *t = tok;
-        }
-        // Code Mode runs a claude of its own, which the next message starts again
-        #[cfg(unix)]
-        if let Some(l) = cl(&mut self.en) {
-            l.cs = None;
-        }
-        if let Err(e) = self.respawn() {
-            self.fail(format!(
-                "claude did not start: {}  ·  check that `claude` runs in a terminal",
-                crate::sys::why(&e)
-            ));
-            return;
-        }
-        self.work = to_work;
-        self.toast(if to_work {
-            "account  work"
-        } else {
-            "account  personal"
         });
     }
 
@@ -5858,36 +5690,6 @@ mod arg_tests {
     }
 
     #[test]
-    fn a_login_token_from_outside_stays_without_a_work_account() {
-        let to = |tok: Option<&str>, work| {
-            let mut c = Command::new("claude");
-            account(&mut c, tok.map(str::to_string), work);
-            let v: Vec<_> = c.get_envs().map(|e| e.1.map(|v| v.to_owned())).collect();
-            v
-        };
-        assert_eq!(to(None, false), []);
-        assert_eq!(to(None, true), [None]);
-        assert_eq!(to(Some("t"), true), [Some("t".into())]);
-    }
-
-    #[test]
-    fn a_locked_keyring_holds_up_claude_for_a_moment_only() {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::Release};
-        let asking = AtomicBool::new(true);
-        wait_for(&asking, std::time::Duration::from_millis(20));
-        assert!(asking.load(Relaxed), "it did not wait for the answer");
-        let t0 = Instant::now();
-        thread::scope(|s| {
-            s.spawn(|| {
-                thread::sleep(std::time::Duration::from_millis(20));
-                asking.store(false, Release);
-            });
-            wait_for(&asking, std::time::Duration::from_secs(60));
-        });
-        assert!(t0.elapsed().as_secs() < 50);
-    }
-
-    #[test]
     fn every_claude_folder_has_its_own_count() {
         let own = "/home/u/.claude";
         assert_eq!(kept_name(own, own), "stats-counted.json");
@@ -6581,16 +6383,6 @@ mod queue_tests {
     }
 
     #[test]
-    fn a_late_keyring_answer_leaves_another_engine_alone() {
-        let mut a = App::with_engine(crate::engine::by_name("codex", vec![]).unwrap()).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        a.wtq = Some(rx);
-        tx.send(Some("t".to_string())).unwrap();
-        a.swpoll();
-        assert!(a.wtq.is_none() && !a.work && a.is_engine());
-    }
-
-    #[test]
     fn the_model_picker_starts_on_the_running_model() {
         let (mut a, _c) = fake();
         let any = |v: &str, d: &str| (v.to_string(), d.to_string(), String::new(), vec![]);
@@ -6629,18 +6421,6 @@ mod queue_tests {
         assert!(
             matches!(a.bs.last(), Some(B::Sys(t)) if t.starts_with("could not resume session\u{e9},"))
         );
-    }
-
-    #[test]
-    fn an_account_switch_spares_the_running_turn() {
-        let (mut a, _c) = fake();
-        cl(&mut a.en).unwrap().sid = "0123abcd".into();
-        for work in [true, false] {
-            a.work = work;
-            a.busy = true;
-            a.lswitch();
-            assert!(a.busy && a.work == work && a.wtq.is_none());
-        }
     }
 
     #[test]
@@ -6708,26 +6488,6 @@ mod queue_tests {
         assert_eq!(
             evs[1]["stderr"],
             "line 4\nline 5\nline 6\nline 7\nline 8\nline 9"
-        );
-    }
-
-    #[test]
-    fn a_switch_waits_for_the_keyring_and_spares_a_new_turn() {
-        let mut a = App::new();
-        let (tx, rx) = std::sync::mpsc::channel();
-        a.wtq = Some(rx);
-        a.swpoll();
-        assert!(a.wtq.is_some());
-        a.busy = true;
-        tx.send(Some("t".to_string())).unwrap();
-        a.swpoll();
-        assert!(a.wtq.is_none() && !a.work && a.busy);
-        let (tx, rx) = std::sync::mpsc::channel();
-        a.wtq = Some(rx);
-        tx.send(None).unwrap();
-        a.swpoll();
-        assert!(
-            matches!(a.bs.last(), Some(B::Err(m)) if m.starts_with("the work account was not switched on: "))
         );
     }
 

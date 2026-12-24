@@ -177,12 +177,9 @@ fn effort(a: &App) -> Span<'static> {
     Span::styled(a.effs.clone(), st(FA()))
 }
 
-/// The model name with the active account, profile and code mode before it.
+/// The model name with the active profile and code mode before it.
 fn model(a: &App) -> Vec<Span<'static>> {
     let mut v = vec![];
-    if a.work {
-        v.push(Span::styled("work  ", st(PK()).bold()));
-    }
     if let Some(p) = a.prof() {
         v.push(Span::styled(format!("{p}  "), st(L2()).bold()));
     }

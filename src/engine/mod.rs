@@ -746,7 +746,6 @@ impl App {
             self.d7 = -1.0;
         }
         self.lgone("stopped: switched to another engine");
-        self.wtq = None;
         self.effs = String::new();
         self.en = Some(e);
         self.keys.clear();

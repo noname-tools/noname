@@ -1,6 +1,6 @@
 [package]
 name = "noname"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/noname-tools/noname"
@@ -36,7 +36,7 @@ libc = "0.2"
 signal-hook = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_Security", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_Security", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [profile.release]
 opt-level = 3

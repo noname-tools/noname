@@ -798,10 +798,6 @@ pub struct App {
     keys: engine::Keys,
     /// Name of the active animated background, if any.
     pub bgw: Option<&'static str>,
-    /// Whether the work account (token from the keyring) is in use.
-    pub work: bool,
-    /// `/switch` waiting for the work token from the keyring.
-    wtq: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// Rewind picker: selected user message and the chosen option (0 code and conversation, 1 conversation, 2 code), if open.
     pub rw: Option<(usize, Option<usize>)>,
     /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
@@ -1208,8 +1204,6 @@ impl App {
             en: None,
             keys: engine::Keys::new(),
             bgw: None,
-            work: false,
-            wtq: None,
             rw: None,
             sug: None,
             ms: 0,
@@ -1324,7 +1318,7 @@ impl App {
         keep!(
             t, inp, cur, und, red, uk, hist, pst, imgs, imq, iq, clq, clip
         );
-        keep!(open, stodo, code, cv, bgw, ph, wtq, swr, own, upr, ups, upf);
+        keep!(open, stodo, code, cv, bgw, ph, swr, own, upr, ups, upf);
         keep!(frr, frv, frat, clr, clv, clat);
         #[cfg(feature = "voice")]
         keep!(vrec, vjob);
@@ -1521,7 +1515,6 @@ impl App {
         self.rwpoll();
         self.impoll();
         self.oppoll();
-        self.swpoll();
         if let Some(r) = &self.swr
             && let Ok(m) = r.try_recv()
         {
