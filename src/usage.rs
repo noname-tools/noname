@@ -1249,7 +1249,7 @@ pub(crate) fn stats_lines(
             ),
         ));
         // Brave New World is about 83,000 tokens
-        let io = sum("inputTokens") + sum("outputTokens");
+        let io = sum("inputTokens").saturating_add(sum("outputTokens"));
         if io >= 2 * 83_000 {
             v.push((' ', String::new()));
             v.push((
@@ -1464,6 +1464,13 @@ mod tests {
                 .any(|x| x.contains("~922x the tokens in Brave New World")),
             "{t:?}"
         );
+    }
+
+    #[test]
+    fn stats_survive_counters_at_the_limit() {
+        let st = json!({"modelUsage": {"m": {"inputTokens": u64::MAX, "outputTokens": 1}}});
+        let t = stats_lines(&st, 20_000, |m| m.into(), 0, 0);
+        assert!(t.iter().any(|x| x.1.contains("Brave New World")), "{t:?}");
     }
 
     #[test]
