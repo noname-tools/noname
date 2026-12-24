@@ -1619,7 +1619,8 @@ fn strip(s: &str) -> String {
                 it.next();
             }
         } else if c == '\r' {
-            if it.peek() != Some(&'\n') {
+            // as in a terminal, the line only goes when something comes after the \r
+            if it.peek().is_some_and(|&n| n != '\n' && n != '\r') {
                 if let Some(p) = o.rfind('\n') {
                     o.truncate(p + 1);
                 } else {
@@ -8052,5 +8053,12 @@ mod strip_tests {
         // what tput sgr0 prints for xterm-256color
         assert_eq!(strip("\x1b[1mbold\x1b(B\x1b[m"), "bold");
         assert_eq!(strip("a\x1b)0b\x1b7c"), "abc");
+    }
+
+    #[test]
+    fn a_line_stays_until_text_after_a_carriage_return_replaces_it() {
+        assert_eq!(strip("Step 1\rStep 2\rStep 3\r"), "Step 3");
+        assert_eq!(strip("a\r\r\nb\r\r\n"), "a\nb\n");
+        assert_eq!(strip("50%\r100%\r\ndone\r\x1b[K"), "100%\n");
     }
 }
