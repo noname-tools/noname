@@ -166,14 +166,17 @@ pub(crate) fn pbar(done: usize, tot: usize, bw: usize, t: u64) -> Vec<Span<'stat
     ]
 }
 
-/// 950, 14.3k, 1.2m
+/// 950, 14.3k, 1.2m, 1.0b
 pub(crate) fn ntok(n: u64) -> String {
+    // each unit ends where rounding would show 1000 of it
     if n < 1000 {
         n.to_string()
-    } else if n < 1_000_000 {
-        format!("{:.1}k", n as f32 / 1e3)
+    } else if n < 999_950 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else if n < 999_950_000 {
+        format!("{:.1}m", n as f64 / 1e6)
     } else {
-        format!("{:.1}m", n as f32 / 1e6)
+        format!("{:.1}b", n as f64 / 1e9)
     }
 }
 
@@ -184,5 +187,19 @@ pub(crate) fn dur(s: f32) -> String {
         format!("{}m {:02}s", s as u64 / 60, s as u64 % 60)
     } else {
         format!("{}h {:02}m", s as u64 / 3600, s as u64 % 3600 / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_never_shows_a_thousand_of_a_unit() {
+        assert_eq!(ntok(950), "950");
+        assert_eq!(ntok(999_949), "999.9k");
+        assert_eq!(ntok(999_950), "1.0m");
+        assert_eq!(ntok(999_949_990), "999.9m");
+        assert_eq!(ntok(999_950_000), "1.0b");
     }
 }
