@@ -231,18 +231,19 @@ fn load(p: &str) -> Result<String, Out> {
     if !m.is_file() {
         return Err(Out::err(format!("{p} is not a regular file")));
     }
-    let mut t = String::new();
+    let mut b = Vec::new();
     // files in /proc report a length of 0, so the read itself is limited too
     std::fs::File::open(p)
-        .and_then(|f| f.take(MAXFILE + 1).read_to_string(&mut t))
+        .and_then(|f| f.take(MAXFILE + 1).read_to_end(&mut b))
         .map_err(bad)?;
-    if t.len() as u64 > MAXFILE {
+    // the size is checked first: the cut can fall in the middle of a letter
+    if b.len() as u64 > MAXFILE {
         return Err(Out::err(format!(
             "{p} is larger than {} MB, use grep or bash for a part of it",
             MAXFILE >> 20
         )));
     }
-    Ok(t)
+    String::from_utf8(b).map_err(|e| bad(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
 fn read(a: &Value) -> Out {
@@ -913,6 +914,19 @@ mod tests {
         let s = search("let x", &f, "");
         assert!(s.ends_with("a.rs:2:let x = 1;\n"), "{s}");
         assert!(search("let x", d.path(), "").contains(":2:let x"));
+    }
+
+    #[test]
+    fn a_big_file_is_too_big_even_when_the_cut_splits_a_letter() {
+        use std::io::{Seek, Write};
+        let d = crate::scratch::Scratch::new("bigutf8");
+        let f = d.join("big.txt");
+        let mut h = std::fs::File::create(&f).unwrap();
+        // the zeros before it are a hole in the file, which takes no disk space where holes exist
+        h.seek(std::io::SeekFrom::Start(MAXFILE)).unwrap();
+        h.write_all("é".as_bytes()).unwrap();
+        let o = read(&json!({"path": f.to_string_lossy()}));
+        assert!(o.text.contains("larger than"), "{}", o.text);
     }
 
     #[test]
