@@ -11,7 +11,8 @@ pub(super) fn wrapped(a: &App, iw: usize) -> Wrapped {
     match &a.fs {
         Some((q, _)) => (
             vec![q.clone()],
-            (unicode_width::UnicodeWidthStr::width(q.as_str()), 0),
+            // the bar cuts a longer search at its edge, the cursor stays there too
+            (unicode_width::UnicodeWidthStr::width(q.as_str()).min(iw), 0),
         ),
         None => inwrap(&a.inp, a.cur, iw),
     }
@@ -181,4 +182,32 @@ fn find_bar(a: &App, q: &str, w: usize) -> Line<'static> {
         vec![Span::styled(r, st(FA()))],
         w,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn a_search_wider_than_the_bar_keeps_the_cursor_in_the_window() {
+        // 65533 columns also take the cursor past the largest column a terminal has
+        for n in [100, 65_533] {
+            let mut a = App::new();
+            a.fs = Some(("x".repeat(n), (0, 0)));
+            let mut v = V1 {
+                db: [0.0; 3],
+                lt: 0,
+                sf: 0.0,
+                bg: None,
+                sh: Sheet::default(),
+            };
+            let mut t =
+                Terminal::new(TestBackend::new(80, 24)).expect("the test backend cannot fail");
+            t.draw(|f| v.draw(f, &a))
+                .expect("the test backend cannot fail");
+            let (x, _) = a.cp.get().expect("the cursor shows");
+            assert!(x < 80, "{n}: {x}");
+        }
+    }
 }
