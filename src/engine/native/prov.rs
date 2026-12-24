@@ -153,8 +153,9 @@ pub(crate) fn get(name: &str) -> Option<Prov> {
         return Some(parse(name, &src, None));
     }
     for d in [crate::engine::reg::dir(), dir()] {
-        if let Ok(src) = std::fs::read_to_string(std::path::Path::new(&d).join(name)) {
-            return Some(parse(name, &src, builtin(name)));
+        // a letter that is not UTF-8 is replaced: the built-in provider must not take the file's place
+        if let Ok(b) = std::fs::read(std::path::Path::new(&d).join(name)) {
+            return Some(parse(name, &String::from_utf8_lossy(&b), builtin(name)));
         }
     }
     builtin(name)
@@ -178,9 +179,10 @@ pub(crate) fn names_in(engines: &str, old: &str) -> Vec<String> {
             .collect()
     };
     let api = |(n, p): &(String, std::path::PathBuf)| {
-        std::fs::read_to_string(p).is_ok_and(|src| {
+        // read like `get` reads it, a letter that is not UTF-8 replaced
+        std::fs::read(p).is_ok_and(|b| {
             matches!(
-                crate::engine::reg::parse(n, &src),
+                crate::engine::reg::parse(n, &String::from_utf8_lossy(&b)),
                 Some(crate::engine::reg::Kind::Api(_))
             )
         })
@@ -292,7 +294,15 @@ pub(crate) fn key(p: &Prov) -> Result<String, String> {
     } else {
         k.to_string()
     };
-    let got = got.trim().to_string();
+    // the key is the first line: `pass show` and key files may put notes under it, and a line
+    // break inside a header would break the request
+    let got = got
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     if got.is_empty() && !k.is_empty() {
         return Err(format!("{}: the API key is empty", p.name));
     }
@@ -369,6 +379,16 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_file_with_a_letter_that_is_not_utf8_is_a_provider_too() {
+        let d = crate::scratch::Scratch::new("provlatin");
+        let e = d.join("engines");
+        std::fs::create_dir_all(&e).unwrap();
+        std::fs::write(e.join("corp"), b"# caf\xe9\nurl = https://x.test/v1").unwrap();
+        let v = names_in(&e.to_string_lossy(), &d.join("none").to_string_lossy());
+        assert!(v.iter().any(|n| n == "corp"), "{v:?}");
+    }
+
+    #[test]
     fn model_ids_keep_their_slashes() {
         let (p, m) = split("openrouter/anthropic/claude-x");
         assert_eq!(
@@ -380,6 +400,18 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_file_with_a_letter_that_is_not_utf8_still_counts() {
+        // a dot file, so no list of engines takes it up while the other tests run
+        let d = crate::engine::reg::dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let f = std::path::Path::new(&d).join(".latin1");
+        std::fs::write(&f, b"# caf\xe9\nurl = http://127.0.0.1:9/v1\n").unwrap();
+        let p = get(".latin1");
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(p.map(|p| p.url).as_deref(), Some("http://127.0.0.1:9/v1"));
+    }
+
+    #[test]
     fn keys_come_from_their_source() {
         let mut p = builtin("ollama").unwrap();
         assert_eq!(key(&p).unwrap(), "");
@@ -387,6 +419,17 @@ mod tests {
         assert!(key(&p).unwrap_err().contains("NONAME_TEST_SURELY_UNSET"));
         p.key = "literal".into();
         assert_eq!(key(&p).unwrap(), "literal");
+    }
+
+    #[test]
+    fn only_the_first_line_of_a_key_file_is_the_key() {
+        // as `pass show` prints it: the secret first, then notes that are not part of it
+        let d = crate::scratch::Scratch::new("keylines");
+        let f = d.join("key");
+        std::fs::write(&f, "\n  sk-1  \nlogin: me\nurl: x\n").unwrap();
+        let mut p = builtin("ollama").unwrap();
+        p.key = format!("file:{}", f.display());
+        assert_eq!(key(&p).unwrap(), "sk-1");
     }
 
     #[cfg(unix)]

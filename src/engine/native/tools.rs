@@ -231,18 +231,19 @@ fn load(p: &str) -> Result<String, Out> {
     if !m.is_file() {
         return Err(Out::err(format!("{p} is not a regular file")));
     }
-    let mut t = String::new();
+    let mut b = Vec::new();
     // files in /proc report a length of 0, so the read itself is limited too
     std::fs::File::open(p)
-        .and_then(|f| f.take(MAXFILE + 1).read_to_string(&mut t))
+        .and_then(|f| f.take(MAXFILE + 1).read_to_end(&mut b))
         .map_err(bad)?;
-    if t.len() as u64 > MAXFILE {
+    // the size is checked first: the cut can fall in the middle of a letter
+    if b.len() as u64 > MAXFILE {
         return Err(Out::err(format!(
             "{p} is larger than {} MB, use grep or bash for a part of it",
             MAXFILE >> 20
         )));
     }
-    Ok(t)
+    String::from_utf8(b).map_err(|e| bad(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
 fn read(a: &Value) -> Out {
@@ -424,13 +425,15 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
         out.push_str(&er);
     }
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-    let (ok, sum, note) = match st.and_then(|s| s.code()) {
-        Some(0) => (
+    let (ok, sum, note) = match st.map(|s| (s, s.code())) {
+        Some((_, Some(0))) => (
             true,
             ls.last().map(|l| one(l, 48)).unwrap_or_else(|| "ok".into()),
             String::new(),
         ),
-        Some(c) => (false, format!("exit {c}"), format!("\n[exit code {c}]")),
+        Some((_, Some(c))) => (false, format!("exit {c}"), format!("\n[exit code {c}]")),
+        // ended by a signal: a crash, or a kill from outside
+        Some((s, None)) => (false, s.to_string(), format!("\n[{s}]")),
         None if stopped => (
             false,
             "interrupted".into(),
@@ -615,7 +618,12 @@ fn search(pat: &str, path: &Path, g: &str) -> String {
         if !g.is_empty() && !gmatch(g, &base(&r)) && !gmatch(g, &r) {
             continue;
         }
-        if let Ok(t) = std::fs::read_to_string(&f) {
+        if let Ok(b) = std::fs::read(&f) {
+            // a zero byte marks a binary file, as for ripgrep; text in another encoding counts
+            if b.contains(&0) {
+                continue;
+            }
+            let t = String::from_utf8_lossy(&b);
             for (i, l) in t.lines().enumerate().filter(|(_, l)| l.contains(pat)) {
                 s.push_str(&format!("{r}:{}:{}\n", i + 1, one(l, 300)));
             }
@@ -868,6 +876,14 @@ mod tests {
         assert_eq!(o.sum, "interrupted");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_command_ended_by_a_signal_is_not_a_timeout() {
+        let o = bash(&json!({"command": "kill -9 $$"}), &AtomicBool::new(false));
+        assert!(!o.ok && o.sum.starts_with("signal: 9"), "{}", o.sum);
+        assert!(o.text.contains("[signal: 9"), "{}", o.text);
+    }
+
     #[test]
     fn command_output_survives_bad_utf8_and_is_capped_while_read() {
         let kept = |b: &[u8], max| {
@@ -898,6 +914,29 @@ mod tests {
         let s = search("let x", &f, "");
         assert!(s.ends_with("a.rs:2:let x = 1;\n"), "{s}");
         assert!(search("let x", d.path(), "").contains(":2:let x"));
+    }
+
+    #[test]
+    fn a_big_file_is_too_big_even_when_the_cut_splits_a_letter() {
+        use std::io::{Seek, Write};
+        let d = crate::scratch::Scratch::new("bigutf8");
+        let f = d.join("big.txt");
+        let mut h = std::fs::File::create(&f).unwrap();
+        // the zeros before it are a hole in the file, which takes no disk space where holes exist
+        h.seek(std::io::SeekFrom::Start(MAXFILE)).unwrap();
+        h.write_all("é".as_bytes()).unwrap();
+        let o = read(&json!({"path": f.to_string_lossy()}));
+        assert!(o.text.contains("larger than"), "{}", o.text);
+    }
+
+    #[test]
+    fn the_search_without_ripgrep_reads_text_in_another_encoding() {
+        let d = crate::scratch::Scratch::new("grepenc");
+        std::fs::write(d.join("a.txt"), b"caf\xe9 x = 1\n").unwrap();
+        std::fs::write(d.join("b.bin"), b"\0x = 1\xff\n").unwrap();
+        let s = search("x = 1", d.path(), "");
+        assert!(s.contains("a.txt:1:caf\u{fffd} x = 1"), "{s}");
+        assert!(!s.contains("b.bin"), "{s}");
     }
 
     #[test]

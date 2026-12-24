@@ -109,8 +109,9 @@ fn files(d: &str) -> Vec<(String, String)> {
         if n.starts_with('.') {
             continue;
         }
-        match std::fs::read_to_string(e.path()) {
-            Ok(src) => v.push((n, src)),
+        // a letter that is not UTF-8 is replaced, as the native engine reads the file
+        match std::fs::read(e.path()) {
+            Ok(b) => v.push((n, String::from_utf8_lossy(&b).into_owned())),
             // lint-allow(swallowed-error): an unreadable engine file is left out, like a missing one
             Err(_) => continue,
         }
@@ -126,7 +127,10 @@ pub(crate) fn get(name: &str) -> Option<Eng> {
 
 /// Like [`get`], from the folders `engines` and `old`, the older one that only holds APIs.
 fn get_in(engines: &str, old: &str, name: &str) -> Option<Eng> {
-    let text = |d: &str| std::fs::read_to_string(std::path::Path::new(d).join(name));
+    let text = |d: &str| {
+        std::fs::read(std::path::Path::new(d).join(name))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
     let kind = match (text(engines), text(old)) {
         (Ok(src), _) => parse(name, &src)?,
         (_, Ok(src)) => api_of(name, Some(&src)).or_else(|| builtin(name))?,
@@ -193,8 +197,10 @@ fn all_in(engines: &str, old: &str) -> Vec<Eng> {
 
 /// The command line an ACP agent of that name starts with, the user's file winning.
 pub(crate) fn acp_cmd(name: &str) -> Option<String> {
-    if let Ok(src) = std::fs::read_to_string(std::path::Path::new(&dir()).join(name))
-        && let Some(c) = prov::kv(&src).get("acp").filter(|c| !c.is_empty())
+    if let Ok(b) = std::fs::read(std::path::Path::new(&dir()).join(name))
+        && let Some(c) = prov::kv(&String::from_utf8_lossy(&b))
+            .get("acp")
+            .filter(|c| !c.is_empty())
     {
         return Some(c.clone());
     }
@@ -220,8 +226,10 @@ pub(crate) fn with_model(src: Option<&str>, mut args: Vec<String>) -> Vec<String
 
 /// The text of the engine file `name`, if there is one.
 pub(crate) fn file_text(name: &str) -> Option<String> {
-    // lint-allow(swallowed-error): an unreadable engine file counts as no file, like a missing one
-    std::fs::read_to_string(std::path::Path::new(&dir()).join(name)).ok()
+    std::fs::read(std::path::Path::new(&dir()).join(name))
+        // lint-allow(swallowed-error): an unreadable engine file counts as no file, like a missing one
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// Whether the engine can run here: its CLI is installed, or its API has a URL and a key.
@@ -401,6 +409,23 @@ mod tests {
             get_in(&new, &old, "codex").unwrap().kind,
             Kind::Cli(_)
         ));
+    }
+
+    #[test]
+    fn an_engine_file_with_a_letter_that_is_not_utf8_is_listed_and_found() {
+        let s = crate::scratch::Scratch::new("reg-latin1");
+        std::fs::create_dir_all(s.join("new")).unwrap();
+        std::fs::write(
+            s.join("new/corp"),
+            b"# caf\xe9\nurl = https://corp.test/v1\n",
+        )
+        .unwrap();
+        let d = |n: &str| s.join(n).to_string_lossy().into_owned();
+        let (new, old) = (d("new"), d("old"));
+        assert!(all_in(&new, &old).iter().any(|e| e.name == "corp"));
+        assert!(
+            matches!(get_in(&new, &old, "corp").map(|e| e.kind), Some(Kind::Api(p)) if p.url.contains("corp.test"))
+        );
     }
 
     #[test]

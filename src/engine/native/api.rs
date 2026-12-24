@@ -286,11 +286,15 @@ impl Step {
             .as_str()
             .or(d["reasoning"].as_str())
             .filter(|s| !s.is_empty());
+        let text = d["content"].as_str().filter(|s| !s.is_empty());
         if let Some(t) = th {
             self.think.push_str(t);
-            return Some(Piece::Think(t.into()));
+            // the end of the thinking and the start of the answer can come in one delta
+            if text.is_none() {
+                return Some(Piece::Think(t.into()));
+            }
         }
-        let t = d["content"].as_str().filter(|s| !s.is_empty())?;
+        let t = text?;
         self.text.push_str(t);
         Some(Piece::Text(t.into()))
     }
@@ -418,6 +422,14 @@ mod tests {
             s.message()["tool_calls"][0]["function"]["arguments"],
             r#"{"path":"a"}"#
         );
+    }
+
+    #[test]
+    fn a_delta_with_thinking_and_text_keeps_the_text() {
+        let mut s = Step::default();
+        let l = r#"data: {"choices":[{"delta":{"reasoning_content":"hm","content":"Hi"}}]}"#;
+        assert_eq!(s.line(Api::Openai, l), Some(Piece::Text("Hi".into())));
+        assert_eq!((s.think.as_str(), s.text.as_str()), ("hm", "Hi"));
     }
 
     #[test]
