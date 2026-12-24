@@ -152,13 +152,15 @@ pub(crate) fn stream(
 /// Returns why the request failed, an error status included.
 pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, String> {
     let mut ch = spawn(config(url, headers, None))?;
-    let mut s = String::new();
+    let mut raw = Vec::new();
     if let Some(o) = ch.stdout.as_mut() {
-        o.read_to_string(&mut s)
+        o.read_to_end(&mut raw)
             // lint-allow(flattened-error): the message is shown in the chat, which takes text
             .map_err(|e| format!("curl output: {e}"))?;
     }
     finish(&mut ch)?;
+    // an error page in another encoding still says what went wrong
+    let s = String::from_utf8_lossy(&raw);
     let (b, status) = split_status(&s);
     if status >= 400 {
         return Err(format!("HTTP {status}: {}", super::api::failure(b)));
@@ -252,5 +254,24 @@ mod tests {
         let got = got.recv_timeout(std::time::Duration::from_secs(60));
         let sent: Value = serde_json::from_str(&got.unwrap()).unwrap();
         assert!(sent == body);
+    }
+
+    #[test]
+    fn an_error_page_that_is_not_utf8_still_says_what_went_wrong() {
+        use std::io::BufRead;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut s = std::io::BufReader::new(l.accept().unwrap().0);
+            let mut line = String::new();
+            // up to the blank line after the request's headers
+            while s.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            let a = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nnicht f\xfcr dich";
+            s.get_mut().write_all(a).unwrap();
+        });
+        let r = get(&format!("http://127.0.0.1:{port}/v1/models"), &[]);
+        assert_eq!(r, Err("HTTP 403: nicht f\u{fffd}r dich".into()));
     }
 }
