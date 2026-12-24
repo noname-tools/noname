@@ -234,9 +234,12 @@ impl Code {
         }
     }
 
-    /// The user went back to the chat, so nothing they asked for here may move them any more.
+    /// The user went back to the chat, so nothing they asked for here may move them or paste
+    /// any more.
     pub fn leave(&mut self) {
         self.asked = None;
+        // a paste on the way back would come before the reload of a file changed meanwhile
+        self.crx = None;
     }
 
     /// Opens the file at `p` in a tab, or switches to its tab when it is already open. Returns
@@ -1029,7 +1032,7 @@ impl Code {
         let Some(to) = self.spot() else { return };
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            // a failed send means the editor is gone: nothing is left to paste into
+            // a failed send means the paste was dropped: the editor is gone or was left
             let _ = tx.send(f());
         });
         let now = rx.recv_timeout(Duration::from_millis(150));
@@ -3212,6 +3215,34 @@ mod tests {
         slow_paste(&mut c, |c| c.focus = Focus::Tree);
         assert_eq!(c.tabs[0].l, ["ab"]);
         assert!(late(&c));
+    }
+
+    #[test]
+    fn going_back_to_the_chat_drops_a_slow_paste() {
+        // every way back: ctrl+e, ctrl+q, ctrl+l (send) and esc in the file tree
+        for (k, m) in [
+            (K::Char('e'), M::CONTROL),
+            (K::Char('q'), M::CONTROL),
+            (K::Char('l'), M::CONTROL),
+            (K::Esc, M::NONE),
+        ] {
+            let (_s, mut c) = view("ab\n");
+            c.solo = false;
+            let (tx, rx) = channel();
+            c.crx = Some((rx, c.spot().unwrap()));
+            if k == K::Esc {
+                c.focus = Focus::Tree;
+            }
+            let mut a = crate::App::new();
+            a.code = Some(c);
+            a.cv = true;
+            a.code_key(Ke::new(k, m));
+            assert!(!a.cv, "{k:?}");
+            assert!(
+                tx.send(crate::img::Clip::Text("x".into())).is_err(),
+                "{k:?}"
+            );
+        }
     }
 
     #[test]

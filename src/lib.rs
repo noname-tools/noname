@@ -2162,9 +2162,13 @@ impl App {
         };
         match c.key(k) {
             code::Out::Stay => {}
-            code::Out::Close => self.cv = false,
+            code::Out::Close => {
+                c.leave();
+                self.cv = false;
+            }
             code::Out::Quit => self.quit = true,
             code::Out::Send(t) => {
+                c.leave();
                 self.cv = false;
                 self.paste(t);
             }
