@@ -12,7 +12,8 @@ struct V1 {
     db: [f32; 3],
     lt: u64,
     sf: f32,
-    bg: Option<noname::bg::Bg>,
+    /// The background, or the name of one that did not start, so it is not started again on every frame.
+    bg: Option<Result<noname::bg::Bg, &'static str>>,
     sh: Sheet,
 }
 

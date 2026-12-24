@@ -445,7 +445,7 @@ pub(crate) fn part(
                 l.extend(decode(&arg, ea, a.t, sd, st(FG()), &gd()));
                 let line = lr(l, r, w);
                 if matches!(t.k, Tk::Read | Tk::Edit) && !t.a.is_empty() {
-                    link(v.len(), 11, arg.width().min(w.saturating_sub(12)), &t.a);
+                    link(v.len(), x0, arg.width().min(w.saturating_sub(x0 + 1)), &t.a);
                 } else if arg.len() < t.a.len() {
                     // a link that the edge cuts still opens whole
                     let to = arg.width();
@@ -591,7 +591,7 @@ pub(crate) fn part(
                                     .take(2)
                                     .collect::<Vec<_>>()
                                     .join(":");
-                                link(v.len(), 12, tok.chars().count(), &tg);
+                                link(v.len(), 12, tok.width(), &tg);
                             }
                         }
                         let mut sp = vec![
@@ -889,6 +889,56 @@ mod group_tests {
             false,
         );
         assert!(v[0].ends_with("~ ") && v[0].width() == 80, "{v:?}");
+    }
+
+    #[test]
+    fn a_file_link_sits_on_the_path_after_a_long_tool_name() {
+        // Antigravity and opencode give their file tools names like `view_file` or `apply_patch`
+        let mut b = call(Tk::Read, "src/main.rs", St::Ok, &[]);
+        if let B::Tl(t) = &mut b {
+            t.nm = "view_file".into();
+        }
+        let v = shown(vec![b], false);
+        let (i, x) = v
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| Some((i, l[..l.find("src/main.rs")?].width())))
+            .expect("the path shows");
+        LK.with(|l| {
+            let l = l.borrow();
+            let on = l
+                .iter()
+                .any(|k| k.0 == i && usize::from(k.1) == x && k.3 == "src/main.rs");
+            assert!(on, "{i} {x} {l:?}");
+        });
+    }
+
+    // a Windows temp path has a colon after its drive letter, where the grep line is split
+    #[cfg(unix)]
+    #[test]
+    fn a_found_file_with_wide_characters_is_a_link_over_its_whole_name() {
+        let d = crate::scratch::Scratch::new("grep-link");
+        let f = d.join("資料.rs");
+        std::fs::write(&f, "x\n").expect("scratch is writable");
+        let tok = format!("{}:3:", f.display());
+        let mut a = App::new();
+        a.bs = vec![call(Tk::Grep, "x", St::Ok, &[&format!("{tok} x")])];
+        a.open = true;
+        a.t = 10_000;
+        // wide, so a long temp path (macOS keeps it deep in /var/folders) is not cut at the edge
+        let v: Vec<String> = body(&a, 400)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let i = v
+            .iter()
+            .position(|l| l.starts_with("    |") && l.contains(&tok))
+            .expect("the hit shows");
+        LK.with(|l| {
+            let l = l.borrow();
+            let to = usize::from(l.iter().find(|k| k.0 == i).expect("a link").2);
+            assert_eq!(to, 12 + tok.width(), "{l:?}");
+        });
     }
 
     #[test]
