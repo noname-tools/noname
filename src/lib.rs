@@ -4694,7 +4694,11 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    // a setup that fails half way must not leave the shell in raw mode
+    if let Err(e) = execute!(out, EnterAlternateScreen, EnableMouseCapture) {
+        restore_logged();
+        return Err(e);
+    }
     MO.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = write!(out, "\x1b[22;0t");
     let _ = execute!(
@@ -4719,7 +4723,13 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
             sys::opacity_back();
         }
     }
-    let mut term = Terminal::new(CrosstermBackend::new(out))?;
+    let mut term = match Terminal::new(CrosstermBackend::new(out)) {
+        Ok(t) => t,
+        Err(e) => {
+            restore_logged();
+            return Err(e);
+        }
+    };
     let r = lp(&mut term, &mut v);
     restore()?;
     sys::opacity_back();
