@@ -113,7 +113,7 @@ The permission mode decides how often you are asked. `shift+tab` switches to the
 | auto | Claude Code decides for itself which actions are safe and asks you much less. |
 | bypass | Nothing is asked. The agent can do anything your user account can do. Use it only in a place where mistakes don't matter, like a throwaway container. |
 
-noname's own agent also asks before it reads outside the project or reads a `.env` file, except in auto and bypass, see [engines.md](engines.md#apis-nonames-own-agent).
+noname's own agent also asks before it reads outside the project or reads a `.env` file, except in auto and bypass, see [engines.md](engines.md#apis-nonames-own-agent). It asks before every call of an [MCP](engines.md#mcp-servers) tool in default and accept edits, and refuses it in plan mode. Before it starts a server from a project's `.mcp.json` for the first time, noname asks in every mode, also for ACP agents.
 
 When Claude Code switches the mode itself, for example to plan before a bigger task, noname shows that mode too.
 

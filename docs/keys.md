@@ -149,11 +149,11 @@ The pickers for `/model`, `/effort`, `/profile`, `/theme`, `/background` and `/d
 
 In `/theme` and `/background`, moving the highlight shows the choice right away. `esc` puts the old one back.
 
-`/mcp` lists your MCP servers:
+`/mcp` lists your MCP servers. On Codex the list is read only, and on ACP agents it shows what is passed on, see [engines.md](engines.md#mcp-servers).
 
 | Key | What it does |
 |---|---|
-| `enter` or `right` | reconnect the server |
+| `enter` or `right` | reconnect the server, or ask about a project server you have not allowed |
 | `space` or `d` | turn the server on or off |
 
 ### Resume

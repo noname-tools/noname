@@ -58,7 +58,7 @@ Save it as `<config>/agents/reviewer.md` and the profile is called `reviewer`.
 | `tools` | the tools the agent may use, split by commas or spaces; leave it out for all tools |
 | body | the instructions, added to the system prompt |
 
-The native engine's tools are `read`, `write`, `edit`, `bash`, `grep` and `glob`. The front matter is optional. A file without it is all instructions.
+The native engine's tools are `read`, `write`, `edit`, `bash`, `grep` and `glob`, plus those of [MCP servers](engines.md#mcp-servers): name `mcp__SERVER` or `mcp__SERVER__TOOL` to keep some, a list without them leaves them out. The front matter is optional. A file without it is all instructions.
 
 With the native engine running:
 
@@ -131,7 +131,6 @@ These commands only exist when Claude is the engine. These are some of them, [co
 
 | Command | What it does |
 |---|---|
-| `/mcp` | lists your MCP servers; `enter` reconnects the selected one, `space` or `d` turns it on or off |
 | `/rename NAME` | gives the session a title, see [sessions.md](sessions.md#naming-a-session) |
 | `/remote-control` or `/rc` | lets you continue this session from claude.ai or the Claude app; `/rc on` and `/rc off` set it, without an argument it toggles |
 | `/profile` | switches the Claude config folder, see [sessions.md](sessions.md#claude-profiles) |

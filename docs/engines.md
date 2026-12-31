@@ -201,6 +201,7 @@ A mode you switch to during a turn counts from the next question on.
 
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
 - **Images:** an agent that takes none gets the message without them, and the chat says so.
+- **MCP servers:** noname passes its [MCP servers](#mcp-servers) on to the agent.
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** noname restores the files from its snapshot. ACP cannot cut a session, so noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
@@ -219,6 +220,8 @@ The agent has six tools:
 | `bash` | runs a shell command in the working folder |
 | `grep` | searches file contents |
 | `glob` | lists files that match a pattern |
+
+It can also use the tools of [MCP servers](#mcp-servers).
 
 One turn ends after 200 steps of the agent; send `continue` to go on.
 
@@ -253,6 +256,39 @@ This covers the `read` and `grep` tools. `glob` only lists files in the project.
 - **Resume:** `noname -r native:ID`.
 - **Rewind:** restores the files from noname's snapshot and cuts the conversation back. A resumed session keeps its snapshots for 7 days.
 - **Commands:** `/model`, `/models`, `/providers`, `/skills`, `/agent`, `/agents`.
+
+## MCP servers
+
+noname's own agent and ACP agents use the [MCP](https://modelcontextprotocol.io) servers you list for noname, see [config.md](config.md#mcp-servers) for the files. Claude Code, Codex, opencode and Antigravity each read their own MCP settings instead.
+
+A server is a program noname starts (stdio) or an address it talks to over streamable HTTP, which needs `curl`. The old SSE transport is not supported.
+
+`/mcp` lists the servers with their state, the number of tools and why one failed, and shows the last lines the selected server wrote to stderr. `enter` reconnects a server, or asks about a project server you have not allowed yet. `space` or `d` turns it off or on, which noname remembers for this project.
+
+### With noname's own agent
+
+noname uses the tools of a server, nothing else. Resources, prompts, sampling, elicitation and sign-in with OAuth are not supported, and a server that asks for one of them gets an error. To reach a server that wants a token, put it into its `headers`.
+
+- Servers start when the first turn or `/mcp` needs them and end with noname. A server that quits is started again, at most three times.
+- A turn waits at most 10 seconds for a server that is starting, then goes on without it and says so. A server has 60 seconds in all to start and list its tools. A tool call may take 120 seconds, and `esc` ends it.
+- The model sees a tool as `mcp__SERVER__TOOL`, shortened or changed where an API would not take the name. It is offered at most 100 of them; `/mcp` says how many of a server were left out.
+- Long results are cut like other tool output. Images go to Anthropic's API; on OpenAI-style APIs the model is told that there was an image.
+
+Every call of a tool is decided by the permission mode. What a server says about a tool, for example that it only reads, does not count.
+
+| Mode | A call of an MCP tool |
+|---|---|
+| default, accept edits | asks, with the server, the tool and the arguments; `a` allows that tool for the rest of the session |
+| plan | refused |
+| auto, bypass | allowed |
+
+### With ACP agents
+
+noname passes the servers on when it opens or loads a session, and the agent runs them itself. HTTP servers only go to an agent that says it takes them; `/mcp` shows what is passed on. The agent gets the env and header values of the servers. It decides itself when to ask before a call, and noname answers as the [table above](#acp-agents) says. Changes in `/mcp` and in the files count from the next session, so send `/clear`.
+
+### Codex
+
+On Codex, `/mcp` lists the servers Codex reports, from its own settings. The list is read only: change the servers with `codex mcp`. Without app-server, noname has no list.
 
 ## Resuming on another engine
 

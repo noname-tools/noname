@@ -35,7 +35,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/project off` | Clears the project. | All |
 | `/voice` | Starts dictation. `enter` puts the text in the input, `esc` cancels. Until you picked a speech model, it tells you how to pick one. Not on macOS. See [extras.md](extras.md#voice). | All |
 | `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. The first time, noname downloads the model and whisper.cpp once. noname remembers the choice. | All |
-| `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. | Claude Code |
+| `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. On Codex the list is read only, on ACP agents it shows what is passed on. See [engines.md](engines.md#mcp-servers). | Claude Code, Codex, ACP agents, noname's own agent |
 | `/diff` | Shows all changes in this workspace. See [Changes](#changes-with-diff). | All |
 | `/rename NAME` | Names this session. | Claude Code |
 | `/status`, `/config`, `/settings`, `/usage`, `/cost`, `/stats` | Opens the settings panel on the matching tab: Status, Config, Usage or Stats. `/settings` opens Config, `/cost` opens Usage. See [usage.md](usage.md). | Claude Code |
@@ -130,6 +130,7 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 | `/agent` | shows the current agent profile |
 | `/agent NAME` | switches to agent profile `NAME` |
 | `/agents` | lists the agent profiles |
+| `/mcp` | lists the [MCP servers](engines.md#mcp-servers) |
 
 **opencode**:
 

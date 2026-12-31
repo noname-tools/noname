@@ -51,6 +51,35 @@ title visibility=always
 
 The `permission` file also takes the short names `ask`, `edits` and `yolo`.
 
+### MCP servers
+
+The [MCP servers](engines.md#mcp-servers) of noname's own agent and of ACP agents come from two files in the usual format:
+
+- `<config>/mcp.json`: for all projects
+- `.mcp.json` in the working folder: for that project. When both have a server of the same name, this one counts.
+
+```json
+{
+  "mcpServers": {
+    "files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]},
+    "database": {"command": "db-mcp", "env": {"DB_URL": "${DB_URL:-postgres://localhost/dev}"}},
+    "tracker": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${TRACKER_TOKEN}"}}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `command`, `args`, `env` | the program to run, its arguments and extra environment variables |
+| `url`, `headers` | the address of an HTTP server and headers to send along |
+| `type` | `stdio` or `http` (also `streamable-http`); without it, `command` means stdio and `url` means HTTP |
+
+`${VAR}` stands for the environment variable `VAR`, and `${VAR:-default}` for `default` when `VAR` is not set or empty. A server that names an unset variable without a default does not start and says which one.
+
+A server from `.mcp.json` never starts on its own. The first time, noname shows its whole command or address and asks. The answer is kept per project in `<config>/mcp-state.json`, together with a fingerprint of the entry, so a changed entry asks again. That file also keeps which servers you turned off.
+
+noname never shows or logs env and header values. In the stderr lines of a server, and in the results its tools give noname's own agent, they are replaced by `***`.
+
 ### Other files noname keeps
 
 noname writes these itself. You rarely need to touch them.
@@ -159,6 +188,8 @@ You review code and never edit anything.
 | `model` | `PROVIDER/MODEL`, optional |
 | `tools` | the tools the agent may use, split by commas or spaces; leave it out for all |
 | body | the instructions, added to the system prompt |
+
+`tools` can also name [MCP](#mcp-servers) tools: `mcp__SERVER` for all tools of a server, `mcp__SERVER__TOOL` for one. A list without any `mcp__` entry leaves MCP tools out.
 
 Profiles only apply to noname's own agent. See [extras.md](extras.md#agent-profiles).
 
