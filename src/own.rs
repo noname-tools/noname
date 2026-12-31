@@ -11,23 +11,6 @@ use serde_json::Value;
 use crate::engine::claude;
 use crate::{App, B, Pk, St, sys};
 
-/// The commands noname has itself on Claude, as (name, description).
-pub(crate) const OWN: [(&str, &str); 10] = [
-    (
-        "permissions",
-        "what Claude may do without asking, and what never",
-    ),
-    ("add-dir", "let Claude work in another folder too"),
-    ("branch", "go on in a copy of this session"),
-    ("hooks", "the hooks in your settings files"),
-    ("keybindings", "edit the keys of Claude Code's own screen"),
-    ("logout", "sign out from your Anthropic account"),
-    ("memory", "edit CLAUDE.md and what else Claude remembers"),
-    ("plugin", "turn plugins on or off, install them"),
-    ("release-notes", "what is new in Claude Code"),
-    ("skills", "your skills and commands"),
-];
-
 /// Commands that change nothing in noname, with what helps instead.
 const NOTES: [(&str, &str); 4] = [
     (
@@ -74,11 +57,9 @@ impl App {
     /// Whether the engine itself has the command `c`: the user's own command or skill of that name, or one
     /// a newer version added.
     pub(crate) fn listed(&self, c: &str) -> bool {
-        claude::clr(&self.en).is_some_and(|l| l.cmds.iter().any(|x| x.0 == c))
-            || self
-                .en
-                .as_ref()
-                .is_some_and(|e| e.commands().iter().any(|x| x.0 == c))
+        self.en
+            .as_ref()
+            .is_some_and(|e| e.commands().iter().any(|x| x.0 == c))
     }
 
     /// Runs `/c arg` when noname has that command itself on Claude; `false` when it does not.

@@ -277,10 +277,14 @@ impl Engine for Lv {
     }
 
     fn commands(&self) -> Vec<(String, String)> {
-        vec![]
+        self.cmds.clone()
     }
 
     fn limits(&self) -> bool {
+        true
+    }
+
+    fn lists_sessions(&self) -> bool {
         true
     }
 
@@ -588,6 +592,26 @@ const TTY0: [(&str, &str); 15] = [
     ("upgrade", "upgrade your plan"),
     ("web-setup", "set up cloud sessions with GitHub"),
 ];
+
+/// Adds the commands to the menu list `v` that open interactive Claude Code: the known ones and those
+/// this run found out about.
+pub(crate) fn add_tty_cmds(v: &mut Vec<(String, String)>) {
+    let learned = TTY.lock().map(|t| t.clone()).unwrap_or_default();
+    let tty = TTY0
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .chain(learned.into_iter().map(|a| (a, String::new())));
+    for (a, b) in tty {
+        if !v.iter().any(|x| x.0 == a) {
+            v.push((
+                a,
+                format!("{b} · opens Claude Code")
+                    .trim_start_matches(" · ")
+                    .to_string(),
+            ));
+        }
+    }
+}
 
 /// Whether the slash command `c` only works in interactive Claude Code.
 pub(crate) fn needs_tty(c: &str) -> bool {
@@ -2761,138 +2785,6 @@ impl App {
         Ok(a)
     }
 
-    /// The slash commands for the command menu as (name, description) pairs: those reported by the Claude session when known, else a built-in list, plus noname's own commands.
-    pub fn cmds(&self) -> Vec<(String, String)> {
-        let mut v = match clr(&self.en) {
-            Some(l) if !l.cmds.is_empty() => l.cmds.clone(),
-            _ if self.is_engine() => self.ecmds(),
-            _ => CMDS
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect(),
-        };
-        v.retain(|x| x.0 != "theme");
-        #[cfg(feature = "voice")]
-        {
-            v.retain(|x| x.0 != "voice");
-            v.push((
-                "voice".into(),
-                "dictate: whisper or parakeet, runs on this machine".into(),
-            ));
-        }
-        if self.claude() {
-            for (a, b) in CMDS
-                .iter()
-                .filter(|c| matches!(c.0, "status" | "config" | "usage" | "stats"))
-                .chain(&crate::own::OWN)
-            {
-                if !v.iter().any(|x| x.0 == *a) {
-                    v.push((a.to_string(), b.to_string()));
-                }
-            }
-            let learned = TTY.lock().map(|t| t.clone()).unwrap_or_default();
-            let tty = TTY0
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .chain(learned.into_iter().map(|a| (a, String::new())));
-            for (a, b) in tty {
-                if !v.iter().any(|x| x.0 == a) {
-                    v.push((
-                        a,
-                        format!("{b} · opens Claude Code")
-                            .trim_start_matches(" · ")
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-        v.retain(|x| x.0 != "phone");
-        if crate::phone::available() {
-            v.push((
-                "phone".into(),
-                "talk on the phone, the text lands in this input (off to stop)".into(),
-            ));
-        }
-        for (a, b) in [
-            ("rewind", "go back to one of your messages"),
-            ("export", "copy the chat or save it as Markdown"),
-        ] {
-            if !v.iter().any(|x| x.0 == a) {
-                v.push((a.into(), b.into()));
-            }
-        }
-        v.push(("noname".into(), "noname settings".into()));
-        v.retain(|x| x.0 != "code");
-        v.push(("code".into(), "open the code editor".into()));
-        if cfg!(unix) && self.claude() {
-            v.push((
-                "codemode".into(),
-                format!(
-                    "Claude Code Code Mode for this session, now {}",
-                    if codemode() { "on" } else { "off" }
-                ),
-            ));
-        }
-        v.push((
-            "default-permission".into(),
-            "permission mode new sessions start in".into(),
-        ));
-        v.push((
-            "theme".into(),
-            crate::pal::all()
-                .iter()
-                .map(|t| t.name)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ));
-        v.push(("background".into(), crate::bg::LIST.into()));
-        v.retain(|x| x.0 != "resume");
-        if self.claude() || self.en.as_ref().is_some_and(|e| e.lists_sessions()) {
-            v.push((
-                "resume".into(),
-                "pick an older session in this folder".into(),
-            ));
-        }
-        v.retain(|x| x.0 != "copy");
-        v.push((
-            "copy".into(),
-            "copy the last answer  ·  /copy code for the last code block".into(),
-        ));
-        for (c, d) in [
-            ("model", "pick a model"),
-            ("effort", "pick the effort level"),
-            ("tasks", "background shells, monitors, agents and workflows"),
-            ("mcp", "mcp servers: reconnect, enable or disable"),
-            ("diff", "all changes in this workspace"),
-            ("rename", "name this session"),
-            (
-                "remote-control",
-                "continue this session from claude.ai or the app  ·  /rc",
-            ),
-            ("project", "project of this chat, shown in the window title"),
-            (
-                "clear-folder",
-                "folder that /clear moves session files to (see /noname)",
-            ),
-        ] {
-            if self.claude() || matches!(c, "model" | "project" | "clear-folder") {
-                v.retain(|x| x.0 != c);
-                v.push((c.into(), d.into()));
-            }
-        }
-        if self.claude() {
-            v.retain(|x| x.0 != "profile");
-            v.push((
-                "profile".into(),
-                format!(
-                    "claude config folder, before the first message  ·  now {}",
-                    profile().as_deref().unwrap_or("default")
-                ),
-            ));
-        }
-        v
-    }
-
     /// Whether messages go to a Claude Code session with Code Mode on.
     pub fn code_on(&self) -> bool {
         self.claude() && codemode()
@@ -3372,7 +3264,7 @@ impl App {
     /// Goes to the session `id`, or says why that did not work and gives false.
     pub(crate) fn lresume(&mut self, id: &str) -> bool {
         if self.is_engine() {
-            self.ecmd(&format!("resume {id}"));
+            self.eresume(id);
             return true;
         }
         let mut o: Vec<String> = clr(&self.en).map(|l| fresh(&l.args)).unwrap_or_default();
