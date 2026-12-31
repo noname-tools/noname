@@ -3821,38 +3821,32 @@ impl App {
             .rposition(|b| matches!(b, B::U(..)))
             .map(|i| i + 1)
             .unwrap_or(0);
-        let t: Vec<&str> = self.bs[lu..].iter().filter_map(said).collect();
-        let t = if t.is_empty() {
-            self.bs
-                .iter()
-                .rev()
-                .find_map(said)
-                .unwrap_or_default()
-                .to_string()
-        } else {
-            t.join("\n\n")
-        };
+        let mut t: Vec<&str> = self.bs[lu..].iter().filter_map(said).collect();
+        if t.is_empty() {
+            t.extend(self.bs.iter().rev().find_map(said));
+        }
         let x = if code {
             let mut bl: Vec<String> = vec![];
-            let mut cur: Option<String> = None;
-            let mut open = 0;
-            for l in t.lines() {
-                if let Some(n) = md::fence(l.trim_start(), open) {
-                    open = n;
-                    match cur.take() {
-                        Some(c) => bl.push(c),
-                        None => cur = Some(String::new()),
+            for t in t {
+                let mut cur: Option<String> = None;
+                let mut open = None;
+                for l in t.lines() {
+                    if md::fence(l, &mut open) {
+                        match cur.take() {
+                            Some(c) => bl.push(c),
+                            None => cur = Some(String::new()),
+                        }
+                    } else if let Some(c) = &mut cur {
+                        if !c.is_empty() {
+                            c.push('\n');
+                        }
+                        c.push_str(l);
                     }
-                } else if let Some(c) = &mut cur {
-                    if !c.is_empty() {
-                        c.push('\n');
-                    }
-                    c.push_str(l);
                 }
             }
             bl.pop().unwrap_or_default()
         } else {
-            t.trim().to_string()
+            t.join("\n\n").trim().to_string()
         };
         if x.is_empty() {
             self.toast(if code {
@@ -8421,6 +8415,32 @@ mod audit_fix_tests {
         a.clipped(img::Clip::NoText);
         assert_eq!(a.inp, "");
         assert!(a.said(img::NO_TEXT), "nothing was said");
+    }
+
+    #[test]
+    fn copy_code_takes_the_block_the_chat_shows() {
+        for (said, code) in [
+            ("```md\n```rust\nfn x() {}\n```\ntext", "```rust\nfn x() {}"),
+            ("```sh\nls\n```\n\n~~~\nmake\n~~~\n", "make"),
+            ("```py\na\n    ```\nb\n```\ntext", "a\n    ```\nb"),
+            ("- item\n\n      ```\n      x\n      ```", "      x"),
+        ] {
+            let mut a = App::new();
+            a.bs = vec![B::T(said.into())];
+            a.copylast(true);
+            assert_eq!(a.clip, code, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn copy_code_ends_an_open_block_with_its_text() {
+        let mut a = App::new();
+        a.bs = vec![
+            B::T("```\nnever closed".into()),
+            B::T("```sh\nmake\n```".into()),
+        ];
+        a.copylast(true);
+        assert_eq!(a.clip, "make", "toast: {:?}", a.toast);
     }
 
     #[test]

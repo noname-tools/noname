@@ -459,13 +459,46 @@ fn code(raw: &str, w: usize, m: &Md, o: &mut Vec<Line<'static>>) {
     }
 }
 
-/// For the line `t` without its indent, in a code block opened by `open` backticks (0 outside of
-/// one): the new `open` when the line opens or closes a block.
-pub(crate) fn fence(t: &str, open: usize) -> Option<usize> {
-    let n = t.len() - t.trim_start_matches('`').len();
-    // a shorter fence is part of the code, and a backtick after an opening one makes it inline code
-    let is = n >= 3 && n >= open && (open > 0 || !t[n..].contains('`'));
-    is.then_some(if open == 0 { n } else { 0 })
+/// The fence a code block was opened with.
+#[derive(Clone, Copy)]
+pub(crate) struct Fence {
+    mark: char,
+    len: usize,
+    indent: usize,
+}
+
+/// Whether `line` is a fence that opens a code block, or that closes the block `open` was opened
+/// with. `open` is updated to match.
+pub(crate) fn fence(line: &str, open: &mut Option<Fence>) -> bool {
+    let t = line.trim_start();
+    let Some(mark @ ('`' | '~')) = t.chars().next() else {
+        return false;
+    };
+    let indent = line[..line.len() - t.len()]
+        .chars()
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    let rest = t.trim_start_matches(mark);
+    let len = t.len() - rest.len();
+    match *open {
+        // anything else is part of the code, also a fence with a language name
+        Some(f) => {
+            let closes =
+                mark == f.mark && len >= f.len && rest.trim().is_empty() && indent <= f.indent + 3;
+            if closes {
+                *open = None;
+            }
+            closes
+        }
+        // a backtick after an opening fence of backticks makes it inline code
+        None => {
+            let opens = len >= 3 && (mark == '~' || !rest.contains('`'));
+            if opens {
+                *open = Some(Fence { mark, len, indent });
+            }
+            opens
+        }
+    }
 }
 
 /// Rendered markdown: the lines, and the links drawn as their label alone as (line, start column,
@@ -540,13 +573,15 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
     let s = &s.replace('\t', "    ");
     let mut o = vec![];
     let mut us = vec![];
-    // backticks of the fence that opened the code block, 0 outside of one
-    let mut inf = 0;
+    // the fence that opened the code block, None outside of one
+    let mut inf = None;
     let mut tb: Vec<&str> = vec![];
     let mut it = s.lines().peekable();
     while let Some(raw) = it.next() {
         let t = raw.trim_start();
-        if inf == 0 && t.starts_with('|') && (!tb.is_empty() || it.peek().is_some_and(|n| issep(n)))
+        if inf.is_none()
+            && t.starts_with('|')
+            && (!tb.is_empty() || it.peek().is_some_and(|n| issep(n)))
         {
             tb.push(raw);
             continue;
@@ -555,11 +590,10 @@ fn md_uncached(s: &str, w: usize, m: &Md) -> MdOut {
             tbl(&tb, w, m, &mut o, &mut us);
             tb.clear();
         }
-        if let Some(n) = fence(t, inf) {
-            inf = n;
+        if fence(raw, &mut inf) {
             continue;
         }
-        if inf > 0 {
+        if inf.is_some() {
             code(raw, w, m, &mut o);
             continue;
         }
@@ -774,6 +808,62 @@ mod tests {
         let ls = md("````md\n```sh\nls\n```\n````\nafter", 60, &mdt());
         let v: Vec<String> = ls.iter().map(text).collect();
         assert_eq!(v, ["  | ```sh", "  | ls", "  | ```", "after"]);
+    }
+
+    #[test]
+    fn a_fence_with_a_language_name_does_not_close_a_block() {
+        assert_eq!(
+            plain("```md\n```rust\nfn x() {}\n```\nafter"),
+            ["  | ```rust", "  | fn x() {}", "after"]
+        );
+        assert_eq!(plain("```\n``` x\n```  \t\nafter"), ["  | ``` x", "after"]);
+    }
+
+    #[test]
+    fn tildes_open_and_close_blocks() {
+        assert_eq!(
+            plain("~~~py\nx = 1\n```\n~~~\nafter"),
+            ["  | x = 1", "  | ```", "after"]
+        );
+        assert_eq!(plain("```\n~~~\n```\nafter"), ["  | ~~~", "after"]);
+        assert_eq!(plain("~~~~\n~~~\n~~~~~\nafter"), ["  | ~~~", "after"]);
+        assert_eq!(plain("~~~ a`b\nx\n~~~\nafter"), ["  | x", "after"]);
+        assert_eq!(plain("~~old~~ and ~~~ here"), ["~~old~~ and ~~~ here"]);
+    }
+
+    #[test]
+    fn a_deeper_fence_stays_in_the_block() {
+        assert_eq!(
+            plain("```py\n\"\"\"\n    ```\n\"\"\"\n```\nafter"),
+            ["  | \"\"\"", "  |     ```", "  | \"\"\"", "after"]
+        );
+        assert_eq!(plain("```\nx\n   ```\nafter"), ["  | x", "after"]);
+        assert_eq!(
+            plain("```\nx\n\t```\n```\nafter"),
+            ["  | x", "  |     ```", "after"]
+        );
+    }
+
+    #[test]
+    fn fences_inside_list_items_keep_working() {
+        assert_eq!(
+            plain("1. run\n\n      ```sh\n      make\n      ```\n\n2. done"),
+            ["1. run", "", "  |       make", "", "2. done"]
+        );
+        assert_eq!(plain("   ```\n   x\n```\nafter"), ["  |    x", "after"]);
+    }
+
+    #[test]
+    fn a_half_streamed_block_shows_as_code() {
+        let m = Md {
+            live: true,
+            ..mdt()
+        };
+        let s = "Look:\n\n~~~md\n```rust\nfn x() {}\n``";
+        for end in (s.find("~~~md").unwrap() + 3)..=s.len() {
+            let v: Vec<String> = md(&s[..end], 60, &m).iter().map(text).collect();
+            assert!(v.iter().skip(2).all(|l| l.starts_with("  | ")), "{v:?}");
+        }
     }
 
     #[test]
