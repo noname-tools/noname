@@ -15,6 +15,8 @@ pub(crate) enum Kind {
     Acp(String),
     /// An HTTP API, which the native engine talks to.
     Api(prov::Prov),
+    /// An API or an added engine whose file cannot be read, with the message that says why.
+    Broken(String),
 }
 
 /// One engine, by the name its `/model` tab carries.
@@ -59,6 +61,13 @@ pub(crate) fn builtin(name: &str) -> Option<Kind> {
         .map(|(_, c)| Kind::Acp((*c).to_string()))
 }
 
+fn unreadable(name: &str, why: String) -> Kind {
+    match builtin(name) {
+        Some(k @ (Kind::Cli(_) | Kind::Acp(_))) => k,
+        _ => Kind::Broken(why),
+    }
+}
+
 /// The engine a file describes, on top of the built-in one of that name if any.
 pub(crate) fn parse(name: &str, src: &str) -> Option<Kind> {
     let m = prov::kv(src);
@@ -96,7 +105,7 @@ pub(crate) fn canon(name: &str) -> String {
     }
 }
 
-/// The text of every engine file in `d`, as (name, text), sorted by name.
+/// The text of every engine file in `d` that can be read, as (name, text), sorted by name.
 fn files(d: &str) -> Vec<(String, String)> {
     let mut v = vec![];
     let Ok(rd) = std::fs::read_dir(d) else {
@@ -110,10 +119,8 @@ fn files(d: &str) -> Vec<(String, String)> {
             continue;
         }
         // a letter that is not UTF-8 is replaced, as the native engine reads the file
-        match std::fs::read(e.path()) {
-            Ok(b) => v.push((n, String::from_utf8_lossy(&b).into_owned())),
-            // lint-allow(swallowed-error): an unreadable engine file is left out, like a missing one
-            Err(_) => continue,
+        if let Ok(Some(t)) = prov::read_file(d, &n) {
+            v.push((n, t));
         }
     }
     v.sort();
@@ -127,14 +134,14 @@ pub(crate) fn get(name: &str) -> Option<Eng> {
 
 /// Like [`get`], from the folders `engines` and `old`, the older one that only holds APIs.
 fn get_in(engines: &str, old: &str, name: &str) -> Option<Eng> {
-    let text = |d: &str| {
-        std::fs::read(std::path::Path::new(d).join(name))
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-    };
-    let kind = match (text(engines), text(old)) {
-        (Ok(src), _) => parse(name, &src)?,
-        (_, Ok(src)) => api_of(name, Some(&src)).or_else(|| builtin(name))?,
-        _ => builtin(name)?,
+    let kind = match prov::read_file(engines, name) {
+        Ok(Some(src)) => parse(name, &src)?,
+        Ok(None) => match prov::read_file(old, name) {
+            Ok(Some(src)) => api_of(name, Some(&src)).or_else(|| builtin(name))?,
+            Ok(None) => builtin(name)?,
+            Err(why) => unreadable(name, why),
+        },
+        Err(why) => unreadable(name, why),
     };
     Some(Eng {
         name: name.to_string(),
@@ -147,6 +154,7 @@ fn tag(k: &Kind) -> u8 {
         Kind::Cli(_) => 0,
         Kind::Api(_) => 1,
         Kind::Acp(_) => 2,
+        Kind::Broken(_) => 3,
     }
 }
 
@@ -157,7 +165,7 @@ pub(crate) fn all() -> Vec<Eng> {
 }
 
 fn all_in(engines: &str, old: &str) -> Vec<Eng> {
-    let (fs, os) = (files(engines), files(old));
+    let fs = files(engines);
     let mut v: Vec<Eng> = vec![];
     let mut add = |name: String, kind: Option<Kind>| {
         if let Some(kind) = kind
@@ -180,7 +188,14 @@ fn all_in(engines: &str, old: &str) -> Vec<Eng> {
         );
     }
     for n in prov::names_in(engines, old) {
-        let k = api_of(&n, file(&n).or_else(|| text(&os, &n)).as_deref());
+        let src = prov::read_file(engines, &n).and_then(|s| match s {
+            Some(s) => Ok(Some(s)),
+            None => prov::read_file(old, &n),
+        });
+        let k = match src {
+            Ok(src) => api_of(&n, src.as_deref()),
+            Err(why) => Some(unreadable(&n, why)),
+        };
         add(n, k);
     }
     for (n, c) in ACPS {
@@ -197,10 +212,8 @@ fn all_in(engines: &str, old: &str) -> Vec<Eng> {
 
 /// The command line an ACP agent of that name starts with, the user's file winning.
 pub(crate) fn acp_cmd(name: &str) -> Option<String> {
-    if let Ok(b) = std::fs::read(std::path::Path::new(&dir()).join(name))
-        && let Some(c) = prov::kv(&String::from_utf8_lossy(&b))
-            .get("acp")
-            .filter(|c| !c.is_empty())
+    if let Some(src) = file_text(name)
+        && let Some(c) = prov::kv(&src).get("acp").filter(|c| !c.is_empty())
     {
         return Some(c.clone());
     }
@@ -224,16 +237,17 @@ pub(crate) fn with_model(src: Option<&str>, mut args: Vec<String>) -> Vec<String
     args
 }
 
-/// The text of the engine file `name`, if there is one.
+/// The text of the engine file `name`, if there is one. A file that cannot be read is reported.
 pub(crate) fn file_text(name: &str) -> Option<String> {
-    std::fs::read(std::path::Path::new(&dir()).join(name))
-        // lint-allow(swallowed-error): an unreadable engine file counts as no file, like a missing one
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    prov::read_file(&dir(), name).unwrap_or_else(|why| {
+        crate::report(why);
+        None
+    })
 }
 
 /// Whether the engine can run here: its CLI is installed, or its API has a URL and a key.
-/// `None` while a key command still runs; `done` is called when it has ended.
+/// `None` while a key command still runs; `done` is called when it has ended. A file that cannot
+/// be read counts as yes, so that its error is listed.
 pub(crate) fn avail(k: &Kind, done: impl FnOnce() + Send + 'static) -> Option<bool> {
     Some(match k {
         Kind::Cli(c) => crate::sys::which(c).is_some(),
@@ -243,6 +257,7 @@ pub(crate) fn avail(k: &Kind, done: impl FnOnce() + Send + 'static) -> Option<bo
             .is_some_and(|b| crate::sys::which(b).is_some()),
         Kind::Api(p) if p.url.is_empty() => false,
         Kind::Api(p) => return prov::ready(p, done),
+        Kind::Broken(_) => true,
     })
 }
 
@@ -426,6 +441,34 @@ mod tests {
         assert!(
             matches!(get_in(&new, &old, "corp").map(|e| e.kind), Some(Kind::Api(p)) if p.url.contains("corp.test"))
         );
+    }
+
+    #[test]
+    fn an_unreadable_file_never_stands_for_the_older_file_or_the_built_in_api() {
+        let s = crate::scratch::Scratch::new("reg-unreadable");
+        for d in ["new/anthropic", "old/openai", "new/codex"] {
+            std::fs::create_dir_all(s.join(d)).unwrap();
+        }
+        std::fs::write(s.join("old/anthropic"), "url = https://old.test/v1\n").unwrap();
+        std::fs::write(s.join("new/good"), "url = https://good.test/v1\n").unwrap();
+        let d = |n: &str| s.join(n).to_string_lossy().into_owned();
+        let (new, old) = (d("new"), d("old"));
+        let v = all_in(&new, &old);
+        for name in ["anthropic", "openai"] {
+            let listed: Vec<Kind> = v
+                .iter()
+                .filter(|e| e.name == name)
+                .map(|e| e.kind.clone())
+                .collect();
+            let by_name = get_in(&new, &old, name).map(|e| e.kind);
+            assert_eq!(listed.len(), 1, "{name}: {listed:?}");
+            for k in listed.into_iter().chain(by_name) {
+                assert!(!matches!(k, Kind::Api(_)), "{name}: {k:?}");
+            }
+        }
+        for name in ["good", "groq", "claude", "codex", "copilot"] {
+            assert!(v.iter().any(|e| e.name == name), "{name} is gone");
+        }
     }
 
     #[test]

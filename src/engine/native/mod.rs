@@ -488,7 +488,13 @@ impl Turn {
                 )));
                 break;
             }
-            let (p, model) = prov::split(&self.spec);
+            let (p, model) = match prov::split(&self.spec) {
+                Ok(x) => x,
+                Err(m) => {
+                    self.ev(Ev::Err(format!("native did not answer: {m}")));
+                    break;
+                }
+            };
             if p.url.is_empty() {
                 self.ev(Ev::Err(format!(
                     "native did not answer: no provider `{}`  ·  built in: {}, or add one as a file in {}",
@@ -819,10 +825,13 @@ impl Native {
 
     /// Lists the models of `p` in the background.
     fn models(&self, name: &str) {
-        let p = if name.is_empty() {
-            prov::split(&self.spec).0
-        } else {
-            prov::split(name).0
+        let asked = if name.is_empty() { &self.spec } else { name };
+        let p = match prov::split(asked) {
+            Ok((p, _)) => p,
+            Err(m) => {
+                self.note(Ev::Reply(format!("**native:** {m}")));
+                return;
+            }
         };
         let pend = self.pend.clone();
         std::thread::spawn(move || {
@@ -1106,23 +1115,28 @@ impl Engine for Native {
 fn providers_text() -> String {
     let v: Vec<String> = prov::names()
         .iter()
-        .filter_map(|n| prov::get(n))
-        .map(|p| {
-            let k = if p.key.is_empty() {
-                "no key needed"
-            } else if prov::key(&p).is_ok() {
-                "key set"
-            } else {
-                "no key"
-            };
-            format!("{:<11} {:<52} {k}", p.name, p.url)
-        })
+        .filter_map(|n| provider_line(n, prov::get(n)))
         .collect();
     format!(
         "```\n{}\n```\n{}",
         v.join("\n"),
         providers_hint(&crate::engine::reg::dir())
     )
+}
+
+fn provider_line(name: &str, got: Result<Option<prov::Prov>, String>) -> Option<String> {
+    let p = match got {
+        Ok(p) => p?,
+        Err(e) => return Some(format!("{name:<11} {e}")),
+    };
+    let k = if p.key.is_empty() {
+        "no key needed"
+    } else if prov::key(&p).is_ok() {
+        "key set"
+    } else {
+        "no key"
+    };
+    Some(format!("{:<11} {:<52} {k}", p.name, p.url))
 }
 
 /// How to add or change a provider: a file in the engines folder `dir`.
@@ -1194,6 +1208,22 @@ mod tests {
     fn the_providers_hint_names_the_engines_folder() {
         let h = providers_hint(&crate::engine::reg::dir());
         assert!(h.contains("engines") && !h.contains("providers/"));
+    }
+
+    #[test]
+    fn the_provider_list_keeps_the_others_next_to_an_unreadable_file() {
+        let why = "engines/anthropic cannot be read: no permission";
+        let lines: Vec<String> = [
+            ("anthropic", Err(why.to_string())),
+            ("ollama", Ok(prov::builtin("ollama"))),
+            ("gone", Ok(None)),
+        ]
+        .into_iter()
+        .filter_map(|(n, got)| provider_line(n, got))
+        .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], format!("anthropic   {why}"));
+        assert!(lines[1].starts_with("ollama ") && lines[1].ends_with("no key needed"));
     }
 
     #[test]
@@ -1425,6 +1455,41 @@ mod tests {
                 err.contains("middle of the answer"),
                 want,
                 "{text:?} gave {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_file_that_cannot_be_read_stops_with_its_path_and_the_reason() {
+        let f = Path::new(&crate::engine::reg::dir()).join(".unreadable");
+        std::fs::create_dir_all(&f).unwrap();
+        let d = crate::scratch::Scratch::new("unreadable");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = ".unreadable/m".into();
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 0,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        let turn = until(&mut n, |e| matches!(e, Ev::Done));
+        n.command("models", ".unreadable");
+        let models = until(&mut n, |e| matches!(e, Ev::Reply(_) | Ev::Err(_)));
+        std::fs::remove_dir(&f).unwrap();
+        for said in [turn, models] {
+            let t: String = said
+                .iter()
+                .filter_map(|e| match e {
+                    Ev::Reply(t) | Ev::Err(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                t.contains(".unreadable cannot be read: ") && !t.contains("no provider"),
+                "{t}"
             );
         }
     }

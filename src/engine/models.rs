@@ -61,9 +61,13 @@ fn row(engine: &str, model: &str, label: &str, note: &str) -> (String, String, S
 /// lists Claude's models as (id, name), which a running Claude reports; without them the
 /// built-in list is used.
 pub(crate) fn tabs(claude: &[(String, String)]) -> Vec<Tab> {
+    tabs_of(super::reg::all(), claude)
+}
+
+fn tabs_of(engines: Vec<super::reg::Eng>, claude: &[(String, String)]) -> Vec<Tab> {
     use super::reg::{self, Kind};
     let mut v: Vec<Tab> = vec![];
-    for e in reg::all() {
+    for e in engines {
         let ok = reg::avail(&e.kind, || {
             VERSION.fetch_add(1, Ordering::Relaxed);
         });
@@ -76,6 +80,7 @@ pub(crate) fn tabs(claude: &[(String, String)]) -> Vec<Tab> {
             Kind::Cli(_) => vec![row(&e.name, "", "default", "its own setting")],
             Kind::Acp(_) => vec![row(&format!("acp:{}", e.name), "", "default", "over ACP")],
             Kind::Api(p) => api_rows(&e.name, p, ok.is_some()),
+            Kind::Broken(why) => vec![row("native", &e.name, "error", why)],
         };
         let title = if v.iter().any(|(t, _)| *t == e.name) {
             format!("{} acp", e.name)
@@ -183,6 +188,25 @@ mod tests {
             )
         );
         assert_eq!(row("acp:gemini", "", "default", "").2, "acp:gemini\t");
+    }
+
+    #[test]
+    fn an_unreadable_file_shows_its_error_in_its_own_tab() {
+        use super::super::reg::{Eng, Kind};
+        let why = "engines/x cannot be read: no permission";
+        let broken = |n: &str| Eng {
+            name: n.into(),
+            kind: Kind::Broken(why.into()),
+        };
+        let v = tabs_of(vec![broken("anthropic"), broken("mine")], &[]);
+        let error = |n: &str| ("error".to_string(), why.to_string(), format!("native\t{n}"));
+        assert_eq!(
+            v,
+            [
+                ("anthropic".to_string(), vec![error("anthropic")]),
+                ("mine".to_string(), vec![error("mine")]),
+            ]
+        );
     }
 
     #[test]
