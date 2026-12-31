@@ -8,6 +8,7 @@ pub mod bg;
 mod cm;
 mod cmds;
 pub mod code;
+mod diff;
 mod engine;
 pub mod free;
 pub mod img;
@@ -807,6 +808,8 @@ pub struct App {
     rwq: Option<Rwq>,
     /// File snapshots of the working folder, and the rewinds that use them.
     pub(crate) snaps: snap::Snaps,
+    /// The `/diff` being computed.
+    dfq: Option<diff::Job>,
     /// Pasted images being scaled down in the background.
     imq: Vec<std::sync::mpsc::Receiver<Shrunk>>,
     /// Image files still being read, with the content or the reason why there is none for each.
@@ -1217,6 +1220,7 @@ impl App {
             brq: None,
             rwq: None,
             snaps: Default::default(),
+            dfq: None,
             imq: vec![],
             iq: vec![],
             opw: None,
@@ -1521,6 +1525,7 @@ impl App {
         self.lpoll();
         self.rwpoll();
         self.snappoll();
+        self.diffpoll();
         self.impoll();
         self.oppoll();
         if let Some(r) = &self.swr

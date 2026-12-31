@@ -4439,54 +4439,14 @@ impl App {
                     }
                     self.ctrl("mcs", json!({"subtype": "mcp_status"}));
                 } else if id.starts_with("dif") {
-                    let d = p["diff"].clone();
-                    let rows: Vec<(String, String, String)> = d["perFileStats"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|x| {
-                            let st = sv(x, "status");
-                            let r = if x["isBinary"] == true {
-                                "binary".to_string()
-                            } else {
-                                format!(
-                                    "+{} -{}",
-                                    x["added"].as_u64().unwrap_or(0),
-                                    x["removed"].as_u64().unwrap_or(0)
-                                )
-                            };
-                            let path = sv(x, "path");
-                            let label = if x["isUntracked"] == true {
-                                format!("{path}  new")
-                            } else if !st.is_empty() && st != "modified" {
-                                format!("{path}  {st}")
-                            } else {
-                                path.clone()
-                            };
-                            (label, r, path)
-                        })
-                        .collect();
-                    let s = &d["stats"];
-                    if let Some(k) = &mut self.pk
-                        && k.kind == 3
-                    {
-                        k.title = format!(
-                            "diff  {} files  +{} -{}",
-                            s["filesCount"].as_u64().unwrap_or(0),
-                            s["linesAdded"].as_u64().unwrap_or(0),
-                            s["linesRemoved"].as_u64().unwrap_or(0)
-                        );
-                        k.sel = k.sel.min(rows.len().saturating_sub(1));
-                        k.items = rows;
-                    }
                     if r["subtype"] == "error" {
-                        self.fail(format!(
+                        self.diff_instead(format!(
                             "the changes could not be listed: {}  ·  check them with git diff",
                             one(&sv(r, "error"), 200)
                         ));
+                    } else {
+                        self.showdiff(p["diff"].clone());
                     }
-                    self.diff = Some(d);
                 } else if id.starts_with("rcn") {
                     if r["subtype"] == "error" {
                         self.fail(format!(
