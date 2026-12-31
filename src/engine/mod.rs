@@ -100,6 +100,9 @@ pub(crate) enum Ev {
     Limits { h5: Option<f32>, d7: Option<f32> },
     /// The session's title.
     Title(String),
+    /// The rows of the `/mcp` panel, after [`Engine::mcp`] or when a server changed, or why
+    /// there are none to show.
+    Mcp(Result<Vec<crate::mcp::Row>, String>),
     /// The engine retries a failed request: why, and in how many milliseconds.
     Retry { why: String, ms: u64 },
     /// The final text of a turn, shown when the turn showed nothing else or failed; `why` is
@@ -248,6 +251,16 @@ pub(crate) trait Engine {
     /// it back, then the caller puts it in front of the message.
     fn carry(&mut self, c: String) -> Option<String> {
         Some(c)
+    }
+    /// Whether `/mcp` can show this engine's MCP servers.
+    fn lists_mcp(&self) -> bool {
+        false
+    }
+    /// The `/mcp` panel: without `act` it opens, else it acts on a server, turning it on or off
+    /// when the flag is set and connecting it anew when not. The rows arrive as [`Ev::Mcp`];
+    /// returns a short note to show.
+    fn mcp(&mut self, _act: Option<(&str, bool)>) -> Option<String> {
+        None
     }
     /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always; returns events
     /// to show right away, such as questions that waited for this one.
@@ -975,7 +988,11 @@ impl App {
         match ev {
             Ev::Model(m) => self.mname = m,
             Ev::User(t) => self.bs.push(B::U(t, String::new())),
+            Ev::Mcp(rows) => self.mcprows(rows),
             Ev::Ask(cmd) => {
+                if !self.claude() {
+                    self.pk.take_if(|p| p.kind == 2);
+                }
                 self.bs.push(B::Ask(crate::Ask {
                     cmd,
                     ..Default::default()

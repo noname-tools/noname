@@ -8,6 +8,7 @@ mod config;
 pub(crate) mod fake;
 mod http;
 mod hub;
+mod panel;
 mod stdio;
 
 pub(crate) use client::clean;

@@ -4,6 +4,7 @@
 
 pub(crate) mod api;
 pub(crate) mod http;
+mod mcp;
 pub(crate) mod prov;
 pub(super) mod tools;
 
@@ -74,6 +75,12 @@ pub(crate) struct Native {
     dir: PathBuf,
     /// Writes those files, one after another, without holding up the window.
     disk: crate::sys::Queue,
+    /// The MCP servers, started once a turn or `/mcp` needs them.
+    mcp: Arc<crate::mcp::Hub>,
+    /// The changes of the servers the `/mcp` panel has seen, once it was opened.
+    panel: Option<u64>,
+    /// The server `/mcp` asked about.
+    trusting: Option<String>,
 }
 
 /// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
@@ -422,6 +429,9 @@ struct Turn {
     always: Arc<Mutex<HashSet<String>>>,
     tx: Sender<Ev>,
     ans: Receiver<char>,
+    mcp: Option<Arc<crate::mcp::Hub>>,
+    /// The `tools:` line of the agent, empty for all.
+    only: Vec<String>,
 }
 
 impl Turn {
@@ -480,6 +490,7 @@ impl Turn {
     fn run(self) {
         let mut tok = 0u64;
         let mut cuts = 0;
+        self.meet_servers();
         for n in 0.. {
             if self.stopped() {
                 break;
@@ -524,7 +535,8 @@ impl Turn {
             if let Ok(h) = self.ctl.hist.lock() {
                 msgs.extend(h.iter().cloned());
             }
-            let body = match api::request(&p, &model, &msgs, &self.tools) {
+            let offered = self.offered();
+            let body = match api::request(&p, &model, &msgs, &offered) {
                 Ok(b) => b,
                 Err(m) => {
                     self.ev(Ev::Err(format!("native did not answer: {m}")));
@@ -597,9 +609,13 @@ impl Turn {
                 break;
             }
             for (i, (c, cut)) in st.calls.iter().zip(&cut).enumerate() {
+                let key = format!("c{n}.{i}");
                 let out = match cut {
-                    Some(limit) => self.refuse_cut(&p.name, c, limit),
-                    None => self.call(&format!("c{n}.{i}"), c),
+                    Some(limit) => json!(self.refuse_cut(&p.name, c, limit)),
+                    None => match self.mcp_tool(&offered, &c.name) {
+                        Some(tool) => self.call_mcp(&key, &tool, &c.args),
+                        None => json!(self.call(&key, c)),
+                    },
                 };
                 self.push(
                     json!({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out}),
@@ -744,6 +760,9 @@ impl Native {
             skills: vec![],
             dir: sdir(),
             disk: crate::sys::Queue::new(),
+            mcp: Arc::new(crate::mcp::Hub::new(crate::mcp::Paths::here())),
+            panel: None,
+            trusting: None,
         };
         if let Some(a) = agent_name {
             n.use_agent(&a);
@@ -932,6 +951,9 @@ impl Engine for Native {
         self.hist.push(json!({"role": "user", "content": content}));
         // the resume hint names this session from now on, so it has to exist
         self.save();
+        if self.trusting.take().is_some() {
+            self.note(Ev::Withdraw);
+        }
         let (tx, rx) = channel();
         let (atx, arx) = channel();
         let ctl = Ctl::new(self.hist.clone(), atx, p.mode);
@@ -946,6 +968,11 @@ impl Engine for Native {
             always: self.always.clone(),
             tx,
             ans: arx,
+            mcp: mcp::for_agent(&self.mcp, self.agent.as_ref()),
+            only: self
+                .agent
+                .as_ref()
+                .map_or_else(Vec::new, |a| a.tools.clone()),
         };
         std::thread::spawn(move || t.run());
         self.rx = Some(rx);
@@ -958,6 +985,7 @@ impl Engine for Native {
             .lock()
             .map(|mut p| std::mem::take(&mut *p))
             .unwrap_or_default();
+        out.extend(self.hear_servers());
         let evs: Vec<Ev> = match &self.rx {
             Some(r) => r.try_iter().collect(),
             None => return out,
@@ -982,6 +1010,7 @@ impl Engine for Native {
     }
 
     fn stop(&mut self) -> bool {
+        self.trusting = None;
         self.halt();
         self.rx = None;
         true
@@ -1036,7 +1065,18 @@ impl Engine for Native {
         }
     }
 
+    fn lists_mcp(&self) -> bool {
+        true
+    }
+
+    fn mcp(&mut self, act: Option<(&str, bool)>) -> Option<String> {
+        self.mcp_panel(act)
+    }
+
     fn answer(&mut self, c: char) -> Vec<Ev> {
+        if self.answered_server(c) {
+            return vec![];
+        }
         let tx = self
             .ctl
             .as_ref()
@@ -1402,7 +1442,7 @@ mod tests {
         assert_eq!(h, before);
     }
 
-    fn engine() -> Native {
+    pub(super) fn engine() -> Native {
         Native {
             spec: "ollama/m".into(),
             hist: vec![],
@@ -1416,6 +1456,9 @@ mod tests {
             agent: None,
             dir: PathBuf::new(),
             disk: crate::sys::Queue::new(),
+            mcp: Arc::new(crate::mcp::Hub::new(crate::mcp::Paths::here())),
+            panel: None,
+            trusting: None,
         }
     }
 
@@ -1655,6 +1698,8 @@ mod tests {
             always: n.always.clone(),
             tx,
             ans,
+            mcp: None,
+            only: vec![],
         };
         (t, rx, atx)
     }

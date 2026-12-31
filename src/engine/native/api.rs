@@ -99,6 +99,7 @@ pub(crate) fn headers(api: Api, key: &str) -> Vec<(String, String)> {
 pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Value {
     match api {
         Api::Openai => {
+            let msgs: Vec<Value> = msgs.iter().map(plain_result).collect();
             let mut b = json!({
                 "model": model,
                 "messages": msgs,
@@ -191,6 +192,22 @@ fn part(p: &Value) -> Value {
     }
 }
 
+/// `m` for OpenAI's format, whose tool results are text only: a result with images, as an MCP
+/// tool gives it, keeps its text and says that the images stayed out.
+fn plain_result(m: &Value) -> Value {
+    let mut m = m.clone();
+    if m["role"] == "tool"
+        && let Value::Array(parts) = &m["content"]
+    {
+        let mut text: Vec<&str> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+        if parts.iter().any(|p| p["type"] == "image_url") {
+            text.push("[image not shown: this provider takes no images in tool results]");
+        }
+        m["content"] = json!(text.join("\n"));
+    }
+    m
+}
+
 /// Whether `text` is text of only spaces and line breaks, which Anthropic refuses as a block.
 fn blank(text: &Value) -> bool {
     text.as_str().is_some_and(|t| t.trim().is_empty())
@@ -227,7 +244,10 @@ fn anthropic(msgs: &[Value]) -> Vec<Value> {
             "tool" => (
                 "user",
                 vec![
-                    json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}),
+                    json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": match &m["content"] {
+                        Value::Array(a) => Value::Array(a.iter().filter(|p| !blank(&p["text"])).map(part).collect()),
+                        text => text.clone(),
+                    }}),
                 ],
             ),
             _ => continue,

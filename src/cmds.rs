@@ -231,7 +231,12 @@ const TABLE: &[Cmd] = &[
         Run::Noname(|a, _| a.taskscmd()),
     )
     .alias(&["bashes"]),
-    Cmd::claude("mcp", "mcp servers: reconnect, enable or disable"),
+    Cmd::new(
+        "mcp",
+        "mcp servers: reconnect, enable or disable",
+        Has::Where(|a| a.claude() || a.en.as_ref().is_some_and(|e| e.lists_mcp())),
+        Run::NonameBesidesClaude(|a, _| a.mcpopen()),
+    ),
     Cmd::new(
         "diff",
         "all changes in this workspace",
@@ -495,9 +500,10 @@ mod tests {
             ] {
                 assert!(v.iter().any(|x| x == c), "{e} lacks /{c}");
             }
-            for c in ["mcp", "profile", "codemode"] {
+            for c in ["profile", "codemode"] {
                 assert!(!v.iter().any(|x| x == c), "{e} lists /{c}");
             }
+            assert_eq!(v.iter().any(|x| x == "mcp"), e == "native", "{e}");
         }
     }
 
@@ -514,9 +520,9 @@ mod tests {
     #[test]
     fn a_command_of_claude_only_is_left_to_the_other_engine() {
         let mut a = engine("native");
-        assert!(!a.tablecmd("mcp", ""));
-        a.cmd("mcp");
-        assert!(toast(&a).contains("/mcp is not available with native"));
+        assert!(!a.tablecmd("remote-control", ""));
+        a.cmd("remote-control");
+        assert!(toast(&a).contains("/remote-control is not available with native"));
     }
 
     #[test]
