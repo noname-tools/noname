@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use serde_json::{Value, json};
 
 use super::{Acp, Ev};
-use crate::mcp::{Hub, Paths, visible};
+use crate::engine::sv;
+use crate::mcp::{Hub, Paths, Row, visible};
 
 /// What an ACP engine knows about MCP servers.
 pub(super) struct Servers {
@@ -17,6 +18,10 @@ pub(super) struct Servers {
     asking: VecDeque<String>,
     /// Whether the session waits for those answers before it opens.
     holding: bool,
+    /// Why the servers are not passed on, when they are not.
+    withheld: Option<String>,
+    /// Whether that was said.
+    told: bool,
 }
 
 impl Servers {
@@ -26,11 +31,17 @@ impl Servers {
             http: None,
             asking: VecDeque::new(),
             holding: false,
+            withheld: None,
+            told: false,
         }
     }
 
     pub(super) fn holding(&self) -> bool {
         self.holding
+    }
+
+    pub(super) fn withheld(&self) -> bool {
+        self.withheld.is_some()
     }
 
     /// Forgets the open questions without taking them as answered.
@@ -56,8 +67,39 @@ impl Servers {
 
     /// The `mcpServers` of a session.
     pub(super) fn list(&self) -> Value {
-        json!(self.hub.passed_on(self.http).0)
+        match self.withheld {
+            Some(_) => json!([]),
+            None => json!(self.hub.passed_on(self.http).0),
+        }
     }
+
+    /// The names of the servers in [`Servers::list`].
+    pub(super) fn names(&self) -> Vec<String> {
+        let list = self.list();
+        let servers = list.as_array().into_iter().flatten();
+        servers.map(|s| sv(s, "name")).collect()
+    }
+
+    /// The line that says why there are servers the agent does not get, the first time.
+    fn untold(&mut self, agent: &str) -> Option<Ev> {
+        let why = self.withheld.as_ref()?;
+        let rows = self.hub.passed_on(self.http).1;
+        let some = rows.iter().any(|r| r.state != "disabled");
+        (some && !std::mem::replace(&mut self.told, true)).then(|| {
+            Ev::Sys(format!(
+                "your MCP servers are not passed to {agent}, which would not ask before their tools: {why}"
+            ))
+        })
+    }
+}
+
+/// The panel rows as they are when noname keeps all servers from the agent.
+pub(super) fn shown(mut rows: Vec<Row>, withheld: bool) -> Vec<Row> {
+    if withheld {
+        let passed = rows.iter_mut().filter(|r| r.state.starts_with("passed on"));
+        passed.for_each(|r| r.state = "not passed on  ·  it would not ask".into());
+    }
+    rows
 }
 
 impl Acp {
@@ -65,8 +107,12 @@ impl Acp {
     /// first, with what came up while reading, or `None` when the session can open.
     pub(super) fn ask_servers(&mut self) -> Option<Vec<Ev>> {
         self.servers.hub.reload();
-        self.servers.asking = self.servers.hub.unasked().into();
+        self.servers.asking = match self.servers.withheld {
+            Some(_) => VecDeque::new(),
+            None => self.servers.hub.unasked().into(),
+        };
         let mut out: Vec<Ev> = self.servers.lines().collect();
+        out.extend(self.servers.untold(&self.name));
         let question = self.servers.question();
         self.servers.holding = question.is_some();
         match question {
@@ -79,6 +125,11 @@ impl Acp {
                 None
             }
         }
+    }
+
+    /// Keeps the MCP servers from the agent, for the reason `why`, or passes them on again.
+    pub(crate) fn withhold_mcp(&mut self, why: Option<String>) {
+        self.servers.withheld = why;
     }
 
     /// Takes the answer to a question about a server, `None` when none waits for one.
@@ -139,6 +190,7 @@ impl Acp {
         let lines: Vec<Ev> = self.servers.lines().collect();
         self.notes.extend(lines);
         let rows = self.servers.hub.passed_on(self.servers.http).1;
+        let rows = shown(rows, self.servers.withheld.is_some());
         self.notes.push(Ev::Mcp(Ok(rows)));
         note
     }

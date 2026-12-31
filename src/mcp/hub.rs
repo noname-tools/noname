@@ -281,7 +281,7 @@ fn digest(s: &str) -> String {
 }
 
 /// The server part of the tool names of `server`: without `__`, which ends it.
-fn server_part(server: &str) -> String {
+pub(crate) fn server_part(server: &str) -> String {
     let mut s = safe(server);
     while s.contains("__") {
         s = s.replace("__", "_");
@@ -291,7 +291,12 @@ fn server_part(server: &str) -> String {
 }
 
 /// A name for the tool that every API takes and no other one has.
-fn tool_name(server: &str, raw_server: &str, tool: &str, taken: &HashSet<String>) -> String {
+pub(crate) fn tool_name(
+    server: &str,
+    raw_server: &str,
+    tool: &str,
+    taken: &HashSet<String>,
+) -> String {
     let name = format!("mcp__{server}__{}", safe(tool));
     if name.len() <= NAME && !taken.contains(&name) {
         return name;

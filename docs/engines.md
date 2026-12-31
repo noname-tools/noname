@@ -175,17 +175,27 @@ When your `codex` has no `app-server`, or it does not start, noname runs `codex 
 
 noname starts `opencode acp` once and talks to it over ACP for the whole session, so opencode can ask before it acts. You answer in the chat with `y`, `n`, `a` or `p`, and noname's [permission rules](chat.md#permission-rules) and modes answer for you the same way as for [ACP agents](#acp-agents). In plan mode noname also switches opencode to its `plan` agent.
 
-opencode allows most things on its own. So that there is something to answer, noname starts it with inline config in `OPENCODE_CONFIG_CONTENT` that makes edits, commands and access outside the project ask. It only turns an allow for everything into a question: what your own config denies stays denied, an allow for one command or folder stays, and none of your files change. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone, and opencode asks only where your config says so.
+opencode allows most things on its own. So that there is something to answer, noname starts it with inline config in `OPENCODE_CONFIG_CONTENT` that makes edits, commands, access outside the project and MCP tools ask. It only turns an allow for everything into a question: what your own config denies stays denied, an allow for one command or folder stays, and none of your files change. The rule for MCP tools also covers opencode's own tools with `_` in their name, such as `generate_image`. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone, and opencode asks only where your config says so.
 
 - **Models:** the tab lists what `opencode models` prints. Picking one switches, and so does `/models PROVIDER/MODEL`.
 - **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
 - **Rewind:** noname restores the files from its snapshot, and forks the session through `opencode api`, before the oldest dropped message.
 - **Commands:** `/models`, `/sessions`, `/agents`, `/mcps`, `/stats`, plus opencode's own commands and skills.
-- **MCP servers:** noname passes its [MCP servers](#mcp-servers) on, next to the ones in your opencode config. `/mcp` shows what noname passes on, `/mcps` what opencode says. opencode does not ask before it calls their tools unless your config says so.
+- **MCP servers:** noname passes its [MCP servers](#mcp-servers) on, next to the ones in your opencode config. `/mcp` shows what noname passes on, `/mcps` what opencode says. See [MCP tools on opencode](#mcp-tools-on-opencode).
 - **Arguments:** noname reads `-c`, `-r` or `-s`, `-m`, `--agent` and `--variant`. `opencode acp` takes no others, so the chat names the ones it left out.
 - **Questions:** opencode's question tool does not work. opencode is told that the question could not be shown.
 
-If `opencode acp` does not start, noname says so once and goes on with one `opencode run --format json` per message, continuing the session with `-s ID`. `opencode run` cannot ask. Without `--auto` it rejects every permission request, and the tool call shows "not allowed here, use auto or bypass mode".
+#### MCP tools on opencode
+
+opencode asks before every call of an MCP tool, from noname's servers and from your opencode config. The tool has the name it has on noname's own agent, `mcp__SERVER__TOOL`, so [rules](chat.md#permission-rules) and `p` work for it. Default, accept edits and plan ask, auto and bypass run it unless a deny or ask rule says otherwise.
+
+opencode would keep an "always" in its database for good, so noname only ever answers "once" and remembers `a` itself until the session ends, for every kind of call: deny rules and plan mode still count. What you allowed for good in opencode itself runs without a question.
+
+- noname turns the Code Mode of opencode 2 off, because a call from inside it does not say which tool it is. MCP tools are then offered to the model directly.
+- Where the server cannot be told from the name opencode gives, for example with servers `a` and `a_b`, the question shows that name, deny and ask rules check every reading of it and no allow rule matches.
+- Where noname cannot make opencode ask, because you set `OPENCODE_CONFIG_CONTENT` or opencode's settings could not be read, it does not pass its servers on and says so. The servers of your opencode config then ask only where that config says so.
+
+If `opencode acp` does not start, noname says so once and goes on with one `opencode run --format json` per message, continuing the session with `-s ID`. `opencode run` cannot ask, and noname passes it no MCP servers; those of your opencode config run as that config says. Without `--auto` it rejects every permission request, and the tool call shows "not allowed here, use auto or bypass mode".
 
 | Mode | `opencode run` runs with |
 |---|---|
@@ -340,7 +350,7 @@ Every call of a tool is decided by the [permission rules](chat.md#permission-rul
 
 ### With ACP agents
 
-noname passes the servers on when it opens or loads a session, and the agent runs them itself. HTTP servers only go to an agent that says it takes them; `/mcp` shows what is passed on. The agent gets the env and header values of the servers. It decides itself when to ask before a call, and noname answers as the [table above](#acp-agents) says. Changes in `/mcp` and in the files count from the next session, so send `/clear`.
+noname passes the servers on when it opens or loads a session, and the agent runs them itself. HTTP servers only go to an agent that says it takes them; `/mcp` shows what is passed on. The agent gets the env and header values of the servers. It decides itself when to ask before a call, except that noname makes [opencode](#mcp-tools-on-opencode) always ask, and noname answers as the [table above](#acp-agents) says. Changes in `/mcp` and in the files count from the next session, so send `/clear`.
 
 ### Codex
 

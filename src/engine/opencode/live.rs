@@ -49,6 +49,9 @@ impl Held {
     }
 }
 
+/// Why noname cannot make opencode ask before MCP tools when the user brings their own settings.
+const OWN_CONFIG: &str = "OPENCODE_CONFIG_CONTENT is set, unset it to use them";
+
 /// What has to be found out before `opencode acp` starts.
 struct Prepared {
     /// The inline configuration, `None` when the user brings their own.
@@ -175,8 +178,12 @@ impl Live {
             acp.choices.choose(Set::Effort, v);
         }
         acp.choices.unplanned = Some("build");
+        acp.remember_always_here();
         if let Some(s) = &a.session {
             acp.resume(s);
+        }
+        if std::env::var_os(perm::VAR).is_some() {
+            acp.withhold_mcp(Some(OWN_CONFIG.into()));
         }
         let latest = a.latest && a.session.is_none();
         let mut notes = vec![];
@@ -245,17 +252,23 @@ impl Live {
             return;
         };
         self.acp.vars.clear();
-        match p.config {
-            Ok(Some(c)) => self.acp.vars.push((perm::VAR, c)),
-            Ok(None) => {}
+        let withheld = match p.config {
+            Ok(Some(c)) => {
+                self.acp.vars.push((perm::VAR, c));
+                None
+            }
+            Ok(None) => Some(OWN_CONFIG),
             Err(why) => {
                 if !std::mem::replace(&mut self.said_unread, true) {
                     out.push(Ev::Sys(format!(
                         "opencode asks only where its own settings say so, they could not be read: {why}"
                     )));
                 }
+                Some("its settings could not be read")
             }
-        }
+        };
+        self.acp.withhold_mcp(withheld.map(String::from));
+        self.acp.names_mcp_by_server(own(&self.program).mcp);
         if std::mem::take(&mut self.latest) {
             match p.latest {
                 Ok(Some(s)) => self.acp.resume(&s),

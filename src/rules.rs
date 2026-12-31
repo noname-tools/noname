@@ -973,6 +973,15 @@ impl Rules {
         }
     }
 
+    /// Adds allow rules that count for this set of rules only and are written nowhere. With a
+    /// broken rules file they do not count either.
+    pub(crate) fn also_allow(&mut self, rules: &[String]) {
+        if self.broken.is_none() {
+            let rules = rules.iter().filter_map(|s| Rule::new(s, &self.top));
+            self.allow.extend(rules);
+        }
+    }
+
     /// What the rules say about `req` in permission mode `mode`.
     pub(crate) fn judge(&self, req: &Request, mode: usize) -> Ruling {
         let acts: Vec<Seen> = req.acts.iter().map(|a| self.look(a)).collect();

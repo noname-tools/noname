@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::super::Want;
 use super::*;
 use crate::engine::{Engine, Prompt};
+use crate::mcp::Row;
 use crate::mcp::fake::hub;
 use crate::scratch::Scratch;
 
@@ -224,4 +225,50 @@ fn a_branch_keeps_the_servers_and_a_side_question_gets_none() {
     assert!(names(&forks[1]).is_empty());
     let rows = e.mcp_servers().expect("acp lists them");
     assert!(rows().is_ok());
+}
+
+#[test]
+fn servers_are_kept_from_an_agent_that_would_not_ask_before_their_tools() {
+    let (mut e, s, _dir) = agent();
+    e.withhold_mcp(Some("it has no way to".into()));
+    say(&mut e);
+    let out = initialized(&mut e, true);
+    assert_eq!(asked(&out).len(), 0);
+    assert_eq!(s.methods(), ["initialize", "session/new"]);
+    assert!(names(&s.sent()[1]).is_empty());
+    assert!(e.servers.names().is_empty());
+    let line = "your MCP servers are not passed to opencode, which would not ask before their tools: it has no way to";
+    let said = |out: &[Ev]| {
+        let is = |ev: &&Ev| matches!(ev, Ev::Sys(t) if t == line);
+        out.iter().filter(is).count()
+    };
+    let mut all = out;
+    all.extend(e.notes());
+    assert_eq!(said(&all), 1);
+    e.reset();
+    assert!(e.ask_servers().is_none());
+    assert_eq!(said(&e.notes()), 0);
+
+    assert_eq!(e.mcp_panel(None), None);
+    let rows = e.notes().into_iter().find_map(|ev| match ev {
+        Ev::Mcp(Ok(rows)) => Some(rows),
+        _ => None,
+    });
+    let states: Vec<String> = rows.unwrap().into_iter().map(|r| r.state).collect();
+    assert!(
+        !states.iter().any(|s| s.starts_with("passed on")),
+        "{states:?}"
+    );
+
+    let row = |state: &str| Row {
+        name: "a".into(),
+        state: state.into(),
+        log: vec![],
+    };
+    let kept = shown(vec![row("passed on"), row("disabled")], true);
+    let states: Vec<&str> = kept.iter().map(|r| &*r.state).collect();
+    assert_eq!(states, ["not passed on  ·  it would not ask", "disabled"]);
+
+    e.withhold_mcp(None);
+    assert!(!e.servers.names().is_empty());
 }
