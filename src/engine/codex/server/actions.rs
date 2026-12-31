@@ -162,6 +162,7 @@ impl Server {
                         req,
                         id: None,
                         stopped: None,
+                        silent: Some(std::time::Instant::now()),
                     });
                 }
                 Action::Name(name) => {
@@ -240,6 +241,13 @@ impl Server {
         match (w, error) {
             (Want::Compact, Some(m)) if self.turn.as_ref().is_some_and(|t| t.req == id) => {
                 self.fail(format!("codex did not compact: {m}  ·  try /compact again"))
+            }
+            (Want::Compact, None) => {
+                let turn = self.turn.as_mut().filter(|t| t.req == id);
+                if let Some(t) = turn.filter(|t| t.silent.is_some()) {
+                    t.silent = Some(std::time::Instant::now());
+                }
+                vec![]
             }
             (Want::Name, Some(m)) => vec![Ev::Sys(format!(
                 "codex did not name the session: {m}  ·  try /rename again"

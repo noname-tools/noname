@@ -25,6 +25,8 @@ use self::actions::{Action, Side};
 const HANDSHAKE: Duration = Duration::from_secs(30);
 /// How long a stopped turn may take to end before the app-server is started anew.
 const STOPPING: Duration = Duration::from_secs(10);
+/// How long codex may stay silent after it was asked to compact.
+const SILENT: Duration = Duration::from_secs(60);
 /// The most bytes of a running item's output kept.
 const OUTPUT: usize = 8192;
 
@@ -85,6 +87,8 @@ struct Turn {
     id: Option<String>,
     /// When the user stopped it; the rest of it is not shown.
     stopped: Option<Instant>,
+    /// Since when a compaction codex was asked for has shown no sign of running.
+    silent: Option<Instant>,
 }
 
 /// An item of the running turn, with what streamed in for it.
@@ -357,7 +361,27 @@ impl Server {
         if self.conn.is_some() && !self.ready && self.since.elapsed() > HANDSHAKE {
             v.extend(self.ended("it did not answer".into()));
         }
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|t| t.silent.is_some_and(|s| s.elapsed() > SILENT))
+        {
+            v.extend(self.give_up_compaction());
+        }
         v
+    }
+
+    /// Ends a compaction that codex never ran.
+    fn give_up_compaction(&mut self) -> Vec<Ev> {
+        if self.turn.as_ref().is_some_and(|t| t.stopped.is_some()) {
+            self.turn = None;
+            self.flush();
+            return vec![];
+        }
+        let limit = SILENT.as_secs();
+        self.fail(format!(
+            "codex did not start compacting within {limit} s  ·  try /compact again"
+        ))
     }
 
     pub(super) fn ingest(&mut self, e: Value) -> Vec<Ev> {
@@ -551,6 +575,7 @@ impl Server {
             req,
             id: None,
             stopped: None,
+            silent: None,
         });
     }
 
@@ -714,6 +739,11 @@ impl Server {
         let of_a_subagent = thread.is_some_and(|t| Some(t) != self.tid.as_deref());
         if of_a_subagent {
             return vec![];
+        }
+        if (method == "turn/started" || method.starts_with("item/"))
+            && let Some(t) = &mut self.turn
+        {
+            t.silent = None;
         }
         match method {
             "account/rateLimits/updated" => limits(p),
@@ -1198,6 +1228,14 @@ impl Server {
         self.since = Instant::now()
             .checked_sub(HANDSHAKE * 2)
             .expect("the machine runs for a minute");
+    }
+
+    /// Makes a silent compaction look overdue.
+    #[cfg(test)]
+    pub(super) fn expire_compaction(&mut self) {
+        if let Some(t) = self.turn.as_mut().filter(|t| t.silent.is_some()) {
+            t.silent = Instant::now().checked_sub(SILENT * 2);
+        }
     }
 
     /// The output of a test connection and the folder of its thread.

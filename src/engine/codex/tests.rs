@@ -1177,6 +1177,78 @@ fn compact_runs_as_a_turn_of_the_thread() {
     assert!(!a.busy);
 }
 
+/// A codex that has had one turn and was asked to compact, and has answered that.
+fn compacting() -> (Codex, Sink) {
+    let s = Sink::default();
+    let mut c = Codex::launched(nowhere(), vec![]);
+    c.server.connect(s.clone(), &cwd());
+    let p = Prompt {
+        text: "go",
+        imgs: &[],
+        mode: 0,
+        t: 0,
+        effort: "",
+    };
+    c.send(&p).expect("sent");
+    for r in [
+        json!({"id": 1, "result": {}}),
+        json!({"id": 2, "result": {"config": {}}}),
+        json!({"id": 3, "result": {"data": []}}),
+        json!({"id": 4, "result": {"thread": {"id": "t1"}, "model": "m1"}}),
+        json!({"id": 5, "result": {"turn": {"id": "u1"}}}),
+        json!({"method": "turn/completed",
+            "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed"}}}),
+    ] {
+        c.ingest(r);
+    }
+    c.compact("").expect("asked");
+    c.ingest(json!({"id": 6, "result": {}}));
+    assert_eq!(s.params("thread/compact/start").len(), 1);
+    (c, s)
+}
+
+#[test]
+fn a_compaction_codex_never_runs_does_not_stay_busy() {
+    let (mut c, _s) = compacting();
+    assert!(c.poll().is_empty(), "it still has time");
+    c.server.expire_compaction();
+    let v = c.poll();
+    assert!(matches!(&v[..], [Ev::Err(t), Ev::Failed, Ev::Done]
+            if t == "codex did not start compacting within 60 s  ·  try /compact again"),);
+    assert!(c.poll().is_empty());
+}
+
+#[test]
+fn a_compaction_that_shows_a_sign_of_running_has_all_the_time() {
+    for method in ["turn/started", "item/started"] {
+        let (mut c, _s) = compacting();
+        c.ingest(
+            json!({"method": method, "params": {"threadId": "t1", "turnId": "u2",
+            "turn": {"id": "u2"}, "item": {"id": "i", "type": "contextCompaction"}}}),
+        );
+        c.server.expire_compaction();
+        assert!(c.poll().is_empty(), "{method}");
+    }
+}
+
+#[test]
+fn a_silent_compaction_that_was_stopped_lets_the_next_message_go() {
+    let (mut c, s) = compacting();
+    c.stop();
+    let p = Prompt {
+        text: "on",
+        imgs: &[],
+        mode: 0,
+        t: 0,
+        effort: "",
+    };
+    c.send(&p).expect("sent");
+    assert_eq!(s.params("turn/start").len(), 1);
+    c.server.expire_compaction();
+    assert!(c.poll().is_empty());
+    assert_eq!(s.params("turn/start").len(), 2);
+}
+
 #[test]
 fn a_refused_compaction_ends_with_why() {
     let (mut a, _) = running(0);
