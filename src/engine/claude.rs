@@ -51,6 +51,9 @@ pub(crate) struct Lv {
     asked: Vec<(usize, String, bool)>,
     /// Mode changes Claude has not confirmed, as (request id, mode before it).
     pm: Vec<(String, usize)>,
+    /// Effort changes Claude has not answered, as (request id, level shown before it, `--effort`
+    /// of the restart arguments before it).
+    effort_asked: Vec<(String, String, Option<String>)>,
     /// Code Mode messages that wait for the running turn to end, because the session starts again after it.
     #[cfg(unix)]
     held: Vec<(String, crate::engine::Pics)>,
@@ -1197,7 +1200,7 @@ fn spawn(args: &[String]) -> io::Result<(Child, crate::sys::Pipe, Receiver<Value
             "true",
             "--include-hook-events",
         ])
-        .args(args)
+        .args(claude_flags(args))
         .args(cm_settings(
             codemode() && resumes(args),
             args.iter()
@@ -1218,7 +1221,7 @@ fn spawn(args: &[String]) -> io::Result<(Child, crate::sys::Pipe, Receiver<Value
     Ok((c, i, rx))
 }
 
-fn with_opt(args: &[String], n: &str, v: &str) -> Vec<String> {
+fn without_opt(args: &[String], n: &str) -> Vec<String> {
     let mut o = vec![];
     let mut it = args.iter();
     while let Some(x) = it.next() {
@@ -1228,8 +1231,23 @@ fn with_opt(args: &[String], n: &str, v: &str) -> Vec<String> {
             o.push(x.clone());
         }
     }
+    o
+}
+
+fn with_opt(args: &[String], n: &str, v: &str) -> Vec<String> {
+    let mut o = without_opt(args, n);
     o.extend([n.into(), v.into()]);
     o
+}
+
+/// `args` as claude takes them. `--effort auto` only records that the user chose Claude's own level,
+/// so that a restart does not add the saved default; claude does not know that value.
+fn claude_flags(args: &[String]) -> Vec<String> {
+    if fval(args, &["--effort"]).is_some_and(|v| v.eq_ignore_ascii_case("auto")) {
+        without_opt(args, "--effort")
+    } else {
+        args.to_vec()
+    }
 }
 
 fn with_model(args: &[String], v: &str) -> Vec<String> {
@@ -1248,7 +1266,7 @@ fn with_mode(args: &[String], m: &str) -> Vec<String> {
 /// The start flags `args` as a Code Mode session takes them, with permission mode `mode` and, where
 /// given, another model and effort.
 fn cm_flags(args: &[String], mode: &str, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
-    let mut f = with_mode(&fresh(args), mode);
+    let mut f = with_mode(&claude_flags(&fresh(args)), mode);
     if let Some(v) = model {
         f = with_model(&f, v);
     }
@@ -1641,20 +1659,134 @@ impl App {
         self.ctrl("get", json!({"subtype": "get_settings"}));
     }
 
-    pub(crate) fn seteffort(&mut self, v: &str) {
-        self.effs = v.to_string();
+    /// The effort levels of the current model, or all of [`crate::EFF`] when they are not known.
+    pub(crate) fn effort_levels(&self) -> Vec<String> {
+        let model = clr(&self.en)
+            .and_then(|l| fval(&l.args, &["--model"]))
+            .filter(|m| !m.is_empty())
+            .or_else(|| self.cset["applied"]["model"].as_str().map(str::to_string))
+            .unwrap_or_else(|| match MID_ALL.get(self.model) {
+                Some(m) if !self.claude() => m.0.into(),
+                _ => "default".into(),
+            });
+        let model = model.as_str();
+        let reported = self.cinfo["models"].as_array().and_then(|ms| {
+            ms.iter()
+                .find(|m| m["value"] == model || m["resolvedModel"] == model)
+        });
+        let listed = self.models.iter().find(|m| m.0 == model);
+        reported
+            .map(|m| {
+                m["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| listed.map(|m| m.3.clone()))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| EFF.iter().map(|x| x.to_string()).collect())
+    }
+
+    /// `/effort TEXT`: switches to one of the current model's levels, to `auto`, or turns `ultracode`
+    /// on or off, in any case. Any other text changes nothing and names these in the chat.
+    pub(crate) fn seteffort(&mut self, typed: &str) {
+        let words: Vec<&str> = typed.split_whitespace().collect();
+        let word = words.join(" ").to_lowercase();
+        let mut levels = self.effort_levels();
+        let ultracode = self.cset["applied"]["ultracodeAvailable"] != false;
+        match word.as_str() {
+            "auto" | "unset" => {
+                self.apply_effort("", Some("auto"), json!({"effortLevel": null}));
+                self.toast("effort  auto");
+            }
+            "ultracode" | "ultracode on" if ultracode => {
+                let settings = json!({"effortLevel": "ultracode"});
+                self.apply_effort("ultracode", Some("ultracode"), settings);
+                self.toast("effort  ultracode");
+            }
+            "ultracode off" => {
+                let kept = Some(self.effs.clone())
+                    .filter(|e| EFF.contains(&e.as_str()))
+                    .unwrap_or_else(|| "xhigh".into());
+                let restart = clr(&self.en)
+                    .and_then(|l| fval(&l.args, &["--effort"]))
+                    .filter(|v| v == "ultracode")
+                    .map(|_| kept.clone());
+                self.apply_effort(&kept, restart.as_deref(), json!({"ultracode": false}));
+                self.toast("ultracode  off");
+            }
+            _ if levels.contains(&word) => {
+                self.apply_effort(&word, Some(&word), json!({"effortLevel": word}));
+                self.toast(format!("effort  {word}"));
+            }
+            _ => {
+                levels.push("auto".into());
+                if ultracode {
+                    levels.push("ultracode".into());
+                }
+                let last = levels.pop().unwrap_or_default();
+                self.bs.push(B::Sys(format!(
+                    "unknown effort level  {}  ·  use {} or {last}",
+                    one(typed, 40),
+                    levels.join(", ")
+                )));
+            }
+        }
+    }
+
+    /// Shows effort `shown`, hands `settings` to claude and makes `restart`, when given, the
+    /// `--effort` of its restart arguments.
+    fn apply_effort(&mut self, shown: &str, restart: Option<&str>, settings: Value) {
+        let shown_before = std::mem::replace(&mut self.effs, shown.to_string());
+        let mut restart_before = None;
         if let Some(l) = cl(&mut self.en) {
+            restart_before = fval(&l.args, &["--effort"]);
             // /clear and resume restart claude with these args, so they must carry the new effort
-            l.args = with_opt(&l.args, "--effort", v);
+            if let Some(v) = restart {
+                l.args = with_opt(&l.args, "--effort", v);
+            }
             l.cre = true;
         }
         if self.claude() {
             self.ctrl(
                 "eff",
-                json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": v}}),
+                json!({"subtype": "apply_flag_settings", "settings": settings}),
             );
+            if let Some(l) = cl(&mut self.en) {
+                l.effort_asked
+                    .push((format!("eff-{}", l.rid), shown_before, restart_before));
+            }
         }
-        self.toast(format!("effort  {v}"));
+    }
+
+    /// Claude answered effort change `id`: with `err` it refused, so the effort before it counts again.
+    fn effort_answered(&mut self, id: &str, err: Option<&str>) {
+        let Some(l) = cl(&mut self.en) else { return };
+        let Some(i) = l.effort_asked.iter().position(|x| x.0 == id) else {
+            return;
+        };
+        let (_, shown, restart) = l.effort_asked.remove(i);
+        let Some(err) = err else { return };
+        if let Some(later) = l.effort_asked.get_mut(i) {
+            later.1 = shown;
+            later.2 = restart;
+            return;
+        }
+        l.args = match &restart {
+            Some(v) => with_opt(&l.args, "--effort", v),
+            None => without_opt(&l.args, "--effort"),
+        };
+        l.cre = true;
+        let note = if shown.is_empty() {
+            "effort not changed".to_string()
+        } else {
+            format!("effort stays {shown}")
+        };
+        self.effs = shown;
+        self.bs
+            .push(B::Sys(format!("{note}  ·  {}", one(err, 200))));
     }
 
     pub(crate) fn mcpact(&mut self, name: &str, toggle: bool) {
@@ -2853,6 +2985,7 @@ impl App {
             uid: HashMap::new(),
             asked: vec![],
             pm: vec![],
+            effort_asked: vec![],
             #[cfg(unix)]
             held: vec![],
             rwp: None,
@@ -3111,7 +3244,7 @@ impl App {
                 let v = self.pickmodel(arg.trim()).unwrap_or_default();
                 self.setmodel(&v);
             }
-            "effort" if arg.is_empty() => self.effortpicker(),
+            "effort" if arg.trim().is_empty() => self.effortpicker(),
             "effort" => self.seteffort(arg.trim()),
             "mcp" if arg.is_empty() => {
                 self.ctrl("mcs", json!({"subtype": "mcp_status"}));
@@ -3220,9 +3353,6 @@ impl App {
             _ => {
                 if !self.revive() {
                     return;
-                }
-                if c == "effort" && !arg.is_empty() {
-                    self.effs = arg.to_string();
                 }
                 if !self.busy {
                     self.t0 = self.t;
@@ -4580,7 +4710,11 @@ impl App {
                 } else if id.starts_with("pm-") {
                     let err = (r["subtype"] == "error").then(|| sv(r, "error"));
                     self.pmdone(&id, err.as_deref());
-                } else if id.starts_with("mdl-") || id.starts_with("eff-") {
+                } else if id.starts_with("mdl-") {
+                    self.syncset();
+                } else if id.starts_with("eff-") {
+                    let err = (r["subtype"] == "error").then(|| sv(r, "error"));
+                    self.effort_answered(&id, err.as_deref());
                     self.syncset();
                 } else if id.starts_with("smc-") {
                     self.cmcp = p.clone();
@@ -5187,6 +5321,7 @@ impl App {
             uid,
             asked: vec![],
             pm: vec![],
+            effort_asked: vec![],
             #[cfg(unix)]
             held: vec![],
             rwp: None,
@@ -5842,6 +5977,7 @@ mod queue_tests {
             uid: HashMap::new(),
             asked: vec![],
             pm: vec![],
+            effort_asked: vec![],
             #[cfg(unix)]
             held: vec![],
             rwp: None,
@@ -7818,6 +7954,176 @@ mod queue_tests {
         let ar = clr(&a.en).map(|l| l.args.clone()).unwrap_or_default();
         let _ = sent(a, cat);
         assert_eq!(ar, vec!["--permission-mode".to_string(), "default".into()]);
+    }
+
+    fn effort_app(args: &[&str]) -> (App, Child) {
+        let (mut a, cat) = fake();
+        cl(&mut a.en).expect("claude runs").args = args.iter().map(|x| x.to_string()).collect();
+        a.effs = "high".into();
+        a.cinfo = json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+            {"value": "small", "resolvedModel": "claude-small-1", "supportedEffortLevels": ["low", "high"]},
+            {"value": "plain", "resolvedModel": "claude-plain-1"},
+        ]});
+        (a, cat)
+    }
+
+    fn restart_args(a: &App) -> String {
+        clr(&a.en).map(|l| l.args.join(" ")).unwrap_or_default()
+    }
+
+    fn applied(v: &[Value]) -> Vec<Value> {
+        v.iter()
+            .filter(|x| x["request"]["subtype"] == "apply_flag_settings")
+            .map(|x| x["request"]["settings"].clone())
+            .collect()
+    }
+
+    fn last_note(a: &App) -> &str {
+        match a.bs.last() {
+            Some(B::Sys(t)) => t,
+            x => panic!("no note: {x:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_effort_level_changes_nothing() {
+        let (mut a, cat) = effort_app(&["--effort", "high"]);
+        for typo in ["hgih", "high please", "ultracode maybe", "\"high\""] {
+            a.lcmd(&format!("effort {typo}"));
+            assert_eq!(a.effs, "high", "{typo}");
+            assert_eq!(restart_args(&a), "--effort high", "{typo}");
+            let note = last_note(&a);
+            assert!(note.contains(typo), "{note}");
+            assert!(
+                note.contains("low, medium, high, xhigh, max, auto or ultracode"),
+                "{note}"
+            );
+        }
+        a.lcmd("effort   ");
+        assert!(a.pk.as_ref().is_some_and(|p| p.kind == 1));
+        assert_eq!(a.effs, "high");
+        assert!(applied(&sent(a, cat)).is_empty());
+    }
+
+    #[test]
+    fn an_effort_level_counts_in_any_case() {
+        let (mut a, cat) = effort_app(&["--effort=low"]);
+        a.lcmd("effort  XHigh ");
+        assert_eq!(a.effs, "xhigh");
+        assert_eq!(restart_args(&a), "--effort xhigh");
+        assert_eq!(applied(&sent(a, cat)), [json!({"effortLevel": "xhigh"})]);
+    }
+
+    #[test]
+    fn effort_levels_are_those_of_the_current_model() {
+        for args in [
+            &["--model", "small"][..],
+            &["--model=small"],
+            &["--model", "claude-small-1"],
+        ] {
+            let (mut a, _c) = effort_app(args);
+            a.lcmd("effort max");
+            assert_eq!(a.effs, "high", "{args:?}");
+            assert!(last_note(&a).contains("use low, high, auto"), "{args:?}");
+            a.lcmd("effort LOW");
+            assert_eq!(a.effs, "low", "{args:?}");
+        }
+        let (mut a, _c) = effort_app(&[]);
+        a.cset = json!({"applied": {"model": "claude-small-1"}});
+        a.lcmd("effort max");
+        assert_eq!(a.effs, "high");
+        a.effortpicker();
+        assert_eq!(a.pk.as_ref().map(|p| p.items.len()), Some(2));
+        for args in [&["--model", "plain"][..], &["--model", "not-listed"], &[]] {
+            let (mut a, _c) = effort_app(args);
+            a.lcmd("effort max");
+            assert_eq!(a.effs, "max", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn effort_auto_resets_to_the_level_of_claude() {
+        for word in ["auto", "Auto", "unset"] {
+            let (mut a, cat) = effort_app(&["--effort", "high"]);
+            a.lcmd(&format!("effort {word}"));
+            assert_eq!(a.effs, "", "{word}");
+            let args = clr(&a.en).map(|l| l.args.clone()).unwrap_or_default();
+            assert_eq!(args, ["--effort", "auto"], "{word}");
+            let f = cm_flags(&args, "plan", None, None);
+            assert_eq!(f, ["--permission-mode", "plan"], "{word}");
+            assert_eq!(applied(&sent(a, cat)), [json!({"effortLevel": null})]);
+        }
+    }
+
+    #[test]
+    fn effort_takes_ultracode_on_and_off() {
+        let (mut a, cat) = effort_app(&[]);
+        a.lcmd("effort UltraCode");
+        assert_eq!(restart_args(&a), "--effort ultracode");
+        a.effs = "xhigh".into();
+        a.lcmd("effort ultracode  off");
+        assert_eq!(a.effs, "xhigh");
+        assert_eq!(restart_args(&a), "--effort xhigh");
+        a.lcmd("effort ultracode on");
+        assert_eq!(a.effs, "ultracode");
+        assert_eq!(
+            applied(&sent(a, cat)),
+            [
+                json!({"effortLevel": "ultracode"}),
+                json!({"ultracode": false}),
+                json!({"effortLevel": "ultracode"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn ultracode_is_refused_where_claude_does_not_offer_it() {
+        let (mut a, cat) = effort_app(&[]);
+        a.cset = json!({"applied": {"ultracodeAvailable": false}});
+        a.lcmd("effort ultracode");
+        assert_eq!(a.effs, "high");
+        assert!(last_note(&a).ends_with("xhigh, max or auto"));
+        assert!(applied(&sent(a, cat)).is_empty());
+    }
+
+    #[test]
+    fn a_refused_effort_change_goes_back() {
+        let no = |id: &str| json!({"type": "control_response", "response": {"subtype": "error", "request_id": id, "error": "not allowed here"}});
+        let ok = |id: &str| json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {}}});
+        let (mut a, _c) = effort_app(&["--model", "default"]);
+        a.lcmd("effort max");
+        a.ev(no("eff-1"));
+        assert_eq!(a.effs, "high");
+        assert_eq!(restart_args(&a), "--model default");
+        let note = a.bs.iter().rev().find_map(|b| match b {
+            B::Sys(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert!(
+            note.as_ref()
+                .is_some_and(|t| t.contains("high") && t.contains("not allowed here")),
+            "{note:?}"
+        );
+
+        let (mut a, _c) = effort_app(&["--effort", "high"]);
+        a.lcmd("effort low");
+        a.lcmd("effort max");
+        a.ev(ok("eff-1"));
+        let ask = clr(&a.en).map(|l| l.rid).unwrap_or_default() - 1;
+        a.ev(no(&format!("eff-{ask}")));
+        assert_eq!(a.effs, "low");
+        assert_eq!(restart_args(&a), "--effort low");
+
+        let (mut a, _c) = effort_app(&["--effort", "high"]);
+        a.lcmd("effort low");
+        a.lcmd("effort max");
+        a.ev(no("eff-1"));
+        assert_eq!(a.effs, "max");
+        let ask = clr(&a.en).map(|l| l.rid).unwrap_or_default() - 1;
+        a.ev(no(&format!("eff-{ask}")));
+        assert_eq!(a.effs, "high");
+        assert_eq!(restart_args(&a), "--effort high");
     }
 
     #[test]

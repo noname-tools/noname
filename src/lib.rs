@@ -3169,14 +3169,7 @@ impl App {
 
     /// Opens the effort picker.
     pub fn effortpicker(&mut self) {
-        let cur = MID_ALL.get(self.model).map(|x| x.0).unwrap_or("");
-        let lv: Vec<String> = self
-            .models
-            .iter()
-            .find(|m| m.0 == cur)
-            .map(|m| m.3.clone())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| EFF.iter().map(|x| x.to_string()).collect());
+        let lv = self.effort_levels();
         let sel = lv.iter().position(|x| *x == self.effs).unwrap_or(0);
         let items = lv
             .iter()

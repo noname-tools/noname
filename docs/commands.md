@@ -12,7 +12,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/model` | Opens the model picker, with a tab for each engine or provider. Picking a model on another engine switches to it, and the chat comes along. | All |
 | `/model NAME` | Switches the Claude model right away. `NAME` can be the model id, its display name, or the start of it, such as `opus` or `sonnet`. A name noname does not know goes to Claude Code as it is. | Claude Code, Codex, native (see below) |
 | `/effort` | Opens the effort picker. | Claude Code |
-| `/effort LEVEL` | Sets the effort: `low`, `medium`, `high`, `xhigh` or `max`. | Claude Code |
+| `/effort LEVEL` | Sets the effort, in any case: one of the levels of the current model (`low`, `medium`, `high`, `xhigh` or `max` when they are not known). `auto` (or `unset`) goes back to Claude's own level, `ultracode` or `ultracode on` turns ultracode on where Claude offers it, and `ultracode off` turns it off. Any other text changes nothing and lists the valid ones. When Claude refuses a change, the level before it stays. | Claude Code |
 | `/clear`, `/new` | Starts a new session with an empty context. With Claude Code, what happens to the old session's files is up to **session files on /clear** in [settings](settings.md#sessions). | All |
 | `/resume`, `/continue` | Opens a list of up to 50 older sessions in this folder, newest first. | Claude Code, Codex, opencode |
 | `/resume ID` | Continues session `ID`. With Claude Code it loads right away. With other engines the next message continues that session. | All |
