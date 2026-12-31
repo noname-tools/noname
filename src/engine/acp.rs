@@ -4,7 +4,10 @@
 //! notifications and asks before actions with `session/request_permission`.
 //!
 //! Protocol: <https://agentclientprotocol.com>. noname offers no file system or terminal to the
-//! agent, so agents use their own tools.
+//! agent, so agents use their own tools. MCP servers are passed on to the agent, which connects
+//! them itself.
+
+mod mcp;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
@@ -70,6 +73,7 @@ pub(crate) struct Acp {
     carry: Option<String>,
     /// Events for the chat that came up while a message was sent.
     notes: Vec<Ev>,
+    servers: mcp::Servers,
 }
 
 impl Acp {
@@ -111,6 +115,7 @@ impl Acp {
             primed: false,
             carry: None,
             notes: vec![],
+            servers: mcp::Servers::new(),
         }
     }
 
@@ -187,6 +192,7 @@ impl Acp {
         self.prompt = None;
         self.queued = None;
         self.asks.clear();
+        self.servers.clear();
         self.loading = false;
     }
 
@@ -208,8 +214,13 @@ impl Acp {
             .unwrap_or_default()
     }
 
-    /// Opens or loads the session once the agent is initialized.
+    /// Opens or loads the session once the agent is initialized, after the questions about MCP
+    /// servers that are new to the project.
     fn open(&mut self) -> Vec<Ev> {
+        self.ask_servers().unwrap_or_else(|| self.session())
+    }
+
+    fn session(&mut self) -> Vec<Ev> {
         let mut out = vec![];
         match self.sid.clone() {
             Some(s) if self.can_load => {
@@ -217,7 +228,7 @@ impl Acp {
                 self.call(
                     Want::Load,
                     "session/load",
-                    json!({"sessionId": s, "cwd": Self::cwd(), "mcpServers": []}),
+                    json!({"sessionId": s, "cwd": Self::cwd(), "mcpServers": self.servers.list()}),
                 );
             }
             old => {
@@ -232,7 +243,7 @@ impl Acp {
                 self.call(
                     Want::New,
                     "session/new",
-                    json!({"cwd": Self::cwd(), "mcpServers": []}),
+                    json!({"cwd": Self::cwd(), "mcpServers": self.servers.list()}),
                 );
             }
         }
@@ -242,7 +253,7 @@ impl Acp {
     /// Sends the queued prompt once the session is ready. A stopped prompt has to answer first:
     /// agents refuse a new prompt while the old one still runs.
     fn flush(&mut self) {
-        if self.wait.values().any(|w| *w != Want::Other) {
+        if self.servers.holding() || self.wait.values().any(|w| *w != Want::Other) {
             return;
         }
         let Some(sid) = self.sid.clone() else {
@@ -305,6 +316,7 @@ impl Acp {
         self.prompt = None;
         self.queued = None;
         self.loading = false;
+        self.servers.clear();
         let mut m = one(m, 200);
         let e = self.err.lock().map(|e| e.clone()).unwrap_or_default();
         if let Some(l) = e.lines().rev().find(|l| !l.trim().is_empty()) {
@@ -354,6 +366,7 @@ impl Acp {
             Want::Init => {
                 self.can_load = r["agentCapabilities"]["loadSession"] == true;
                 self.can_img = r["agentCapabilities"]["promptCapabilities"]["image"] == true;
+                self.servers.http = Some(r["agentCapabilities"]["mcpCapabilities"]["http"] == true);
                 self.open()
             }
             Want::New => {
@@ -835,6 +848,7 @@ impl Engine for Acp {
             .map(|(m, b)| json!({"type": "image", "mimeType": m, "data": crate::img::b64(b)}))
             .collect();
         blocks.push(json!({"type": "text", "text": p.text}));
+        self.withdraw_server();
         if self.out.is_none() {
             self.kill();
             self.queued = Some(blocks);
@@ -891,6 +905,11 @@ impl Engine for Acp {
     }
 
     fn stop(&mut self) -> bool {
+        if self.servers.holding() {
+            self.kill();
+            return true;
+        }
+        self.servers.clear();
         self.unask();
         if self.prompt.take().is_some()
             && let Some(s) = self.sid.clone()
@@ -950,7 +969,18 @@ impl Engine for Acp {
         self.mode = m;
     }
 
+    fn lists_mcp(&self) -> bool {
+        true
+    }
+
+    fn mcp(&mut self, act: Option<(&str, bool)>) -> Option<String> {
+        self.mcp_panel(act)
+    }
+
     fn answer(&mut self, c: char) -> Vec<Ev> {
+        if let Some(out) = self.answered_server(c) {
+            return out;
+        }
         let Some((id, opts, _)) = self.asks.pop_front() else {
             return vec![];
         };
