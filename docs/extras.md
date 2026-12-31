@@ -30,8 +30,10 @@ How the skills reach the engine:
 | Engine | How |
 |---|---|
 | Claude | the environment folder is added with `--add-dir`, so Claude Code loads its skills like any others |
-| native | the skills are listed in the system prompt; `/skills` shows them |
+| native | the skills are listed in the system prompt |
 | other engines | the skills are listed in the first message of each session, with the path to each `SKILL.md` |
+
+`/skills` lists them on every engine, together with the engine's own skills.
 
 The environment name shows in the window title, after `noname`.
 
@@ -97,9 +99,11 @@ Press `ctrl+b` while Claude is working to move the running work to the backgroun
 
 ## Side questions with /btw
 
-`/btw QUESTION` asks Claude something on the side while the main chat keeps working. The answer shows on its own, apart from the chat. Press `esc` to close it.
+`/btw QUESTION` asks something on the side while the main chat keeps working. The answer shows on its own, apart from the chat. Press `esc` to close it.
 
-The side question runs in a separate Claude session that starts as a copy of the current one, so it knows what you have been talking about. It runs on the model and effort of the current session, whether you chose them at start or with `/model` and `/effort` (with ultracode on it uses `xhigh`), and takes none of its other start flags. It has no tools, answers in a few sentences, and is not saved. Nothing of it goes into the main chat. `/btw` works with Claude only.
+It works on Claude Code, Codex, noname's own agent and ACP agents that can fork a session and have a read-only mode, see [engines.md](engines.md#nonames-commands-on-each-engine). Nothing of it goes into the main chat, and it cannot write.
+
+On Claude Code the side question runs in a separate Claude session that starts as a copy of the current one, so it knows what you have been talking about. It runs on the model and effort of the current session, whether you chose them at start or with `/model` and `/effort` (with ultracode on it uses `xhigh`), and takes none of its other start flags. It has no tools, answers in a few sentences, and is not saved.
 
 ## Voice
 
@@ -131,7 +135,6 @@ These commands only exist when Claude is the engine. These are some of them, [co
 
 | Command | What it does |
 |---|---|
-| `/rename NAME` | gives the session a title, see [sessions.md](sessions.md#naming-a-session) |
 | `/remote-control` or `/rc` | lets you continue this session from claude.ai or the Claude app; `/rc on` and `/rc off` set it, without an argument it toggles |
 | `/profile` | switches the Claude config folder, see [sessions.md](sessions.md#claude-profiles) |
 | `/clear-folder` | where `/clear` moves old session files, see [sessions.md](sessions.md#starting-fresh-with-clear) |

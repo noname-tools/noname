@@ -39,6 +39,7 @@ These files are written by the `/noname` panel. [settings.md](settings.md) expla
 | `clear-files` | what `/clear` does with the old session files: `off`, `move` or `delete` | `move` |
 | `clear-folder` | the folder `move` uses, a full path | `/home/me/archive/claude-sessions` |
 | `codemode` | Code Mode at start, `on` or `off` | `on` |
+| `autocompact` | whether noname's own agent compacts by itself, `on` or `off` | `off` |
 | `profile` | Claude profile at start; `default` means `~/.claude` | `work` |
 
 The `layout` names are `input`, `usage`, `model`, `title`, `title visibility` and `location`. The values are the ones the panel shows, see [settings.md](settings.md#layout):
@@ -341,4 +342,6 @@ The model shown for `agy` comes from the `model` or `defaultModel` field of `~/.
 
 ### noname's own agent
 
-noname's own agent reads `AGENTS.md` in the working folder, or `CLAUDE.md` when there is no `AGENTS.md`, and adds it to the system prompt as project rules. Only the first 20,000 characters are used.
+noname's own agent reads `AGENTS.md` in the working folder, or `CLAUDE.md` when there is no `AGENTS.md`, and adds it to the system prompt as project rules. Only the first 20,000 characters are used. A file that is a link leading out of the project is read only after you allowed it.
+
+`/memory` also lists the files the other engines read, and makes a missing one when you open it: `AGENTS.md` and `AGENTS.override.md` for Codex, in the project and in `$CODEX_HOME`; `AGENTS.md` for opencode, in the project and in its config folder, with `CLAUDE.md` as the fallback; `GEMINI.md` and `QWEN.md` for those agents.

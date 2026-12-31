@@ -81,19 +81,36 @@ Every engine shows its answers, tool calls and diffs in the same chat, and every
 | Engine | Runs | Asks before actions | Rewind | Usage bars and cost |
 |---|---|---|---|---|
 | Claude Code | one long running `claude` | yes | code and conversation | yes |
-| Codex | `codex app-server`, kept running | yes | code and conversation | 5-hour and weekly limits |
+| Codex | `codex app-server`, kept running | yes | code and conversation | context, 5-hour and weekly limits |
 | opencode | `opencode run` per message | no | code and conversation | no |
 | Antigravity | `agy -p` per message | no | code and conversation, as a new session | no |
 | ACP agents | the agent, kept running | yes | code and conversation, as a new session | no |
-| APIs | noname's own agent | yes | code and conversation | no |
+| APIs | noname's own agent | yes | code and conversation | context |
 
-Only Claude reports context and what an answer cost. Codex reports the 5-hour and weekly limits of a ChatGPT plan, so those two bars show once it has sent them. On other engines the footer leaves the usage bars out, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
+Only Claude reports what an answer cost. Claude, Codex and the APIs report how full the context is. Codex also reports the 5-hour and weekly limits of a ChatGPT plan, so those two bars show once it has sent them. On other engines the footer leaves the usage bars out, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
 
 Rewind brings back files on every engine. Claude Code does that itself, for the others noname keeps [file snapshots](chat.md#file-snapshots). The sections below say how each engine takes the conversation back. `/diff` also works everywhere.
 
 opencode and Antigravity run once per message with no one to answer, so they cannot ask you, and noname's [permission rules](chat.md#permission-rules) do not apply to them. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
 
 The slash commands each engine adds are listed in [commands.md](commands.md#commands-from-other-engines).
+
+### noname's commands on each engine
+
+Claude Code has its own commands for all of these. On the other engines noname provides them as far as the engine can. A command of the engine with the same name wins over noname's `/status`, `/usage`, `/compact`, `/context`, `/btw`, `/branch`, `/memory`, `/skills` and `/help`.
+
+| Command | Codex | ACP agents | APIs | opencode, Antigravity |
+|---|---|---|---|---|
+| `/status`, `/usage`, `/skills`, `/help` | yes | yes | yes | yes |
+| `/memory` | yes | `opencode acp`, `gemini acp`, `qwen acp` | yes | opencode |
+| `/compact` | yes | no | yes | no |
+| `/context` | no | no | yes | no |
+| `/effort` | yes | no | yes | no |
+| `/btw` | yes | agents that fork sessions and have a read-only mode | yes | no |
+| `/rename` | yes | agents that name sessions | yes | no |
+| `/branch` | yes | agents that fork sessions | yes | no |
+
+What an ACP agent can do is known once it runs, so the menu offers `/btw`, `/rename` and `/branch` until then, and they ask you to send a message first.
 
 ### Claude Code
 
@@ -135,7 +152,10 @@ noname's [permission rules](chat.md#permission-rules) decide about every questio
 noname cannot show questions with a form or free text, whether an MCP server or Codex itself asks them. It refuses them and says so in the chat.
 
 - **Models:** the tab lists "default" and the models Codex offers. Picking one, or `/model NAME`, counts from your next message on. "default" or `/model default` goes back to the model from Codex's config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model` to pick one right away.
-- **Effort:** `/effort LEVEL` sets the reasoning effort from your next message on, see [commands.md](commands.md#commands-from-other-engines).
+- **Effort:** `/effort` offers the levels Codex lists for the model, and counts from your next message on.
+- **Compact:** `/compact` asks Codex to summarize the session. Codex takes no note of what to keep.
+- **Side questions:** `/btw` runs on a copy of the session that is not saved, in a read-only sandbox that asks for nothing. It ends if Codex calls an MCP tool.
+- **Name and branch:** `/rename` names the Codex session, `/branch` forks it.
 - **Images:** pasted images go along.
 - **Resume:** `noname -r codex:ID`, or `/resume` to pick from the Codex sessions of this folder.
 - **Rewind:** noname restores the files from its snapshot and forks the session without the dropped turns.
@@ -143,7 +163,7 @@ noname cannot show questions with a form or free text, whether an MCP server or 
 
 #### Without app-server
 
-When your `codex` has no `app-server`, or it does not start, noname runs `codex exec --json` for every message instead, continues the session with `codex exec resume`, and says so once. Codex cannot ask there, so the rules do not apply, the mode only picks its sandbox, and `/effort` is not available:
+When your `codex` has no `app-server`, or it does not start, noname runs `codex exec --json` for every message instead, continues the session with `codex exec resume`, and says so once. Codex cannot ask there, so the rules do not apply, the mode only picks its sandbox, and `/effort`, `/compact`, `/btw`, `/rename` and `/branch` are not available:
 
 | Mode | Codex runs with |
 |---|---|
@@ -221,6 +241,8 @@ What the rules can do depends on what the agent tells:
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** noname restores the files from its snapshot. ACP cannot cut a session, so noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
+- **Name and branch:** `/rename` and `/branch` work when the agent can name or fork its sessions. A title the agent gives its session shows as well.
+- **Side questions:** `/btw` needs an agent that forks sessions and has a `plan` or `read-only` mode. The copy goes into that mode, gets no permission for anything, ends when it tries to write, and is dropped after.
 
 ### APIs (noname's own agent)
 
@@ -266,14 +288,25 @@ The **Folders** of the rules count as part of the project, and the agent is told
 
 `a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. For a read outside the project, it allows reading that folder and everything below it, or only that file when it lies directly in your home folder or above it; for a `.env` file, reading only that file. `/clear` and `/resume` end the session. An ask rule still asks after `a`. `p` saves a rule instead, which also counts in later sessions.
 
-- **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`.
+- **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`. A rules file that is a link leading out of the project is read only after you allowed it, asked once per session. Modes that read outside the project without asking do not ask here either.
 - **Skills:** skills from an environment come along, see [extras.md](extras.md#environments).
 - **Agent profiles:** `/agent NAME` gives the agent its own instructions, model and tools, see [extras.md](extras.md#agent-profiles).
 - **Models:** picked in `/model`, or with `/model PROVIDER/MODEL`, which also saves it for next time. At start, `--model` comes first, then the `NONAME_MODEL` environment variable, then the saved model. Without any of them, noname starts on ollama.
 - **Sessions:** saved as files in `~/.local/share/noname/sessions` (`%LOCALAPPDATA%\noname\sessions` on Windows). `noname -c` continues the latest one started in the same folder.
-- **Resume:** `noname -r native:ID`.
-- **Rewind:** restores the files from noname's snapshot and cuts the conversation back. A resumed session keeps its snapshots for 7 days.
-- **Commands:** `/model`, `/models`, `/providers`, `/skills`, `/agent`, `/agents`, `/permissions`, `/add-dir`.
+- **Resume:** `noname -r native:ID`, or `/resume` to pick from the sessions of this folder.
+- **Name and branch:** `/rename` gives the session a title. `/branch` goes on in a copy of its session file.
+- **Rewind:** restores the files from noname's snapshot and cuts the conversation back. A resumed session keeps its snapshots for 7 days. Messages that `/compact` summarized cannot be rewound to.
+- **Effort:** `/effort` sends `reasoning_effort` to OpenAI-style APIs and `output_config.effort` to Anthropic-style ones. The levels are the ones the provider's model list names, else `low` to `max`. A provider that refuses the setting gets the request once more without it, and the chat says so.
+- **Side questions:** `/btw` asks the model with a copy of the conversation and no tools.
+- **Commands:** `/model`, `/models`, `/providers`, `/agent`, `/agents`, `/permissions`, `/add-dir`.
+
+#### Context and /compact
+
+The footer shows how full the context is when the model's window is known: from the provider's model list, or from `context` in the [engine file](#add-your-own). Otherwise it shows the tokens only. `/context` says what takes how much, as estimates of about four characters a token.
+
+`/compact` has the model summarize the older part of the conversation. The history becomes that summary plus the last messages, tool calls stay together with their results, and the chat says how large it was before and after. `/compact WHAT TO KEEP` tells the summary what matters. `esc` stops it and keeps the history as it was.
+
+At 85 % of a known window noname compacts by itself before the next request. When that does not free enough room, it says so and does not try again in this session. Turn it off with **auto compact** in [settings](settings.md#sessions).
 
 ## MCP servers
 
@@ -358,6 +391,7 @@ cli = codex
 | `api` | `openai` (the default) or `anthropic` |
 | `model` | the model to use when you don't pick one |
 | `max_tokens` | the longest answer of one step of an API, in tokens, as a positive whole number |
+| `context` | the context window of the models of an API, in tokens, as a positive whole number. It wins over the provider's model list |
 | `cli` | `claude`, `codex`, `opencode` or `agy` |
 
 The key can come from four places:
