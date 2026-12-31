@@ -1276,6 +1276,45 @@ fn cm_flags(args: &[String], mode: &str, model: Option<&str>, effort: Option<&st
     f
 }
 
+/// The arguments of the claude that answers the side question `q`: a fork of session `sid`, when
+/// there is one, without tools. Of the session's arguments `args` it takes the model and the effort,
+/// nothing else. Ultracode becomes its level `xhigh`, as its workflows need tools. `code` is whether
+/// Code Mode is on. A flag follows `--tools`, which takes a list and would take the question too.
+fn btw_args(args: &[String], sid: &str, code: bool, q: &str) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--tools",
+        "",
+        "--no-session-persistence",
+    ]
+    .map(String::from)
+    .to_vec();
+    let args = claude_flags(args);
+    if let Some(m) = fval(&args, &["--model"]).filter(|v| !v.is_empty()) {
+        a.extend(["--model".into(), m]);
+    }
+    if let Some(e) = fval(&args, &["--effort"]).filter(|v| !v.is_empty()) {
+        let e = if e.eq_ignore_ascii_case("ultracode") {
+            "xhigh".into()
+        } else {
+            e
+        };
+        a.extend(["--effort".into(), e]);
+    }
+    if !sid.is_empty() {
+        a.extend(["--resume", sid, "--fork-session"].map(String::from));
+        a.extend(cm_settings(code, /* has_settings = */ false));
+    }
+    a.push(format!(
+        "Side question, answer briefly in 1-3 sentences without tools: {q}"
+    ));
+    a
+}
+
 /// The value of the last of the flags `ns` in `args`, given as `FLAG VALUE` or `FLAG=VALUE`.
 pub(crate) fn fval(args: &[String], ns: &[&str]) -> Option<String> {
     let mut r = None;
@@ -3523,24 +3562,9 @@ impl App {
 
     fn lbtw(&mut self, q: &str) {
         let sid = clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default();
+        let args = clr(&self.en).map(|l| l.args.as_slice()).unwrap_or_default();
         let mut c = Command::new(crate::sys::bin("claude"));
-        c.args([
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--no-session-persistence",
-            "--tools",
-            "",
-        ]);
-        if !sid.is_empty() {
-            c.args(["--resume", &sid, "--fork-session"]);
-            c.args(cm_settings(codemode(), /* has_settings = */ false));
-        }
-        c.arg(format!(
-            "Side question, answer briefly in 1-3 sentences without tools: {q}"
-        ));
+        c.args(btw_args(args, &sid, codemode(), q));
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -7411,6 +7435,132 @@ mod queue_tests {
             "--disallowedTools Bash --add-dir=/x --mcp-config m.json --append-system-prompt be brief \
              --permission-mode plan --model b --effort low"
         );
+    }
+
+    fn side(args: &[&str], sid: &str, code: bool) -> Vec<String> {
+        let args: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+        btw_args(&args, sid, code, "why?")
+    }
+
+    fn flags_of<'a>(v: &'a [String], name: &str) -> Vec<&'a str> {
+        v.windows(2)
+            .filter(|w| w[0] == name)
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_side_question_runs_on_the_model_and_effort_of_the_session() {
+        for args in [
+            &["--model", "opus", "--effort", "low"][..],
+            &["--model=opus", "--effort=low"],
+            &[
+                "--model",
+                "haiku",
+                "--effort",
+                "max",
+                "--model=opus",
+                "--effort",
+                "low",
+            ],
+        ] {
+            for (sid, code) in [("s1", false), ("s1", true), ("", false)] {
+                let v = side(args, sid, code);
+                assert_eq!(flags_of(&v, "--model"), ["opus"], "{args:?} {sid} {code}");
+                assert_eq!(flags_of(&v, "--effort"), ["low"], "{args:?} {sid} {code}");
+                assert!(v.last().is_some_and(|q| q.ends_with("why?")), "{v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_question_takes_nothing_else_from_the_session() {
+        let v = side(
+            &[
+                "--dangerously-skip-permissions",
+                "--permission-mode",
+                "bypassPermissions",
+                "--allowedTools",
+                "Bash",
+                "--tools=default",
+                "--add-dir=/x",
+                "--settings",
+                "{}",
+                "--mcp-config",
+                "m.json",
+                "--append-system-prompt",
+                "be brief",
+                "--resume",
+                "old",
+                "--model",
+                "opus",
+            ],
+            "s1",
+            false,
+        );
+        let q = "Side question, answer briefly in 1-3 sentences without tools: why?";
+        assert_eq!(
+            v,
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--tools",
+                "",
+                "--no-session-persistence",
+                "--model",
+                "opus",
+                "--resume",
+                "s1",
+                "--fork-session",
+                q,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_side_question_without_a_choice_passes_no_model_or_effort() {
+        for args in [
+            &[][..],
+            &["--model", "--verbose", "--effort="],
+            &["--effort", "auto"],
+            &["--models", "x", "--effort-x=low"],
+        ] {
+            let v = side(args, "s1", false);
+            assert!(
+                !v.iter()
+                    .any(|x| x.starts_with("--model") || x.starts_with("--effort")),
+                "{args:?} {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_side_question_thinks_at_the_level_of_ultracode_without_its_workflows() {
+        let v = side(&["--effort", "ultracode"], "s1", false);
+        assert_eq!(flags_of(&v, "--effort"), ["xhigh"]);
+    }
+
+    #[test]
+    fn a_question_before_the_first_message_is_not_taken_for_a_tool() {
+        let v = side(&[], "", false);
+        let tools = v.iter().position(|x| x == "--tools").expect("no tools");
+        assert_eq!(v[tools + 1], "");
+        assert!(v[tools + 2].starts_with("--"), "{v:?}");
+    }
+
+    #[test]
+    fn a_side_question_follows_model_and_effort_commands() {
+        let (mut a, _c) = fake();
+        cl(&mut a.en).expect("claude runs").args = vec!["--model=haiku".into()];
+        a.lcmd("model opus");
+        a.lcmd("effort max");
+        let args = clr(&a.en).map(|l| l.args.clone()).unwrap_or_default();
+        let v = btw_args(&args, "s1", false, "why?");
+        assert_eq!(flags_of(&v, "--model"), ["claude-opus-5-5"]);
+        assert_eq!(flags_of(&v, "--effort"), ["max"]);
     }
 
     #[cfg(unix)]

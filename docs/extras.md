@@ -99,7 +99,7 @@ Press `ctrl+b` while Claude is working to move the running work to the backgroun
 
 `/btw QUESTION` asks Claude something on the side while the main chat keeps working. The answer shows on its own, apart from the chat. Press `esc` to close it.
 
-The side question runs in a separate Claude session that starts as a copy of the current one, so it knows what you have been talking about. It has no tools, answers in a few sentences, and is not saved. Nothing of it goes into the main chat. `/btw` works with Claude only.
+The side question runs in a separate Claude session that starts as a copy of the current one, so it knows what you have been talking about. It runs on the model and effort of the current session, whether you chose them at start or with `/model` and `/effort` (with ultracode on it uses `xhigh`), and takes none of its other start flags. It has no tools, answers in a few sentences, and is not saved. Nothing of it goes into the main chat. `/btw` works with Claude only.
 
 ## Voice
 
