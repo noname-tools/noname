@@ -273,7 +273,7 @@ Claude Code itself reads your settings, `CLAUDE.md`, hooks, skills and MCP serve
 
 ### Codex
 
-The model shown for Codex comes from the `model` line in `$CODEX_HOME/config.toml`, or `~/.codex/config.toml`.
+Until Codex names the model of the session, the model shown comes from the `model` line in `$CODEX_HOME/config.toml`, or `~/.codex/config.toml`. In auto mode noname passes your `[sandbox_workspace_write]` settings on to Codex, see [engines.md](engines.md#codex).
 
 ### opencode
 

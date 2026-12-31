@@ -110,7 +110,13 @@ If Claude Code answers another command with "isn't available in this environment
 
 Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the commands marked "All" above. On top of that:
 
-**Codex** has no commands of its own. `/model NAME` runs the next messages on another model.
+**Codex**:
+
+| Command | What it does |
+|---|---|
+| `/model NAME` | runs the next messages on another model; `/model default` goes back to Codex's own |
+| `/effort LEVEL` | sets the reasoning effort from the next message on, in any case: one of the levels Codex lists for the model; `default` goes back |
+| `/effort` | shows the effort that is set and the levels |
 
 **native** (noname's own engine):
 
