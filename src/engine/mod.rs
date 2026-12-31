@@ -1158,6 +1158,13 @@ impl App {
             }
             Ev::Call { key, call } => match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
                 Some(B::Tl(t)) => {
+                    // an agent may name the call and its argument only after it started
+                    if !call.nm.is_empty() {
+                        t.nm = call.nm;
+                    }
+                    if !call.a.is_empty() {
+                        t.a = call.a;
+                    }
                     t.st = call.st;
                     t.sum = call.sum;
                     t.body = call.body;

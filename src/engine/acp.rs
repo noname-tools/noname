@@ -916,7 +916,7 @@ fn files(t: &Value) -> Vec<&str> {
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
 /// cut: the whole title and the whole command, else all paths, else what the input holds.
 fn question(t: &Value) -> String {
-    let title = match sv(t, "title") {
+    let mut title = match sv(t, "title") {
         x if x.trim().is_empty() => sv(t, "kind"),
         x => x,
     };
@@ -940,6 +940,11 @@ fn question(t: &Value) -> String {
             some.then(|| ri.to_string())
         })
         .unwrap_or_default();
+    // the tool's own name says more than a title that only repeats what follows
+    let name = sv(t, "name");
+    if !a.is_empty() && !name.is_empty() {
+        title = name;
+    }
     if a.is_empty() || a == title {
         title
     } else {
@@ -958,20 +963,30 @@ fn label(t: &Value) -> (Tk, String, String) {
         _ => Tk::Oth,
     };
     let title = sv(t, "title");
-    let nm = if title.is_empty() {
+    // opencode names the tool; the title then only repeats the argument
+    let name = sv(t, "name");
+    let nm = if !name.is_empty() {
+        one(&name, 60)
+    } else if title.is_empty() {
         sv(t, "kind")
     } else {
         one(&title, 60)
     };
     let ri = &t["rawInput"];
-    let a = t["locations"][0]["path"]
-        .as_str()
-        .map(|p| short(p).to_string())
-        .or_else(|| input(ri, &COMMAND))
-        .or_else(|| input(ri, &ABOUT))
-        .map(|a| one(&a, 140))
-        .unwrap_or_default();
-    (k, nm, a)
+    let location = || {
+        t["locations"][0]["path"]
+            .as_str()
+            .map(|p| short(p).to_string())
+    };
+    let a = match (name.is_empty(), k) {
+        // a command's location is only the folder it runs in
+        (false, Tk::Bash) => input(ri, &COMMAND),
+        (false, Tk::Grep) => input(ri, &["pattern", "query"]).or_else(location),
+        _ => location()
+            .or_else(|| input(ri, &COMMAND))
+            .or_else(|| input(ri, &ABOUT)),
+    };
+    (k, nm, a.map(|a| one(&a, 140)).unwrap_or_default())
 }
 
 /// The chat block of the tool call `t`.
