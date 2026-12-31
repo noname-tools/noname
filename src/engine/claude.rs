@@ -991,6 +991,16 @@ fn ended(id: i32) -> Option<bool> {
     Some(unsafe { si.si_pid() } != 0)
 }
 
+#[cfg(unix)]
+fn runs(id: i32) -> bool {
+    ended(id) == Some(false)
+}
+
+#[cfg(windows)]
+fn runs(id: i32) -> bool {
+    crate::sys::alive(id)
+}
+
 #[cfg(windows)]
 fn zomb(c: &mut Child) -> Option<bool> {
     match c.try_wait() {
@@ -1047,6 +1057,16 @@ impl Drop for Grave {
 /// Ends `c` like [`reap_pub`] and then runs `after`, on a thread: a child that does not listen takes a
 /// second to end, and the window must not wait for it.
 pub(crate) fn bury(c: &mut Child, after: impl FnOnce() + Send + 'static) {
+    bury_after(c, std::time::Duration::ZERO, after)
+}
+
+/// Like [`bury`] for a child that was just asked to quit: it gets the time `grace` to do so before
+/// anything is signalled.
+pub(crate) fn bury_after(
+    c: &mut Child,
+    grace: std::time::Duration,
+    after: impl FnOnce() + Send + 'static,
+) {
     let id = c.id() as i32;
     #[cfg(unix)]
     if ended(id).is_none() {
@@ -1054,8 +1074,16 @@ pub(crate) fn bury(c: &mut Child, after: impl FnOnce() + Send + 'static) {
         return after();
     }
     let g = Grave::new();
+    #[cfg(windows)]
+    let keeps_the_id_taken = std::os::windows::io::AsHandle::as_handle(c).try_clone_to_owned();
     thread::spawn(move || {
         let _g = g;
+        #[cfg(windows)]
+        let _keeps_the_id_taken = keeps_the_id_taken;
+        let asked = Instant::now();
+        while asked.elapsed() < grace && runs(id) {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
         #[cfg(unix)]
         {
             if ended(id) == Some(false) {
