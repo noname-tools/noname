@@ -23,6 +23,17 @@ pub(crate) enum Need {
     Guarded,
     /// Runs commands.
     Shell,
+    /// Reads what [`peek`] names.
+    Peek,
+}
+
+/// Why a `read` or `grep` needs a question, with the real place it would read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Peek {
+    /// A `.env` file, in the project or outside it.
+    Secret(PathBuf),
+    /// A file or folder outside the working folder.
+    Outside(PathBuf),
 }
 
 /// The result of one tool call: text for the model and what the chat shows.
@@ -118,7 +129,7 @@ pub(crate) fn defs() -> Value {
         ),
         f(
             "grep",
-            "Search file contents for a regular expression. Returns path:line:text.",
+            "Search file contents for a regular expression. Returns path:line:text. Skips .env files unless path names one.",
             json!({"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string", "description": "only files matching this, like *.rs"}}),
             &["pattern"]
         ),
@@ -171,16 +182,97 @@ pub(crate) fn guarded(p: &str) -> Option<String> {
         .components()
         .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
     let free = inside(Path::new("")) && !git && !inside(Path::new(&crate::sys::cfgdir()));
-    (!free).then(|| crate::sys::unverbatim(f).to_string_lossy().into_owned())
+    (!free).then(|| shown(&f))
+}
+
+/// The real path `f` as the user reads it.
+pub(crate) fn shown(f: &Path) -> String {
+    crate::sys::unverbatim(f.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn searched(a: &Value) -> String {
+    match sv(a, "path") {
+        p if p.is_empty() => ".".into(),
+        p => crate::sys::untilde(&p),
+    }
+}
+
+fn checked_path(p: String) -> String {
+    let climbs = Path::new(&p)
+        .components()
+        .any(|c| c == Component::ParentDir);
+    match real(Path::new(&p)) {
+        Some(f) if climbs => shown(&f),
+        _ => p,
+    }
+}
+
+fn outside(f: &Path) -> bool {
+    !real(Path::new("")).is_some_and(|d| f.starts_with(d))
+}
+
+fn secret(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        (n == ".env" || n.starts_with(".env."))
+            && !matches!(n.as_str(), ".env.example" | ".env.sample" | ".env.template")
+    })
+}
+
+/// What a call of tool `n` with arguments `a` reads that needs a question first, if anything.
+/// The places in `free` are read without one, except for their `.env` files.
+pub(crate) fn peek(n: &str, a: &Value, free: &[PathBuf]) -> Option<Peek> {
+    if !matches!(n, "read" | "grep") {
+        return None;
+    }
+    let p = searched(a);
+    let Some(f) = real(Path::new(&p)) else {
+        return Some(Peek::Outside(p.into()));
+    };
+    if (secret(Path::new(&p)) || secret(&f)) && !f.is_dir() {
+        return Some(Peek::Secret(f));
+    }
+    (outside(&f) && !free.iter().any(|d| f.starts_with(d))).then_some(Peek::Outside(f))
+}
+
+/// The real places the model may read without a question although they are outside the project:
+/// the environment folders `envs` and every listed skill, also one that is a link elsewhere.
+pub(crate) fn free_roots(envs: &[PathBuf], skills: &[(String, String, PathBuf)]) -> Vec<PathBuf> {
+    let listed = skills
+        .iter()
+        .flat_map(|(_, _, f)| [Some(f.as_path()), f.parent()])
+        .flatten();
+    envs.iter()
+        .map(PathBuf::as_path)
+        .chain(listed)
+        .filter_map(real)
+        .collect()
+}
+
+fn path_outside(a: &Value) -> Option<String> {
+    real(Path::new(&searched(a)))
+        .filter(|f| outside(f))
+        .map(|f| shown(&f))
 }
 
 /// How the chat labels a call of tool `n`: kind and main argument.
 pub(crate) fn label(n: &str, a: &Value) -> (Tk, String) {
     match n {
-        "read" => (Tk::Read, base(&sv(a, "path"))),
+        "read" => (
+            Tk::Read,
+            path_outside(a).unwrap_or_else(|| base(&sv(a, "path"))),
+        ),
         "write" | "edit" => (Tk::Edit, base(&sv(a, "path"))),
         "bash" => (Tk::Bash, one(&sv(a, "command"), 140)),
-        "grep" => (Tk::Grep, sv(a, "pattern")),
+        "grep" => (
+            Tk::Grep,
+            match path_outside(a) {
+                Some(f) => format!("{} in {f}", sv(a, "pattern")),
+                None => sv(a, "pattern"),
+            },
+        ),
         "glob" => (Tk::Grep, sv(a, "pattern")),
         _ => (Tk::Oth, one(&a.to_string(), 80)),
     }
@@ -247,7 +339,7 @@ fn load(p: &str) -> Result<String, Out> {
 }
 
 fn read(a: &Value) -> Out {
-    let p = crate::sys::untilde(&sv(a, "path"));
+    let p = checked_path(crate::sys::untilde(&sv(a, "path")));
     let t = match load(&p) {
         Ok(t) => t,
         Err(o) => return o,
@@ -611,6 +703,7 @@ fn search(pat: &str, path: &Path, g: &str) -> String {
         fs.push(path.to_path_buf());
     } else {
         walk(path, &mut fs);
+        fs.retain(|f| !secret(f));
     }
     let mut s = String::new();
     for f in fs {
@@ -641,20 +734,24 @@ fn found(status: Option<i32>, out: &[u8], err: &[u8]) -> Result<String, Out> {
     Ok(String::from_utf8_lossy(out).into_owned())
 }
 
+fn without_secrets(out: &str) -> String {
+    out.split_inclusive('\n')
+        .filter_map(|l| match l.split_once('\0') {
+            Some((f, rest)) => (!secret(Path::new(f))).then(|| format!("{f}:{rest}")),
+            None => Some(l.to_string()),
+        })
+        .collect()
+}
+
 fn grep(a: &Value) -> Out {
     let pat = sv(a, "pattern");
-    let path = {
-        let p = sv(a, "path");
-        if p.is_empty() {
-            ".".to_string()
-        } else {
-            crate::sys::untilde(&p)
-        }
-    };
+    let path = checked_path(searched(a));
+    let one_file = Path::new(&path).is_file();
     let g = sv(a, "glob");
     let text = if let Some(rg) = crate::sys::which("rg") {
         let mut c = Command::new(rg);
         c.args([
+            "--no-config",
             "-n",
             "--no-heading",
             "-S",
@@ -666,11 +763,15 @@ fn grep(a: &Value) -> Out {
         if !g.is_empty() {
             c.args(["-g", &g]);
         }
+        if !one_file {
+            c.arg("--null");
+        }
         // `--` keeps a path like `--pre=sh` from turning into an option that runs commands
         c.arg("--").arg(&path).stdin(Stdio::null());
         match c.output() {
             Ok(o) => match found(o.status.code(), &o.stdout, &o.stderr) {
-                Ok(t) => t,
+                Ok(t) if one_file => t,
+                Ok(t) => without_secrets(&t),
                 Err(o) => return o,
             },
             Err(e) => return Out::err(format!("rg: {e}")),
@@ -937,6 +1038,63 @@ mod tests {
         let s = search("x = 1", d.path(), "");
         assert!(s.contains("a.txt:1:caf\u{fffd} x = 1"), "{s}");
         assert!(!s.contains("b.bin"), "{s}");
+    }
+
+    #[test]
+    fn a_search_of_a_folder_leaves_env_files_and_links_alone() {
+        let d = crate::scratch::Scratch::new("grepsecret");
+        let far = crate::scratch::Scratch::new("grepfar");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for (f, t) in [
+            (d.join(".env"), "key = hidden1"),
+            (d.join("sub/.env.local"), "key = hidden2"),
+            (d.join(".env.example"), "key = template"),
+            (d.join("sub/a.txt"), "key = plain"),
+            (far.join("far.txt"), "key = hidden3"),
+        ] {
+            std::fs::write(f, t).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(far.path(), d.join("dir")).unwrap();
+            symlink(far.join("far.txt"), d.join("file")).unwrap();
+            symlink(d.join(".env"), d.join("config")).unwrap();
+        }
+        for g in ["", ".env*", "*", "**/*"] {
+            let o = grep(&json!({"pattern": "key", "path": d.path(), "glob": g}));
+            assert!(o.ok && !o.text.contains("hidden"), "{g}: {}", o.text);
+        }
+        let o = grep(&json!({"pattern": "key", "path": d.path(), "glob": ".env*"}));
+        assert!(
+            o.text.ends_with(".env.example:1:key = template"),
+            "{}",
+            o.text
+        );
+        assert_eq!(o.sum, "1 matches");
+        let s = search("key", d.path(), "");
+        assert!(!s.contains("hidden"), "{s}");
+        assert!(s.contains("template") && s.contains("plain"), "{s}");
+        let o = grep(&json!({"pattern": "key", "path": d.join(".env")}));
+        assert!(o.text.contains("hidden1"), "{}", o.text);
+        assert!(search("key", &d.join(".env"), "").contains("hidden1"));
+    }
+
+    #[test]
+    fn a_glob_never_lists_beyond_the_project() {
+        let d = crate::scratch::Scratch::new("globout");
+        std::fs::write(d.join("far.txt"), "x").unwrap();
+        for p in [
+            "../*".to_string(),
+            "../**".into(),
+            "src/../../*".into(),
+            format!("{}/*", d.path().display()),
+            "/**".into(),
+            "~/*".into(),
+        ] {
+            let o = glob(&json!({"pattern": p}));
+            assert_eq!(o.text, "no files match", "{p}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ pub(crate) mod prov;
 pub(super) mod tools;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{Call, Engine, Ev, Prompt, Reply, one, skills};
 use crate::St;
-use tools::Need;
+use tools::{Need, Peek};
 
 /// Shared between the engine and the thread of one turn; every turn gets its own, so a
 /// stopped turn that is still finishing a tool can never pick up a later turn's state.
@@ -370,6 +370,7 @@ fn system(skills: &[(String, String, PathBuf)], agent: Option<&Agent>) -> String
 fn allowed(mode: usize, n: Need) -> Result<bool, &'static str> {
     match (mode, n) {
         (_, Need::Read) | (3 | 4, _) | (1, Need::Edit) => Ok(true),
+        (2, Need::Peek) => Ok(false),
         (2, _) => Err("plan mode only reads; switch modes with shift+tab"),
         _ => Ok(false),
     }
@@ -392,10 +393,30 @@ fn target(a: &Value) -> String {
     tools::guarded(&p).unwrap_or(p)
 }
 
+fn folder_key(d: &Path) -> String {
+    format!("read:{}", d.display())
+}
+
+fn holds_home(d: &Path) -> bool {
+    d.parent().is_none()
+        || Path::new(&crate::sys::home())
+            .canonicalize()
+            .is_ok_and(|h| h.starts_with(d))
+}
+
+fn peek_key(p: &Peek) -> String {
+    match p {
+        Peek::Secret(f) => format!("env:{}", f.display()),
+        Peek::Outside(f) if f.is_dir() || f.parent().is_some_and(holds_home) => folder_key(f),
+        Peek::Outside(f) => folder_key(f.parent().unwrap_or(f)),
+    }
+}
+
 struct Turn {
     spec: String,
     tools: Value,
     sys: String,
+    free: Vec<PathBuf>,
     ctl: Arc<Ctl>,
     always: Arc<Mutex<HashSet<String>>>,
     tx: Sender<Ev>,
@@ -609,18 +630,27 @@ impl Turn {
             show(St::Err, "interrupted".into(), vec![]);
             return "error: the user stopped the turn".into();
         }
-        let ak = always_key(&c.name, &a);
-        let known = self.always.lock().is_ok_and(|s| s.contains(&ak));
-        let need = tools::need(&c.name, &a);
+        let peek = tools::peek(&c.name, &a, &self.free);
+        let (need, ak) = match &peek {
+            Some(p) => (Need::Peek, peek_key(p)),
+            None => (tools::need(&c.name, &a), always_key(&c.name, &a)),
+        };
+        let known = self.always.lock().is_ok_and(|s| match &peek {
+            Some(Peek::Outside(f)) => f.ancestors().any(|d| s.contains(&folder_key(d))),
+            _ => s.contains(&ak),
+        });
         match allowed(self.ctl.mode.load(Ordering::Relaxed), need) {
             Err(why) => {
                 show(St::Err, why.into(), vec![]);
                 return format!("error: not allowed: {why}");
             }
             Ok(false) if !known => {
-                let what = match need {
-                    Need::Shell => super::sv(&a, "command"),
-                    _ => format!("{} {}", c.name, target(&a)),
+                let what = match &peek {
+                    Some(Peek::Secret(f) | Peek::Outside(f)) => {
+                        format!("{} {}", c.name, tools::shown(f))
+                    }
+                    None if need == Need::Shell => super::sv(&a, "command"),
+                    None => format!("{} {}", c.name, target(&a)),
                 };
                 match self.ask(what) {
                     Some('a') => {
@@ -863,10 +893,12 @@ impl Engine for Native {
         let (atx, arx) = channel();
         let ctl = Ctl::new(self.hist.clone(), atx, p.mode);
         self.ctl = Some(ctl.clone());
+        let listed = skills(&self.skills);
         let t = Turn {
             spec: self.spec.clone(),
             tools: defs_for(self.agent.as_ref()),
-            sys: system(&skills(&self.skills), self.agent.as_ref()),
+            sys: system(&listed, self.agent.as_ref()),
+            free: tools::free_roots(&self.skills, &listed),
             ctl,
             always: self.always.clone(),
             tx,
@@ -1198,6 +1230,11 @@ mod tests {
         assert_eq!(allowed(3, Need::Guarded), Ok(true));
         assert!(allowed(2, Need::Edit).is_err());
         assert_eq!(allowed(2, Need::Read), Ok(true));
+        for mode in [0, 1, 2] {
+            assert_eq!(allowed(mode, Need::Peek), Ok(false));
+        }
+        assert_eq!(allowed(3, Need::Peek), Ok(true));
+        assert_eq!(allowed(4, Need::Peek), Ok(true));
         assert_eq!(allowed(3, Need::Shell), Ok(true));
         assert_eq!(allowed(4, Need::Shell), Ok(true));
     }
@@ -1514,6 +1551,7 @@ mod tests {
             spec: n.spec.clone(),
             tools: tools::defs(),
             sys: String::new(),
+            free: vec![],
             ctl,
             always: n.always.clone(),
             tx,
@@ -1583,6 +1621,289 @@ mod tests {
         atx.send('n').unwrap();
         t.call("d", &write_call(&g));
         assert!(f.exists() && !g.exists());
+    }
+
+    fn tool_call(name: &str, args: Value) -> api::Ask {
+        api::Ask {
+            id: "c".into(),
+            name: name.into(),
+            args: args.to_string(),
+            extra: Value::Null,
+        }
+    }
+
+    fn answered(
+        (t, rx, atx): &(Turn, Receiver<Ev>, Sender<char>),
+        reply: char,
+        call: &api::Ask,
+    ) -> (Vec<String>, String) {
+        atx.send(reply).unwrap();
+        let out = t.call("k", call);
+        while t.ans.try_recv().is_ok() {}
+        (asked(rx), out)
+    }
+
+    fn real_name(p: &std::path::Path) -> String {
+        crate::sys::unverbatim(p.canonicalize().unwrap())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn filled(d: &crate::scratch::Scratch, files: &[&str]) {
+        for f in files {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "word = hunter2\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn reading_outside_the_project_asks_first() {
+        let d = crate::scratch::Scratch::new("peek");
+        filled(&d, &["notes.txt"]);
+        let f = d.join("notes.txt");
+        let calls = [
+            (tool_call("read", json!({"path": f})), real_name(&f)),
+            (
+                tool_call("grep", json!({"pattern": "hunter", "path": d.path()})),
+                real_name(d.path()),
+            ),
+        ];
+        for (call, at) in &calls {
+            for mode in [0, 1, 2] {
+                let mut n = engine();
+                let t = turn(&mut n, mode);
+                let (q, out) = answered(&t, 'n', call);
+                assert_eq!(q, [format!("{} {at}", call.name)], "mode {mode}");
+                assert!(out.contains("denied") && !out.contains("hunter2"), "{out}");
+                let (q, out) = answered(&t, 'y', call);
+                assert!(
+                    q.len() == 1 && out.contains("hunter2"),
+                    "mode {mode}: {out}"
+                );
+            }
+            for mode in [3, 4] {
+                let mut n = engine();
+                let t = turn(&mut n, mode);
+                let (q, out) = answered(&t, 'n', call);
+                assert!(
+                    q.is_empty() && out.contains("hunter2"),
+                    "mode {mode}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_chat_line_of_a_read_outside_names_the_real_path() {
+        let d = crate::scratch::Scratch::new("peeklabel");
+        filled(&d, &["notes.txt"]);
+        let f = d.join("notes.txt");
+        let shown = |call: api::Ask| {
+            let mut n = engine();
+            let (t, rx, _atx) = turn(&mut n, 4);
+            t.call("k", &call);
+            rx.try_iter()
+                .find_map(|e| match e {
+                    Ev::Call { call, .. } => Some(call.a),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(shown(tool_call("read", json!({"path": f}))), real_name(&f));
+        assert_eq!(
+            shown(tool_call("grep", json!({"pattern": "h", "path": f}))),
+            format!("h in {}", real_name(&f))
+        );
+        assert_eq!(
+            shown(tool_call("read", json!({"path": "src/lib.rs"}))),
+            "lib.rs"
+        );
+        assert_eq!(
+            shown(tool_call("grep", json!({"pattern": "h", "path": "src"}))),
+            "h"
+        );
+    }
+
+    #[test]
+    fn an_env_file_in_the_project_asks_and_its_templates_do_not() {
+        let d = crate::scratch::Scratch::under(Path::new("."), "envfile");
+        let secret = [".env", ".env.local", ".ENV.production", "sub/.env"];
+        let free = [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "a.env",
+            ".envrc",
+            ".env.d/notes.txt",
+        ];
+        filled(&d, &secret);
+        filled(&d, &free);
+        let read = |f: &str| tool_call("read", json!({"path": d.join(f)}));
+        for mode in [0, 1, 2] {
+            let mut n = engine();
+            let t = turn(&mut n, mode);
+            for f in secret {
+                let (q, out) = answered(&t, 'n', &read(f));
+                assert_eq!(q, [format!("read {}", real_name(&d.join(f)))], "{f}");
+                assert!(!out.contains("hunter2"), "{f}: {out}");
+                let grep = tool_call("grep", json!({"pattern": "h", "path": d.join(f)}));
+                assert_eq!(answered(&t, 'n', &grep).0.len(), 1, "grep {f}");
+            }
+            for f in free {
+                let (q, out) = answered(&t, 'n', &read(f));
+                assert!(q.is_empty() && out.contains("hunter2"), "{f}: {out}");
+            }
+        }
+        let mut n = engine();
+        let t = turn(&mut n, 3);
+        assert!(answered(&t, 'n', &read(".env")).0.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_judged_by_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        let (inside, outside) = (
+            crate::scratch::Scratch::under(&std::env::current_dir().unwrap(), "linkin"),
+            crate::scratch::Scratch::new("linkout"),
+        );
+        filled(&inside, &["near.txt", ".env"]);
+        filled(&outside, &["far.txt"]);
+        symlink(outside.join("far.txt"), inside.join("far")).unwrap();
+        symlink(outside.path(), inside.join("dir")).unwrap();
+        symlink(inside.join(".env"), inside.join("config")).unwrap();
+        symlink(inside.join("near.txt"), outside.join("back")).unwrap();
+        let mut n = engine();
+        let t = turn(&mut n, 0);
+        let read = |p: std::path::PathBuf| tool_call("read", json!({"path": p}));
+        for (p, to) in [
+            (inside.join("far"), outside.join("far.txt")),
+            (inside.join("dir/far.txt"), outside.join("far.txt")),
+            (inside.join("config"), inside.join(".env")),
+        ] {
+            let (q, out) = answered(&t, 'n', &read(p.clone()));
+            assert_eq!(q, [format!("read {}", real_name(&to))], "{p:?}");
+            assert!(!out.contains("hunter2"), "{out}");
+        }
+        let (q, out) = answered(&t, 'n', &read(outside.join("back")));
+        assert!(q.is_empty() && out.contains("hunter2"), "{out}");
+        let up = tool_call("grep", json!({"pattern": "h", "path": "src/../.."}));
+        assert_eq!(answered(&t, 'n', &up).0.len(), 1);
+    }
+
+    #[test]
+    fn always_for_a_read_outside_covers_its_folder_and_below_but_no_env_file() {
+        let d = crate::scratch::Scratch::new("peekalways");
+        filled(
+            &d,
+            &[
+                "a/one",
+                "a/two",
+                "a/sub/three",
+                "a/.env",
+                "a/.env.local",
+                "b/four",
+            ],
+        );
+        let read = |f: &str| tool_call("read", json!({"path": d.join(f)}));
+        let grep = |f: &str| tool_call("grep", json!({"pattern": "h", "path": d.join(f)}));
+        let mut n = engine();
+        let t = turn(&mut n, 0);
+        assert_eq!(answered(&t, 'a', &read("a/one")).0.len(), 1);
+        for call in [read("a/two"), read("a/sub/three"), grep("a"), grep("a/sub")] {
+            let (q, out) = answered(&t, 'n', &call);
+            assert!(q.is_empty() && out.contains("hunter2"), "{out}");
+        }
+        for call in [read("b/four"), grep(""), read("a/.env"), grep("a/.env")] {
+            assert_eq!(answered(&t, 'n', &call).0.len(), 1, "{}", call.args);
+        }
+        assert_eq!(answered(&t, 'a', &read("a/.env")).0.len(), 1);
+        assert!(answered(&t, 'n', &read("a/.env")).0.is_empty());
+        assert_eq!(answered(&t, 'n', &read("a/.env.local")).0.len(), 1);
+        assert_eq!(answered(&t, 'a', &grep("b")).0.len(), 1);
+        assert!(answered(&t, 'n', &read("b/four")).0.is_empty());
+        n.reset();
+        let t = turn(&mut n, 0);
+        assert_eq!(answered(&t, 'n', &read("a/one")).0.len(), 1);
+    }
+
+    #[test]
+    fn always_for_a_file_in_the_home_folder_covers_only_that_file() {
+        let home = crate::sys::home();
+        std::fs::create_dir_all(&home).unwrap();
+        let d = crate::scratch::Scratch::under(Path::new(&home), "homealways");
+        filled(&d, &["key"]);
+        let f = Path::new(&home).join(format!("nn-home-{}.txt", std::process::id()));
+        std::fs::write(&f, "word = hunter2\n").unwrap();
+        let mut n = engine();
+        let t = turn(&mut n, 0);
+        let read = |p: &Path| tool_call("read", json!({"path": p}));
+        let first = answered(&t, 'a', &read(&f)).0.len();
+        let again = answered(&t, 'n', &read(&f)).0.len();
+        let below = answered(&t, 'n', &read(&d.join("key"))).0.len();
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!((first, again, below), (1, 0, 1));
+    }
+
+    #[test]
+    fn a_skill_noname_lists_is_read_without_a_question() {
+        let env = crate::scratch::Scratch::new("skillenv");
+        let elsewhere = crate::scratch::Scratch::new("skillshared");
+        filled(
+            &env,
+            &[
+                ".claude/skills/own/SKILL.md",
+                ".claude/skills/own/ref.md",
+                ".claude/skills/own/.env",
+                ".claude/agents/helper.md",
+            ],
+        );
+        filled(
+            &elsewhere,
+            &["linked/SKILL.md", "linked/ref.md", "other.md"],
+        );
+        let own = [
+            env.join(".claude/skills/own/SKILL.md"),
+            env.join(".claude/skills/own/ref.md"),
+            env.join(".claude/agents/helper.md"),
+        ];
+        #[cfg(unix)]
+        let linked = {
+            let link = env.join(".claude/skills/linked");
+            std::os::unix::fs::symlink(elsewhere.join("linked"), &link).unwrap();
+            vec![link.join("SKILL.md"), link.join("ref.md")]
+        };
+        #[cfg(not(unix))]
+        let linked: Vec<PathBuf> = vec![];
+        let d = crate::scratch::Scratch::new("skillrun");
+        let asks = |p: &std::path::Path| {
+            let c = json!({"index": 0, "id": "c", "function": {"name": "read",
+                "arguments": json!({"path": p}).to_string()}});
+            let (port, _got) = http::serve(vec![
+                (data(json!({"tool_calls": [c]}), "tool_calls"), false),
+                (data(json!({"content": "done"}), "stop"), false),
+            ]);
+            let mut n = engine();
+            n.dir = d.path().to_path_buf();
+            n.spec = format!("test-port-{port}/m");
+            n.set_env(vec![env.path().to_path_buf()]);
+            n.send(&Prompt {
+                text: "go",
+                imgs: &[],
+                mode: 0,
+                t: 0,
+                effort: "",
+            })
+            .unwrap();
+            let v = until(&mut n, |e| matches!(e, Ev::Done | Ev::Ask(_)));
+            v.iter().any(|e| matches!(e, Ev::Ask(_)))
+        };
+        for f in own.iter().chain(&linked) {
+            assert!(!asks(f), "{f:?}");
+        }
+        assert!(asks(&env.join(".claude/skills/own/.env")));
+        assert!(asks(&elsewhere.join("other.md")));
     }
 
     #[test]

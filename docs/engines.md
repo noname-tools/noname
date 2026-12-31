@@ -202,18 +202,26 @@ The agent has six tools:
 
 One turn ends after 200 steps of the agent; send `continue` to go on.
 
-Reading never asks. For the rest, the permission mode decides:
+Reading in the project is free. Reading outside it and reading a `.env` file ask first. The permission mode decides:
 
-| Mode | Edits (`write`, `edit`) | Commands (`bash`) |
-|---|---|---|
-| default | asks | asks |
-| accept edits | allowed in the project, asks elsewhere | asks |
-| plan | refused | refused |
-| auto, bypass | allowed | allowed |
+| Mode | Reads outside the project and of `.env` files | Edits (`write`, `edit`) | Commands (`bash`) |
+|---|---|---|---|
+| default | asks | asks | asks |
+| accept edits | asks | allowed in the project, asks elsewhere | asks |
+| plan | asks | refused | refused |
+| auto, bypass | allowed | allowed | allowed |
 
-Elsewhere means outside the working folder, in a `.git` folder and in noname's config folder. The question then names where the file really is. A mode you switch to during a turn counts from the agent's next action on.
+For edits, elsewhere means outside the working folder, in a `.git` folder and in noname's config folder. The question then names where the file really is. A mode you switch to during a turn counts from the agent's next action on.
 
-`a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. `/clear` and `/resume` end the session.
+For reads:
+
+- **Outside the project** means outside the working folder once links and `..` are followed. A link in the project that leads out of it asks, and the question and the line in the chat show the full path of where it leads.
+- **`.env` files** are `.env` and `.env.*`, except `.env.example`, `.env.sample` and `.env.template`. They ask inside the project too. `grep` over a folder skips them, so their lines only show up when the call names the file itself. It does not follow links it finds in the folder.
+- **Skills** of an [environment](extras.md#environments) and the other files in its folder are read without asking, except its `.env` files.
+
+This covers the `read` and `grep` tools. `glob` only lists files in the project. A shell command can read any file, and it asks as a command.
+
+`a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. For a read outside the project, it allows reading that folder and everything below it, or only that file when it lies directly in your home folder or above it; for a `.env` file, reading only that file. `/clear` and `/resume` end the session.
 
 - **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`.
 - **Skills:** skills from an environment come along, see [extras.md](extras.md#environments).
