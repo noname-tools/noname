@@ -110,7 +110,7 @@ noname starts `claude` once and keeps talking to it for the whole session. Every
 
 noname starts `codex app-server` with your first message and keeps it running for the session. It ends together with noname. When it stops on its own, your next message starts it again and continues the same Codex session.
 
-Codex asks before it acts, and you answer in the chat with `y`, `n` or `a`, where `a` allows it for the rest of the session. The box shows the whole command, or every file a change touches. Several questions wait in line and show one at a time. MCP tools from your Codex config ask too, with the server, the tool and its arguments.
+Codex asks before it acts, and you answer in the chat with `y`, `n`, `a` or `p`, where `a` allows it for the rest of the session. The box shows the whole command, or every file a change touches. Several questions wait in line and show one at a time. MCP tools from your Codex config ask too, with the server, the tool and its arguments.
 
 The mode picks Codex's sandbox and what noname answers:
 
@@ -124,6 +124,14 @@ The mode picks Codex's sandbox and what noname answers:
 
 A mode you switch to during a turn counts from the next question on. The sandbox of a running turn stays as it is until your next message.
 
+noname's [permission rules](chat.md#permission-rules) decide about every question before the mode does:
+
+- A deny rule answers no, and the chat names the rule. An ask rule shows the box also where the mode would have answered. An allow rule accepts that one time only, never for the session, and `p` saves such a rule for this project.
+- MCP tools are named `mcp__server__tool`. Codex's commands are read as `sh` reads them. On Windows, deny and ask rules also read what Codex hands to PowerShell.
+- No allow rule covers input to a running command, network access, writing to a whole folder, or a command Codex wants to run in another folder than the one noname runs in.
+- **Rules only reach what Codex asks about.** What its sandbox does on its own never gets to noname: a `Read` deny rule cannot stop reads inside the sandbox, and a `Bash` deny rule cannot stop a command that runs there without a question, such as one that only reads. In auto mode Codex also changes files in the workspace without asking. In plan and bypass it does not ask, so in bypass the rules do not stop anything.
+- What you allowed with `a` Codex does not ask about again in this session, also after you write a rule against it.
+
 noname cannot show questions with a form or free text, whether an MCP server or Codex itself asks them. It refuses them and says so in the chat.
 
 - **Models:** the tab lists "default" and the models Codex offers. Picking one, or `/model NAME`, counts from your next message on. "default" or `/model default` goes back to the model from Codex's config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model` to pick one right away.
@@ -135,7 +143,7 @@ noname cannot show questions with a form or free text, whether an MCP server or 
 
 #### Without app-server
 
-When your `codex` has no `app-server`, or it does not start, noname runs `codex exec --json` for every message instead, continues the session with `codex exec resume`, and says so once. Codex cannot ask there, so the mode only picks its sandbox, and `/effort` is not available:
+When your `codex` has no `app-server`, or it does not start, noname runs `codex exec --json` for every message instead, continues the session with `codex exec resume`, and says so once. Codex cannot ask there, so the rules do not apply, the mode only picks its sandbox, and `/effort` is not available:
 
 | Mode | Codex runs with |
 |---|---|

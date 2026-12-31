@@ -14,6 +14,8 @@ use super::exec::cfg_model;
 use super::history::list_params;
 use super::items::{call, changed};
 use super::rpc::{Conn, Launch, hello};
+use crate::St;
+use crate::rules::{self, Places, Rules, Ruling};
 
 /// How long the handshake may take before noname gives up on an app-server.
 const HANDSHAKE: Duration = Duration::from_secs(30);
@@ -202,6 +204,12 @@ pub(super) struct Server {
     asks: VecDeque<Question>,
     /// Whether the first of them is on screen.
     shown: bool,
+    /// noname's config folder, where the permission rules are.
+    pub(super) cfg: PathBuf,
+    /// The broken rules file the chat was told about.
+    warned: Option<String>,
+    /// The items of the turn a deny rule refused, with that rule.
+    denied: HashMap<String, String>,
     /// The tokens the thread used in total, as codex last counted them.
     total: u64,
     /// The tokens of the running turn.
@@ -270,6 +278,9 @@ impl Server {
             items: HashMap::new(),
             asks: VecDeque::new(),
             shown: false,
+            cfg: PathBuf::from(crate::sys::cfgdir()),
+            warned: None,
+            denied: HashMap::new(),
             total: 0,
             tok: 0,
             said: false,
@@ -390,6 +401,8 @@ impl Server {
         self.wait.clear();
         self.turn = None;
         self.items.clear();
+        self.denied.clear();
+        self.warned = None;
         self.asks.clear();
         self.shown = false;
         self.total = 0;
@@ -486,6 +499,7 @@ impl Server {
         self.tok = 0;
         self.said = false;
         self.items.clear();
+        self.denied.clear();
         let req = self.ask_for(Want::Turn, "turn/start", p);
         self.turn = Some(Turn {
             req,
@@ -757,10 +771,16 @@ impl Server {
             return vec![];
         };
         match call(&it.v, it.done, &it.out, &self.cwd) {
-            Some(call) => vec![Ev::Call {
-                key: self.key(id),
-                call,
-            }],
+            Some(mut call) => {
+                if let Some(rule) = self.denied.get(id) {
+                    call.st = St::Err;
+                    call.sum = format!("denied by your rule {rule}");
+                }
+                vec![Ev::Call {
+                    key: self.key(id),
+                    call,
+                }]
+            }
             None => vec![],
         }
     }
@@ -889,33 +909,89 @@ impl Server {
         }
     }
 
+    fn places(&self) -> Places {
+        Places {
+            cfg: self.cfg.clone(),
+            cwd: PathBuf::from(&self.cwd),
+        }
+    }
+
+    /// The chat line or block that says that `rule` denied the question about the item `item`.
+    fn refused(&mut self, item: &str, text: &str, rule: &str) -> Vec<Ev> {
+        self.denied.insert(item.to_string(), rule.to_string());
+        let block = self.tool(item);
+        if block.is_empty() {
+            vec![Ev::Sys(format!(
+                "denied by your rule {rule}: {}",
+                one(text, 120)
+            ))]
+        } else {
+            block
+        }
+    }
+
     /// Puts the next question that needs the user on screen; the ones the gate decides are
     /// answered on the way.
     fn present(&mut self) -> Vec<Ev> {
-        while let Some(q) = self.asks.front() {
-            let answer = match ask::gate(self.mode, &q.about) {
+        let mut out = vec![];
+        while let Some(mut q) = self.asks.pop_front() {
+            let mut rules = Rules::load(&self.places());
+            if q.sh {
+                rules = rules.in_sh();
+            }
+            if let Some(m) = rules.broken()
+                && self.warned.as_deref() != Some(m)
+            {
+                self.warned = Some(m.to_string());
+                out.push(Ev::Reply(format!("**permissions:** {m}")));
+            }
+            let answer = match ask::gate(self.mode, &q.about, &q.wants, &rules) {
                 Verdict::Allow => 'y',
                 Verdict::Deny => 'n',
+                Verdict::Denied(rule) => {
+                    out.extend(self.refused(&q.item, &q.text, &rule));
+                    'n'
+                }
                 Verdict::Ask => {
+                    let mode = rules.mode(self.mode);
+                    q.save = rules.offer(&q.wants, mode);
+                    q.insisted = matches!(rules.judge(&q.wants, mode), Ruling::Ask(_));
+                    out.push(if q.save.is_empty() {
+                        Ev::Ask(q.text.clone())
+                    } else {
+                        Ev::AskRule(q.text.clone(), q.save.clone())
+                    });
                     self.shown = true;
-                    return vec![Ev::Ask(q.text.clone())];
+                    self.asks.push_front(q);
+                    break;
                 }
             };
-            let (id, result) = (q.id.clone(), q.reply(answer));
-            self.asks.pop_front();
-            self.reply(&id, result);
+            self.reply(&q.id, q.reply(answer));
         }
-        vec![]
+        out
     }
 
-    pub(super) fn answer(&mut self, c: char) -> Vec<Ev> {
+    pub(super) fn answer(&mut self, mut c: char) -> Vec<Ev> {
         if !std::mem::take(&mut self.shown) {
             return vec![];
         }
+        let mut out = vec![];
         if let Some(q) = self.asks.pop_front() {
+            if c == 'p' && !q.save.is_empty() {
+                if let Err(m) = rules::remember(&self.places(), &q.save) {
+                    let m = format!("**permissions:** the rule was not saved: {m}");
+                    out.push(Ev::Reply(m));
+                }
+                c = 'y';
+            }
+            // codex would not ask again, past what the ask rule says
+            if c == 'a' && q.insisted {
+                c = 'y';
+            }
             self.reply(&q.id, q.reply(c));
         }
-        self.present()
+        out.extend(self.present());
+        out
     }
 
     /// Codex settled the request `id` itself.

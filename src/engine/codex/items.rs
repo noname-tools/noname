@@ -35,7 +35,7 @@ pub(super) fn unwrap_shell(c: &str) -> String {
 }
 
 /// `s` without its quotes, when a POSIX shell reads it as exactly one word.
-fn one_word(s: &str) -> Option<String> {
+pub(super) fn one_word(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut cs = s.chars();
     while let Some(c) = cs.next() {
