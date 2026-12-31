@@ -197,7 +197,7 @@ fn an_answer_reports_how_full_the_window_is() {
         "tools",
         "messages",
         "total",
-        "of 2.0k",
+        "2.0k  (",
         "500 tokens",
     ] {
         assert!(report.contains(part), "{part}: {report}");

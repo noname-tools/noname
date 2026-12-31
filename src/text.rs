@@ -92,14 +92,45 @@ pub fn wrap(s: &str, w: usize) -> Vec<String> {
 }
 
 /// The line `l` in rows of at most `w` columns, where the rows after the first start in column
-/// `indent`, under the value that follows a label.
+/// `indent`, under the value that follows a label. Rows end after a space or a `/` where one is in
+/// reach, so names and paths stay readable.
 pub fn hanging(l: &str, indent: usize, w: usize) -> Vec<String> {
     let cut = l.char_indices().nth(indent).map_or(l.len(), |x| x.0);
     let (label, value) = l.split_at(cut);
-    let mut rows = wrap(value, w.saturating_sub(indent).max(4)).into_iter();
-    let mut out = vec![format!("{label}{}", rows.next().unwrap_or_default())];
-    out.extend(rows.map(|r| format!("{:indent$}{r}", "")));
-    out
+    let room = w.saturating_sub(indent).max(4);
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for piece in value.split_inclusive([' ', '/']) {
+        if used > 0 && used + piece.trim_end().width() > room {
+            rows.push(String::new());
+            used = 0;
+        }
+        for c in piece.chars() {
+            let wide = c.width().unwrap_or(0);
+            if used + wide > room {
+                if c == ' ' {
+                    continue;
+                }
+                rows.push(String::new());
+                used = 0;
+            }
+            if let Some(row) = rows.last_mut() {
+                row.push(c);
+                used += wide;
+            }
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let start = if i == 0 {
+                label.to_string()
+            } else {
+                " ".repeat(indent)
+            };
+            format!("{start}{}", r.trim_end())
+        })
+        .collect()
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -541,7 +572,11 @@ mod tests {
             ["Name:   one two", "        three"]
         );
         assert_eq!(hanging("Name:   ab", 8, 40), ["Name:   ab"]);
-        let long = hanging("Path:   /aaaaaaaaaaaaaaaaaaaa", 8, 16);
+        assert_eq!(
+            hanging("Path:   ~/config/noname/permissions.json", 8, 24),
+            ["Path:   ~/config/noname/", "        permissions.json"]
+        );
+        let long = hanging("Path:   aaaaaaaaaaaaaaaaaaaa", 8, 16);
         assert_eq!(long.len(), 3, "{long:?}");
         assert!(long.iter().all(|r| r.len() <= 16), "{long:?}");
     }
