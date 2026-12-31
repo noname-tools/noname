@@ -19,7 +19,8 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use super::{Call, Can, Engine, Ev, Prompt, Reply, Version, one, spawn_err, sv, tail};
+use super::{Call, Can, Engine, Ev, McpList, Prompt, Reply, Version, one, spawn_err, sv, tail};
+use crate::mcp::{Hub, Paths};
 use crate::proc;
 use crate::rules::{self, Decision, Places, Rules};
 use crate::{Ln, St, Tk};
@@ -1150,6 +1151,15 @@ impl Engine for Acp {
         self.mode = m;
     }
 
+    fn mcp_servers(&self) -> Option<McpList> {
+        let http = self.servers.http;
+        Some(Box::new(move || {
+            let hub = Hub::new(Paths::here());
+            hub.reload();
+            Ok(hub.passed_on(http).1)
+        }))
+    }
+
     fn lists_mcp(&self) -> bool {
         true
     }
@@ -2180,6 +2190,15 @@ mod tests {
         a.cmd("btw why");
         a.feed(json!({"id": 4, "result": {"sessionId": "side"}}));
         a.feed(json!({"id": 5, "result": {}}));
+        aside(
+            &mut a,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "r", "kind": "read"}),
+        );
+        aside(
+            &mut a,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "r"}),
+        );
+        assert!(requests(&s, "session/cancel").is_empty());
         a.feed(
             json!({"id": 90, "method": "session/request_permission", "params": {
             "sessionId": "side", "toolCall": {"toolCallId": "t", "kind": "edit"},
@@ -2197,7 +2216,23 @@ mod tests {
             "side"
         );
         let b = a.btw.as_ref().expect("the window");
-        assert!(b.fin && b.full.contains("tried to write"), "{:?}", b.full);
+        assert!(b.fin && b.full.contains("may write"), "{:?}", b.full);
+    }
+
+    #[test]
+    fn a_tool_of_no_kind_ends_a_side_question_as_an_mcp_tool_may_write() {
+        let (mut a, s) = able();
+        a.cmd("btw why");
+        a.feed(json!({"id": 4, "result": {"sessionId": "side"}}));
+        a.feed(json!({"id": 5, "result": {}}));
+        aside(
+            &mut a,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "mcp__db__drop"}),
+        );
+        assert_eq!(
+            requests(&s, "session/cancel")[0]["params"]["sessionId"],
+            "side"
+        );
     }
 
     #[test]

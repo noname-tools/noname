@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Call, Can, Engine, Ev, Prompt, Reply, Version, one, skills};
+use super::{Call, Can, Engine, Ev, McpList, Prompt, Reply, Version, one, skills};
 use crate::St;
 use crate::rules::{self, Gate, Kind, Places, Rules, Ruling};
 use tools::{Need, Peek};
@@ -667,7 +667,8 @@ impl Turn {
                 }
             };
             let facts = facts::of(&self.facts, &p, &key, &model);
-            let compacted = self.make_room(&p, &model, &key, &facts);
+            let offered = self.offered();
+            let compacted = self.make_room(&p, &model, &key, &facts, &offered);
             tok = tok.saturating_add(compacted.unwrap_or(0));
             if self.stopped() {
                 break;
@@ -677,7 +678,6 @@ impl Turn {
             if let Ok(h) = self.ctl.hist.lock() {
                 msgs.extend(h.iter().cloned());
             }
-            let offered = self.offered();
             let body = match api::request(&p, &model, &msgs, &offered, effort.as_deref()) {
                 Ok(b) => b,
                 Err(m) => {
@@ -1361,6 +1361,14 @@ impl Engine for Native {
         }
     }
 
+    fn mcp_servers(&self) -> Option<McpList> {
+        let hub = self.mcp.clone();
+        Some(Box::new(move || {
+            hub.reload();
+            Ok(hub.rows())
+        }))
+    }
+
     fn lists_mcp(&self) -> bool {
         true
     }
@@ -1495,6 +1503,7 @@ impl Engine for Native {
             self.facts.clone(),
             self.meter.lock().ok().and_then(|m| m.size(&hist)),
         );
+        let hub = mcp::for_agent(&self.mcp, self.agent.as_ref());
         // the window may have to be asked for
         std::thread::spawn(move || {
             let window = match prov::split(&spec) {
@@ -1505,11 +1514,14 @@ impl Engine for Native {
                 _ => None,
             };
             let tools = defs_for(agent.as_ref());
+            let only = agent.as_ref().map_or(&[][..], |a| &a.tools[..]);
+            let servers = hub.map_or_else(Vec::new, |h| mcp::definitions(&h, only));
             let parts = prompt::Parts {
                 skills: &skills,
                 agent: agent.as_ref(),
                 rules,
                 tools: &tools,
+                mcp: &servers,
                 hist: &hist,
             };
             if let Ok(mut q) = pend.lock() {

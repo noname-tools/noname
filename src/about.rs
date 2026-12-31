@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::engine::{Version, opencode};
 use crate::instructions::{self, Places};
+use crate::mcp::{Row, visible};
 use crate::own::{Did, file_row};
 use crate::{App, MODES, Pk, usage};
 
@@ -48,7 +49,7 @@ struct Status {
     env: Option<PathBuf>,
     /// The skills the engine itself reports, as commands.
     reported: Vec<String>,
-    servers: Vec<String>,
+    servers: Result<Vec<Row>, String>,
 }
 
 /// The first line `program --version` prints, or why there is none.
@@ -100,8 +101,29 @@ fn status_page(s: &Status, at: &Places) -> Lines {
         .collect();
     kv(&mut v, "Instructions", &files.join(", "));
     kv(&mut v, "Skills", &skill_names(s, at).join(", "));
-    kv(&mut v, "MCP servers", &s.servers.join(", "));
+    server_lines(&mut v, &s.servers);
     v
+}
+
+/// One line for each MCP server, with its state.
+fn server_lines(v: &mut Lines, servers: &Result<Vec<Row>, String>) {
+    let lines: Vec<String> = match servers {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| format!("{}  {}", visible(&r.name), r.state))
+            .collect(),
+        Err(why) => vec![format!(
+            "not listed: {}  ·  see /mcp",
+            crate::engine::one(why, 120)
+        )],
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if i == 0 {
+            kv(v, "MCP servers", line);
+        } else {
+            v.push(('w', format!("{:18}{line}", "")));
+        }
+    }
 }
 
 /// `path` as the panel names it: inside the working folder relative to it, else with `~`.
@@ -164,7 +186,7 @@ impl App {
             cwd: self.cwd.clone(),
             mode: MODES.get(self.mode).copied().unwrap_or("").to_string(),
             env: crate::env_dir(),
-            servers: e.mcp_servers(),
+            servers: Ok(vec![]),
             // an ACP agent reports its skills as commands
             reported: if e.id().starts_with("acp:") {
                 e.commands().into_iter().map(|c| c.0).collect()
@@ -172,6 +194,7 @@ impl App {
                 vec![]
             },
         };
+        let listing = e.mcp_servers();
         let loading = vec![('m', "loading…".to_string())];
         self.pk = Some(Pk {
             kind: PANEL,
@@ -180,8 +203,12 @@ impl App {
             pages: vec![loading, self.usage_page()],
             ..Default::default()
         });
-        // the files and the engine's program may take a while
+        // the files, the engine's program and its server list may take a while
         self.own.push(crate::job(move || {
+            let mut status = status;
+            if let Some(list) = listing {
+                status.servers = list();
+            }
             Ok(Did::Status(status_page(&status, &Places::here())))
         }));
     }
@@ -344,13 +371,42 @@ mod tests {
             mode: "default".into(),
             env: Some(d.join("env")),
             reported: vec!["review".into()],
-            servers: vec!["files".into(), "db".into()],
+            servers: Ok(vec![
+                Row {
+                    name: "files".into(),
+                    state: "3 tools  connected".into(),
+                    log: vec![],
+                },
+                Row {
+                    name: "db".into(),
+                    state: "failed  no such command".into(),
+                    log: vec![],
+                },
+            ]),
         };
         let t = text(&status_page(&s, &at));
         assert!(t.contains("Instructions:     AGENTS.md"), "{t}");
         assert!(t.contains("Skills:           paint, review"), "{t}");
-        assert!(t.contains("MCP servers:      files, db"), "{t}");
+        assert!(
+            t.contains("MCP servers:      files  3 tools  connected\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("\n                  db  failed  no such command\n"),
+            "{t}"
+        );
         assert!(t.contains("Version:          unknown") && !t.contains("Effort:"));
+    }
+
+    #[test]
+    fn a_server_list_that_fails_says_so_in_one_line() {
+        let mut v = vec![];
+        server_lines(&mut v, &Err("codex\nis gone".into()));
+        assert_eq!(v.len(), 1);
+        assert!(v[0].1.contains("not listed: codex"), "{v:?}");
+        let mut v = vec![];
+        server_lines(&mut v, &Ok(vec![]));
+        assert!(v.is_empty());
     }
 
     #[test]

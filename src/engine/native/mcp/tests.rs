@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::super::tests::engine;
-use super::super::{api, parse_agent, prov};
+use super::super::{Ctl, api, compact, facts, parse_agent, prov};
 use super::*;
 use crate::engine::native::http;
 use crate::engine::{Engine, Prompt};
@@ -386,4 +386,64 @@ fn what_a_result_holds_becomes_text_and_images() {
     );
     let (text, _) = read_result(&json!({"content": [], "structuredContent": {"a": 1}}));
     assert_eq!(text, "{\"a\":1}");
+}
+
+#[test]
+fn status_lists_the_servers_and_context_counts_their_tools() {
+    let mut r = Run::new(json!({"s": entry("modern")}), vec![says("done")]);
+    r.turn(0, 'n');
+    let rows = r.n.mcp_servers().expect("native lists them")().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "s");
+    assert!(
+        rows[0].state.ends_with("tools  connected"),
+        "{}",
+        rows[0].state
+    );
+    r.n.context();
+    let t0 = Instant::now();
+    let report = loop {
+        assert!(t0.elapsed() < Duration::from_secs(60), "no report");
+        let found = r.n.poll().into_iter().find_map(|e| match e {
+            Ev::Reply(t) => Some(t),
+            _ => None,
+        });
+        if let Some(t) = found {
+            break t;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(report.contains("MCP tools"), "{report}");
+}
+
+#[test]
+fn the_server_tools_count_towards_the_size_before_a_request() {
+    let r = Run::new(json!({"s": entry("modern")}), vec![says("SHORT")]);
+    let hist = vec![
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "content": "word ".repeat(4000)}),
+        json!({"role": "user", "content": "on"}),
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (atx, arx) = std::sync::mpsc::channel();
+    let t = r.n.turn(Ctl::new(hist.clone(), atx, 0), tx, arx, "");
+    t.meet_servers();
+    let (with, without) = (t.offered(), t.tools.clone());
+    let size = |v: &Value| compact::text_tokens(&v.to_string());
+    let extra = size(&with) - size(&without);
+    assert!(extra > 100, "{extra}");
+    let base = compact::estimate(&hist) + size(&without);
+    let facts = facts::Facts {
+        window: Some((base + extra / 2) * 100 / 85),
+        ..Default::default()
+    };
+    let (p, model, key) = t.reach().expect("a provider");
+    let compacting = |rx: &std::sync::mpsc::Receiver<Ev>| {
+        rx.try_iter()
+            .any(|e| matches!(e, Ev::Sys(s) if s.contains("compacting…")))
+    };
+    assert!(t.make_room(&p, &model, &key, &facts, &without).is_none());
+    assert!(!compacting(&rx));
+    assert!(t.make_room(&p, &model, &key, &facts, &with).is_some());
+    assert!(compacting(&rx));
 }

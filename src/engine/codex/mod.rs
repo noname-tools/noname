@@ -17,7 +17,7 @@ use self::exec::Exec;
 use self::rpc::Launch;
 use self::server::Server;
 use super::cli::{Cli, set_model};
-use super::{Can, Cut, Engine, Ev, List, Prompt, Reply, Version};
+use super::{Can, Cut, Engine, Ev, List, McpList, Prompt, Reply, Version};
 use crate::mcp::Row;
 
 /// The models codex offers, for the picker. It waits for codex, so it belongs on its own thread.
@@ -271,6 +271,13 @@ impl Engine for Codex {
         }
         self.server.carry.get_or_insert(c);
         None
+    }
+
+    fn mcp_servers(&self) -> Option<McpList> {
+        self.exec.is_none().then(|| {
+            let launch = self.server.launch.clone();
+            Box::new(move || history::mcp_servers(&launch)) as McpList
+        })
     }
 
     fn lists_mcp(&self) -> bool {

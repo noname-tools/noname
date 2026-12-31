@@ -51,6 +51,16 @@ fn definition(t: &Tool) -> Value {
     }})
 }
 
+/// The definitions of the servers' tools a model is offered, only those `only` names when it names
+/// any.
+pub(super) fn definitions(hub: &Hub, only: &[String]) -> Vec<Value> {
+    hub.tools()
+        .iter()
+        .filter(|t| only.is_empty() || only.iter().any(|l| names(l, &t.name)))
+        .map(definition)
+        .collect()
+}
+
 /// The text and the images of a `tools/call` result `r`.
 fn read_result(r: &Value) -> (String, Vec<String>) {
     let mut text = vec![];
@@ -135,14 +145,8 @@ impl Turn {
         };
         hub.tick();
         hub.settle(&self.ctl.stop);
-        let only = self.only.as_slice();
         if let Some(all) = all.as_array_mut() {
-            all.extend(
-                hub.tools()
-                    .iter()
-                    .filter(|t| only.is_empty() || only.iter().any(|l| names(l, &t.name)))
-                    .map(definition),
-            );
+            all.extend(definitions(hub, &self.only));
         }
         all
     }
