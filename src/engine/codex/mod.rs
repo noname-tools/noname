@@ -18,6 +18,11 @@ use self::server::Server;
 use super::cli::{Cli, set_model};
 use super::{Cut, Engine, Ev, List, Prompt, Reply};
 
+/// The models codex offers, for the picker. It waits for codex, so it belongs on its own thread.
+pub(crate) fn models() -> Result<Vec<String>, String> {
+    history::models(&Launch::codex(&[]))
+}
+
 /// The engine as it runs without app-server, for tests that feed it `codex exec` events.
 #[cfg(test)]
 pub(crate) fn exec_engine(args: Vec<String>) -> Box<dyn Engine> {

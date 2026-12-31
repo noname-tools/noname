@@ -450,6 +450,22 @@ fn model_and_effort_go_with_the_next_turn() {
 }
 
 #[test]
+fn the_default_row_of_the_picker_drops_the_model_picked_before() {
+    let (mut a, s) = running(0);
+    event(
+        &mut a,
+        "turn/completed",
+        json!({"turn": {"id": "u1", "status": "completed"}}),
+    );
+    a.switch("codex\tm2");
+    assert_eq!(a.mname, "m2");
+    a.switch("codex\t");
+    assert_ne!(a.mname, "m2");
+    say(&mut a, "two");
+    assert_ne!(s.params("turn/start")[1]["model"], "m2");
+}
+
+#[test]
 fn an_effort_the_model_lacks_is_not_taken() {
     let (mut a, s) = running(0);
     a.cmd("effort max");

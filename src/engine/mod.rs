@@ -715,7 +715,7 @@ impl App {
                 "claude" => self.setmodel(model),
                 "native" => self.ecmd(&format!("model {model}")),
                 "opencode" if !model.is_empty() => self.ecmd(&format!("models {model}")),
-                "codex" if !model.is_empty() => self.ecmd(&format!("model {model}")),
+                "codex" => self.ecmd(&format!("model {model}")),
                 _ => self.toast(format!("already on {eng}")),
             }
             return;
