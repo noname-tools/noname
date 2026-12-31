@@ -266,7 +266,7 @@ fn anthropic_gets_the_image_of_a_result() {
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]}),
     ];
     let p = prov::builtin("anthropic").unwrap();
-    let body = api::request(&p, "m", &history, &json!([])).unwrap();
+    let body = api::request(&p, "m", &history, &json!([]), None).unwrap();
     let result = &body["messages"][2]["content"][0];
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["content"].as_array().map(Vec::len), Some(1));
