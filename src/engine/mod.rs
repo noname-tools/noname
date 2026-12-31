@@ -514,6 +514,22 @@ pub(crate) fn send_line(out: &mut Option<Box<dyn io::Write + Send>>, v: &Value) 
     }
 }
 
+/// [`by_name`], on the model `model` unless that is empty or `args` name one. An ACP agent is told
+/// in its session, the others on their command line.
+pub(crate) fn with_model(n: &str, mut args: Vec<String>, model: &str) -> Option<Box<dyn Engine>> {
+    let wanted = !model.is_empty() && crate::proc::fval(&args, &["-m", "--model"]).is_none();
+    let acp = n.starts_with("acp:");
+    if wanted && !acp {
+        args.extend(["-m".into(), model.to_string()]);
+    }
+    let mut e = by_name(n, args)?;
+    if wanted && acp {
+        // an agent that was just made knows nothing against it; a model it rejects fails the turn
+        e.command("model", model);
+    }
+    Some(e)
+}
+
 /// The value of string key `k` in `v`, or "".
 pub(crate) fn sv(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
@@ -835,6 +851,9 @@ impl App {
                 "native" => self.ecmd(&format!("model {model}")),
                 "opencode" if !model.is_empty() => self.ecmd(&format!("models {model}")),
                 "codex" => self.ecmd(&format!("model {model}")),
+                _ if eng.starts_with("acp:") && !model.is_empty() => {
+                    self.ecmd(&format!("model {model}"))
+                }
                 _ => self.toast(format!("already on {eng}")),
             }
             return;
@@ -870,12 +889,7 @@ impl App {
             }
             return;
         }
-        let args: Vec<String> = if model.is_empty() {
-            vec![]
-        } else {
-            vec!["-m".into(), model.to_string()]
-        };
-        let Some(mut e) = by_name(eng, args) else {
+        let Some(mut e) = with_model(eng, vec![], model) else {
             self.toast(format!("unknown engine {eng}"));
             return;
         };

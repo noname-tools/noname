@@ -4872,8 +4872,14 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         App::new()
     } else if let Some(n) = eng {
         let mut args = args;
-        saved_model(&mut args, emodel, /* claude = */ false);
-        let mut e = engine::by_name(&n, args)
+        // an ACP agent is told the model in its session, not on its command line
+        let in_session = if n.starts_with("acp:") {
+            emodel
+        } else {
+            saved_model(&mut args, emodel, /* claude = */ false);
+            String::new()
+        };
+        let mut e = engine::with_model(&n, args, &in_session)
             .ok_or_else(|| io::Error::other(format!("unknown engine {n}")))?;
         e.set_env(envdir.into_iter().collect());
         App::with_engine(e)?
