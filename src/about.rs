@@ -48,6 +48,7 @@ struct Status {
     env: Option<PathBuf>,
     /// The skills the engine itself reports, as commands.
     reported: Vec<String>,
+    servers: Vec<String>,
 }
 
 /// The first line `program --version` prints, or why there is none.
@@ -99,6 +100,7 @@ fn status_page(s: &Status, at: &Places) -> Lines {
         .collect();
     kv(&mut v, "Instructions", &files.join(", "));
     kv(&mut v, "Skills", &skill_names(s, at).join(", "));
+    kv(&mut v, "MCP servers", &s.servers.join(", "));
     v
 }
 
@@ -162,6 +164,7 @@ impl App {
             cwd: self.cwd.clone(),
             mode: MODES.get(self.mode).copied().unwrap_or("").to_string(),
             env: crate::env_dir(),
+            servers: e.mcp_servers(),
             // an ACP agent reports its skills as commands
             reported: if e.id().starts_with("acp:") {
                 e.commands().into_iter().map(|c| c.0).collect()
@@ -341,10 +344,12 @@ mod tests {
             mode: "default".into(),
             env: Some(d.join("env")),
             reported: vec!["review".into()],
+            servers: vec!["files".into(), "db".into()],
         };
         let t = text(&status_page(&s, &at));
         assert!(t.contains("Instructions:     AGENTS.md"), "{t}");
         assert!(t.contains("Skills:           paint, review"), "{t}");
+        assert!(t.contains("MCP servers:      files, db"), "{t}");
         assert!(t.contains("Version:          unknown") && !t.contains("Effort:"));
     }
 
