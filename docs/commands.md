@@ -37,7 +37,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/project off` | Clears the project. | All |
 | `/voice` | Starts dictation. `enter` puts the text in the input, `esc` cancels. Until you picked a speech model, it tells you how to pick one. Not on macOS. See [extras.md](extras.md#voice). | All |
 | `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. The first time, noname downloads the model and whisper.cpp once. noname remembers the choice. | All |
-| `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. On Codex the list is read only, on ACP agents it shows what is passed on. See [engines.md](engines.md#mcp-servers). | Claude Code, Codex, ACP agents, noname's own agent |
+| `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. On Codex the list is read only, on ACP agents it shows what is passed on. See [engines.md](engines.md#mcp-servers). | Claude Code, Codex, opencode, ACP agents, noname's own agent |
 | `/diff` | Shows all changes in this workspace. See [Changes](#changes-with-diff). | All |
 | `/rename NAME` | Names this session. The name shows in the resume list and the window title. | Claude Code, Codex, native, some ACP agents |
 | `/status`, `/usage`, `/cost`, `/stats` | Opens the settings panel. On Claude Code `/cost` opens Usage and the others open the tab of their name. On the other engines the panel has two tabs: `/status` opens Status, the others open Usage. See [usage.md](usage.md#the-usage-panel). | All |

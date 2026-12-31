@@ -89,6 +89,14 @@ fn a_missing_opencode_is_said() {
 }
 
 #[test]
+fn noname_shows_the_mcp_servers_it_passes_on_to_opencode() {
+    let mut e = Live::new("opencode", "noname-test-no-such-opencode", vec![]);
+    assert!(e.lists_mcp());
+    assert_eq!(e.mcp(None), None);
+    assert!(e.poll().iter().any(|ev| matches!(ev, Ev::Mcp(Ok(_)))));
+}
+
+#[test]
 fn flags_opencode_acp_does_not_take_are_said() {
     let mut a = app("noname-test-no-such-opencode", &["--share"]);
     step_until(&mut a, |a| said(a).contains("does not take --share"));
@@ -247,6 +255,7 @@ esac
         say(&mut a, "more");
         done(&mut a);
         assert_eq!(said(&a).matches("cannot ask").count(), 1);
+        assert!(!a.en.as_ref().is_some_and(|e| e.lists_mcp()));
     }
 
     #[test]

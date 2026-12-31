@@ -513,6 +513,17 @@ impl Engine for Live {
         }
     }
 
+    fn lists_mcp(&self) -> bool {
+        self.run.is_none() && self.acp.lists_mcp()
+    }
+
+    fn mcp(&mut self, act: Option<(&str, bool)>) -> Option<String> {
+        match &self.run {
+            Some(_) => None,
+            None => self.acp.mcp(act),
+        }
+    }
+
     fn answer(&mut self, c: char) -> Vec<Ev> {
         self.acp.answer(c)
     }

@@ -181,6 +181,7 @@ opencode allows most things on its own. So that there is something to answer, no
 - **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
 - **Rewind:** noname restores the files from its snapshot, and forks the session through `opencode api`, before the oldest dropped message.
 - **Commands:** `/models`, `/sessions`, `/agents`, `/mcps`, `/stats`, plus opencode's own commands and skills.
+- **MCP servers:** noname passes its [MCP servers](#mcp-servers) on, next to the ones in your opencode config. `/mcp` shows what noname passes on, `/mcps` what opencode says. opencode does not ask before it calls their tools unless your config says so.
 - **Arguments:** noname reads `-c`, `-r` or `-s`, `-m`, `--agent` and `--variant`. `opencode acp` takes no others, so the chat names the ones it left out.
 - **Questions:** opencode's question tool does not work. opencode is told that the question could not be shown.
 
@@ -314,7 +315,7 @@ At 85 % of a known window noname compacts by itself before the next request. Whe
 
 ## MCP servers
 
-noname's own agent and ACP agents use the [MCP](https://modelcontextprotocol.io) servers you list for noname, see [config.md](config.md#mcp-servers) for the files. Claude Code, Codex, opencode and Antigravity each read their own MCP settings instead.
+noname's own agent, opencode and ACP agents use the [MCP](https://modelcontextprotocol.io) servers you list for noname, see [config.md](config.md#mcp-servers) for the files. Claude Code, Codex and Antigravity each read their own MCP settings instead. opencode reads its own too.
 
 A server is a program noname starts (stdio) or an address it talks to over streamable HTTP, which needs `curl`. The old SSE transport is not supported.
 
