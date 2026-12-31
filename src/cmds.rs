@@ -119,12 +119,26 @@ const TABLE: &[Cmd] = &[
     Cmd::claude("config", CONFIG).yielding_to_engine(),
     Cmd::claude("usage", USAGE).yielding_to_engine(),
     Cmd::claude("stats", STATS).yielding_to_engine(),
-    Cmd::claude(
+    Cmd::new(
         "permissions",
-        "what Claude may do without asking, and what never",
+        "",
+        Has::Everywhere,
+        Run::NonameBesidesClaude(|a, _| a.rulesopen(0, None)),
     )
-    .yielding_to_engine(),
-    Cmd::claude("add-dir", "let Claude work in another folder too").yielding_to_engine(),
+    .alias(&["allowed-tools"])
+    .yielding_to_engine()
+    .now(|a| {
+        let who = a.agent_word();
+        format!("what {who} may do without asking, and what never")
+    }),
+    Cmd::new(
+        "add-dir",
+        "",
+        Has::Everywhere,
+        Run::NonameBesidesClaude(|a, arg| a.rulesopen(crate::perms::FOLDERS, Some(arg))),
+    )
+    .yielding_to_engine()
+    .now(|a| format!("let {} work in another folder too", a.agent_word())),
     Cmd::claude("branch", "go on in a copy of this session").yielding_to_engine(),
     Cmd::claude("hooks", "the hooks in your settings files").yielding_to_engine(),
     Cmd::claude("keybindings", "edit the keys of Claude Code's own screen").yielding_to_engine(),
@@ -327,6 +341,21 @@ impl App {
         self.toast(format!("/{c} is not available with {}", self.eng()));
     }
 
+    fn agent_word(&self) -> &'static str {
+        if self.claude() { "Claude" } else { "the agent" }
+    }
+
+    /// Opens the `/permissions` window with noname's own rules on list `tab`, with `new` as the
+    /// start of a new rule.
+    fn rulesopen(&mut self, tab: usize, new: Option<&str>) {
+        let book = crate::rules::Places::here().book();
+        let mut p = crate::perms::Panel::of(tab, book);
+        if let Some(t) = new {
+            p.add(t.trim());
+        }
+        self.prm = Some(p);
+    }
+
     fn taskscmd(&mut self) {
         if self.tasks.is_empty() {
             self.toast("no tasks");
@@ -472,6 +501,27 @@ mod tests {
 
     fn names(a: &App) -> Vec<String> {
         a.cmds().into_iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn permission_commands_open_nonames_own_rules_without_claude() {
+        for (line, tab) in [("permissions", 0), ("allowed-tools", 0)] {
+            let mut a = engine("codex");
+            a.cmd(line);
+            let p = a.prm.as_ref().expect("the window");
+            assert_eq!(p.tab, tab, "{line}");
+            assert!(p.lists[0].2.starts_with("noname "), "{line}");
+            assert!(
+                p.files.iter().all(|f| !f.path.ends_with("settings.json")),
+                "{line}"
+            );
+        }
+        let mut a = engine("agy");
+        a.cmd("permissions");
+        assert!(a.prm.is_some());
+        let mut a = engine("codex");
+        a.cmd("add-dir /tmp/x");
+        assert!(a.prm.is_some_and(|p| p.tab == crate::perms::FOLDERS));
     }
 
     #[test]

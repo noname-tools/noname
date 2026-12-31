@@ -113,7 +113,6 @@ impl Proto for Agy {
                 | "logout"
                 | "help"
                 | "mcp"
-                | "permissions"
                 | "plan"
                 | "agents"
                 | "skills"
