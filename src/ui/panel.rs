@@ -103,11 +103,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 Some(B::U(t, _)) => t.lines().next().unwrap_or("").to_string(),
                 _ => String::new(),
             };
-            let t: String = if t.chars().count() > w - 8 {
-                t.chars().take(w - 9).collect::<String>() + "…"
-            } else {
-                t
-            };
+            let t = fit_text(&t, w.saturating_sub(8), '…');
             let on = j == sel;
             extra.push(Line::from(vec![
                 Span::styled(if on { "› " } else { "  " }, st(LI()).bold()),
@@ -163,24 +159,18 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             .iter()
             .skip(lo)
             .take(6)
-            .map(|x| x.0.chars().count())
+            .map(|x| head(&x.0, 36).width())
             .max()
             .unwrap_or(0)
-            .min(36)
             + 3;
         for (j, (c, d)) in mm.iter().enumerate().skip(lo).take(6) {
             let on = j == sel;
-            let c: String = c.chars().take(36).collect();
-            let dw = w.saturating_sub(cw + 4);
-            let d: String = if d.chars().count() > dw {
-                d.chars().take(dw.saturating_sub(1)).collect::<String>() + "…"
-            } else {
-                d.clone()
-            };
+            let c = head(c, 36);
+            let d = fit_text(d, w.saturating_sub(cw + 4), '…');
             extra.push(Line::from(vec![
                 Span::styled(if on { "› " } else { "  " }, st(LI()).bold()),
                 Span::styled(
-                    format!("/{c:<w$}", w = cw - 1),
+                    format!("/{}", padded(c, cw - 1)),
                     if on { st(WH()).bold() } else { st(L2()) },
                 ),
                 Span::styled(d, st(if on { MU() } else { FA() })),
@@ -220,10 +210,9 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
         let lw = c
             .opts
             .iter()
-            .map(|o| o.0.chars().count())
+            .map(|o| head(&o.0, 40).width())
             .max()
             .unwrap_or(0)
-            .min(40)
             + 3;
         for (j, (l, d)) in c.opts.iter().enumerate() {
             let on = j == q.sel;
@@ -255,17 +244,11 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             } else {
                 sp.push(Span::styled(format!("{}  ", j + 1), st(FA())));
             }
-            let l: String = l.chars().take(40).collect();
             sp.push(Span::styled(
-                format!("{l:<lw$}"),
+                padded(head(l, 40), lw),
                 if on { st(WH()).bold() } else { st(FG()) },
             ));
-            let dw = w.saturating_sub(lw + 10);
-            let d: String = if d.chars().count() > dw {
-                d.chars().take(dw.saturating_sub(1)).collect::<String>() + "…"
-            } else {
-                d.clone()
-            };
+            let d = fit_text(d, w.saturating_sub(lw + 10), '…');
             sp.push(Span::styled(d, st(if on { MU() } else { FA() })));
             extra.push(Line::from(sp));
         }
@@ -393,10 +376,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                     'f' => st(FA()),
                     _ => st(MU()),
                 };
-                let mut l = l.clone();
-                if l.chars().count() > w.saturating_sub(4) {
-                    l = l.chars().take(w.saturating_sub(5)).collect::<String>() + "~";
-                }
+                let l = fit_text(l, w.saturating_sub(4), '~');
                 extra.push(Line::from(vec![pad(2), Span::styled(l, s)]));
             }
             let more = if page.len() > p.off + hh {
@@ -436,10 +416,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                     '@' => CY(),
                     _ => MU(),
                 };
-                let mut l = l.clone();
-                if l.chars().count() > w.saturating_sub(4) {
-                    l = l.chars().take(w.saturating_sub(5)).collect::<String>() + "~";
-                }
+                let l = fit_text(l, w.saturating_sub(4), '~');
                 if *c == '@' {
                     extra.push(Line::from(Span::styled(l, st(col))));
                 } else {
@@ -453,14 +430,14 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             if p.kind == 7 || p.kind == 8 {
                 // the tabs that fit, starting a little left of the open one
                 let mut bar = vec![Span::styled(format!("{}  ", p.title), st(L2()).bold())];
-                let mut used = p.title.chars().count() + 2;
+                let mut used = p.title.width() + 2;
                 let lo = p.tab.saturating_sub(2);
                 if lo > 0 {
                     bar.push(Span::styled("‹ ", st(FA())));
                     used += 2;
                 }
                 for (i, g) in p.groups.iter().enumerate().skip(lo) {
-                    let wd = g.0.chars().count() + 3;
+                    let wd = g.0.width() + 3;
                     if used + wd + 2 > w {
                         bar.push(Span::styled("›", st(FA())));
                         break;
@@ -491,14 +468,12 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             let cw = p
                 .items
                 .iter()
-                .map(|x| x.0.chars().count())
+                .map(|x| head(&x.0, 48).width())
                 .max()
                 .unwrap_or(0)
-                .min(48)
                 + 3;
             for (j, (l, rt, _)) in p.items.iter().enumerate().skip(lo).take(10) {
                 let on = j == p.sel;
-                let l: String = l.chars().take(48).collect();
                 let rc = if rt.contains("failed") || rt.contains("needs-auth") {
                     RD()
                 } else if rt.contains("connected") || rt.starts_with('+') {
@@ -509,7 +484,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 extra.push(Line::from(vec![
                     Span::styled(if on { "› " } else { "  " }, st(LI()).bold()),
                     Span::styled(
-                        format!("{l:<cw$}"),
+                        padded(head(l, 48), cw),
                         if on { st(WH()).bold() } else { st(FG()) },
                     ),
                     Span::styled(rt.clone(), st(if on { MU() } else { rc })),
@@ -568,16 +543,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 } else {
                     format!("{m}   {sx}")
                 };
-                let dw = w.saturating_sub(rt.chars().count() + 18);
-                let d: String = if t.desc.chars().count() > dw {
-                    t.desc
-                        .chars()
-                        .take(dw.saturating_sub(1))
-                        .collect::<String>()
-                        + "…"
-                } else {
-                    t.desc.clone()
-                };
+                let d = fit_text(&t.desc, w.saturating_sub(rt.width() + 18), '…');
                 let mut l = vec![Span::styled(if on { "› " } else { "  " }, st(LI()).bold())];
                 if t.st == 0 {
                     l.push(Span::styled(
@@ -635,10 +601,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 .into_iter()
                 .rev()
             {
-                let mut l = l.clone();
-                if l.chars().count() > w.saturating_sub(6) {
-                    l = l.chars().take(w.saturating_sub(7)).collect::<String>() + "~";
-                }
+                let l = fit_text(l, w.saturating_sub(6), '~');
                 extra.push(Line::from(vec![
                     Span::styled("| ", st(FA())),
                     Span::styled(l, st(MU())),
@@ -729,12 +692,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
         let lo = sel.saturating_sub(5).min(v.len().saturating_sub(6));
         for (j, (_, t, meta)) in v.iter().enumerate().skip(lo).take(6) {
             let on = j == sel;
-            let tw = w.saturating_sub(4);
-            let t: String = if t.chars().count() > tw {
-                t.chars().take(tw.saturating_sub(1)).collect::<String>() + "…"
-            } else {
-                t.clone()
-            };
+            let t = fit_text(t, w.saturating_sub(4), '…');
             extra.push(Line::from(vec![
                 Span::styled(if on { "› " } else { "  " }, st(LI()).bold()),
                 Span::styled(t, if on { st(WH()).bold() } else { st(FG()) }),
@@ -769,19 +727,6 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
 /// The `/permissions` window at tick `t`, as lines of width `w` added to `v`.
 fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>) {
     use noname::perms::{FOLDERS, LISTS, short};
-    let cut = |s: &str, n: usize| {
-        if s.width() <= n {
-            return s.to_string();
-        }
-        let mut o = String::new();
-        for c in s.chars() {
-            if o.width() + c.to_string().width() >= n {
-                break;
-            }
-            o.push(c);
-        }
-        o + "~"
-    };
     // what does not fit into a narrow window goes on in the next line
     let flow = |v: &mut Vec<Line<'static>>, head: Span<'static>, parts: Vec<Span<'static>>| {
         let mut l = Line::from(head);
@@ -806,7 +751,8 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         Span::styled("permissions  ", st(L2()).bold()),
         tabs.collect(),
     );
-    let say = |c: Color, m: &str| Line::from(Span::styled(cut(&format!("  {m}"), w), st(c)));
+    let say =
+        |c: Color, m: &str| Line::from(Span::styled(fit_text(&format!("  {m}"), w, '~'), st(c)));
     v.push(say(FA(), LISTS[p.tab].2));
     for m in &p.bad {
         let l = wsegs(&[(format!("  {m}"), st(RD()))], w);
@@ -822,10 +768,7 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         };
         // the end of a long rule is where one types
         let room = w.saturating_sub(14).max(4);
-        let mut end = n.text.as_str();
-        while end.width() > room {
-            end = &end[end.chars().next().map_or(0, char::len_utf8)..];
-        }
+        let end = tail(&n.text, room);
         v.push(Line::from(vec![
             Span::styled("› ", st(LI()).bold()),
             Span::styled(if folder { "folder    " } else { "new rule  " }, st(MU())),
@@ -835,7 +778,7 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         if let Some(f) = p.files.get(n.to) {
             v.push(Line::from(vec![
                 Span::styled("  for       ", st(MU())),
-                Span::styled(cut(f.who, w.saturating_sub(12)), st(L2())),
+                Span::styled(fit_text(f.who, w.saturating_sub(12), '~'), st(L2())),
             ]));
             v.push(say(FA(), &format!("          {}", short(&f.path))));
         }
@@ -865,12 +808,12 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         let cw = cw.min(w.saturating_sub(28).max(12));
         for (j, (r, i)) in (1..).zip(rows).skip(lo.max(1) - 1).take(9) {
             let who = p.files.get(*i).map_or("", |f| f.who);
-            let r = cut(r, cw);
+            let r = fit_text(r, cw, '~');
             let gap = " ".repeat(cw - r.width() + 2);
             v.push(Line::from(vec![
                 on(j),
                 Span::styled(r + &gap, hot(j, FG())),
-                Span::styled(cut(who, w.saturating_sub(cw + 4)), st(FA())),
+                Span::styled(fit_text(who, w.saturating_sub(cw + 4), '~'), st(FA())),
             ]));
         }
     }
@@ -1073,6 +1016,151 @@ mod tests {
     fn a_long_rewind_prompt_is_cut_to_the_width() {
         let v = text(&panels(&open("rewind"), 20, 24));
         assert_eq!(v[1], "› a prompt th…");
+    }
+
+    /// Text with far more columns than characters, with a joined emoji in it.
+    fn wide() -> String {
+        "設計資料の確認👨\u{200d}👩\u{200d}👧と更新".repeat(8)
+    }
+
+    fn rows_of(a: &App, w: usize) -> Vec<String> {
+        let v = panels(a, w, 24);
+        for l in &v {
+            assert!(l.width() <= w, "{w}: {} {l}", l.width());
+        }
+        text(&v)
+    }
+
+    fn cut_rows(v: &[String], mark: char) -> usize {
+        v.iter().filter(|l| l.ends_with(mark)).count()
+    }
+
+    fn task() -> Task {
+        Task {
+            kind: 2,
+            desc: wide(),
+            tools: 3,
+            toks: 1200,
+            out: wide(),
+            acts: vec![wide()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wide_text_is_cut_in_the_rewind_list_and_resume() {
+        let mut a = App::new();
+        a.bs = vec![B::U(wide(), String::new())];
+        a.rw = Some((0, None));
+        assert_eq!(cut_rows(&rows_of(&a, 41), '…'), 1);
+        a.rw = None;
+        a.rs = Some((vec![("id".into(), wide(), "2h".into())], 0));
+        assert_eq!(cut_rows(&rows_of(&a, 41), '…'), 1);
+    }
+
+    #[test]
+    fn the_task_list_keeps_the_time_in_view() {
+        let mut a = App::new();
+        a.tasks = vec![task()];
+        a.tk = Some((0, false));
+        for w in [40, 41, 80] {
+            let v = rows_of(&a, w);
+            assert!(v[1].contains('…') && v[1].ends_with("   0s"), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn task_output_is_cut_to_the_width() {
+        let mut a = App::new();
+        a.tasks = vec![task()];
+        a.tk = Some((0, true));
+        let v = text(&panels(&a, 41, 24));
+        let out = v
+            .iter()
+            .find(|l| l.starts_with("| "))
+            .expect("output shows");
+        assert!(out.ends_with('~') && out.width() <= 41, "{out:?}");
+    }
+
+    #[test]
+    fn wide_answers_keep_their_descriptions_in_one_column() {
+        let mut a = App::new();
+        a.qa = Some(noname::Qa {
+            id: "q".into(),
+            inp: serde_json::Value::Null,
+            qs: vec![noname::Qq {
+                q: "which?".into(),
+                h: String::new(),
+                opts: vec![(wide(), wide()), ("yes".into(), "DESC".into())],
+                multi: false,
+            }],
+            i: 0,
+            sel: 0,
+            pick: vec![false; 2],
+            ans: vec![],
+            plan: false,
+            code: false,
+            other: false,
+        });
+        let v = rows_of(&a, 80);
+        let row = |s: &str| v.iter().find(|l| l.contains(s)).expect("the row shows");
+        let at = |l: &str, s: &str| l[..l.find(s).expect("in the row")].width();
+        let long = row("1  ");
+        assert!(long.ends_with('…'), "{v:?}");
+        assert_eq!(at(row("yes"), "DESC"), 2 + 3 + 40 + 3, "{v:?}");
+    }
+
+    #[test]
+    fn settings_and_diff_pages_are_cut_to_the_width() {
+        let mut a = App::new();
+        a.pk = Some(noname::Pk {
+            kind: 5,
+            pages: vec![vec![('w', wide())]],
+            ..Default::default()
+        });
+        let v = text(&panels(&a, 61, 24));
+        let row = v.iter().find(|l| l.contains('設')).expect("the row shows");
+        assert!(row.ends_with('~') && row.width() <= 61, "{row:?}");
+        a.pk = Some(noname::Pk {
+            kind: 4,
+            lines: vec![('+', wide()), ('@', wide())],
+            ..Default::default()
+        });
+        assert_eq!(cut_rows(&rows_of(&a, 41), '~'), 2);
+    }
+
+    #[test]
+    fn picker_columns_line_up_and_the_note_stays_in_view() {
+        let mut a = App::new();
+        a.pk = Some(noname::Pk {
+            kind: 0,
+            title: "model".into(),
+            items: vec![
+                (wide(), "connected".into(), String::new()),
+                ("short".into(), "failed".into(), String::new()),
+            ],
+            ..Default::default()
+        });
+        let v = rows_of(&a, 80);
+        let at = |s: &str| {
+            let l = v.iter().find(|l| l.contains(s)).expect("the note shows");
+            l[..l.find(s).expect("in the row")].width()
+        };
+        assert_eq!(at("connected"), at("failed"), "{v:?}");
+    }
+
+    #[test]
+    fn model_tabs_stop_at_the_width() {
+        let mut a = App::new();
+        let tab = |t: &str| (t.to_string(), vec![]);
+        a.pk = Some(noname::Pk {
+            kind: 7,
+            title: "モデル".into(),
+            groups: (0..6).map(|_| tab("日本語の提供元")).collect(),
+            ..Default::default()
+        });
+        let v = text(&panels(&a, 50, 24));
+        assert!(v[0].width() <= 50 && v[0].ends_with('›'), "{v:?}");
     }
 
     #[test]
