@@ -19,6 +19,7 @@ mod proc;
 mod proj;
 #[cfg(test)]
 pub(crate) mod scratch;
+mod snap;
 pub mod sweep;
 pub mod sys;
 mod text;
