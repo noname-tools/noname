@@ -701,7 +701,9 @@ fn files(t: &Value) -> Vec<&str> {
 /// at all, so that nobody can tell.
 fn beyond(t: &Value) -> bool {
     let v = files(t);
-    v.is_empty() || v.iter().any(|p| super::native::tools::guarded(p).is_some())
+    v.is_empty()
+        || v.iter()
+            .any(|p| super::native::tools::guarded(p, &[]).is_some())
 }
 
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
@@ -716,7 +718,7 @@ fn question(t: &Value) -> String {
     let mut paths: Vec<String> = vec![];
     for p in files(t) {
         let at = std::path::Path::new(&Acp::cwd()).join(p);
-        let p = super::native::tools::guarded(p)
+        let p = super::native::tools::guarded(p, &[])
             .filter(|f| std::path::Path::new(f) != at)
             .unwrap_or_else(|| short(p).to_string());
         if !paths.contains(&p) {
