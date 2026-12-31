@@ -1049,6 +1049,7 @@ impl Code {
         };
         let t = match c {
             crate::img::Clip::Text(t) => t,
+            crate::img::Clip::NoText => return self.say(crate::img::NO_TEXT),
             _ => self.clip.clone(),
         };
         if t.is_empty() {
@@ -3183,6 +3184,20 @@ mod tests {
             c.tabs[0].l == ["xyab"]
         });
         assert!(quick);
+    }
+
+    #[test]
+    fn a_clipboard_without_text_pastes_nothing_into_the_editor() {
+        let (_s, mut c) = view("ab\n");
+        c.clip = "old".into();
+        let (_tx, rx) = channel();
+        c.crx = Some((rx, c.spot().unwrap()));
+        c.clipped(crate::img::Clip::NoText);
+        assert_eq!(c.tabs[0].l, ["ab"]);
+        assert_eq!(
+            c.msg.as_ref().map(|m| m.0.as_str()),
+            Some(crate::img::NO_TEXT)
+        );
     }
 
     #[test]

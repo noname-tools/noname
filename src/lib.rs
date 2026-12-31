@@ -3439,6 +3439,7 @@ impl App {
             img::Clip::Img(b) => self.attach(b),
             img::Clip::Files(v) => self.files(v),
             img::Clip::Text(t) => self.paste(t),
+            img::Clip::NoText => self.fail(img::NO_TEXT),
             img::Clip::Empty if !self.clip.is_empty() => self.paste(self.clip.clone()),
             img::Clip::Empty => match img::trouble() {
                 Some(m) => self.fail(m),
@@ -8411,6 +8412,15 @@ mod audit_fix_tests {
         a.paste(blk);
         assert!(a.inp.contains("pasted #2"), "{}", a.inp);
         assert_eq!(a.expand(first.trim()), PGONE);
+    }
+
+    #[test]
+    fn a_clipboard_without_text_pastes_nothing_into_the_prompt() {
+        let mut a = App::new();
+        a.clip = "copied earlier".into();
+        a.clipped(img::Clip::NoText);
+        assert_eq!(a.inp, "");
+        assert!(a.said(img::NO_TEXT), "nothing was said");
     }
 
     #[test]
