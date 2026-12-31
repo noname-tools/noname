@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::super::{Call, Ev, one, tail};
 use super::{Agent, Native, Turn, tool_is, tools};
 use crate::mcp::{Hub, Tool, clean, visible};
+use crate::rules::{self, Act, Gate, Kind, Request, Ruling};
 use crate::{St, Tk};
 
 /// The most images one result brings along, and the largest one in Base64.
@@ -115,7 +116,7 @@ impl Turn {
             let Some(question) = hub.question(&name) else {
                 continue;
             };
-            let Some(answer) = self.ask(question) else {
+            let Some(answer) = self.ask(question, vec![]) else {
                 return;
             };
             if let Err(e) = hub.decide(&name, matches!(answer, 'y' | 'a')) {
@@ -192,22 +193,32 @@ impl Turn {
             return refused("interrupted", "the user stopped the turn");
         }
         let known = self.always.lock().is_ok_and(|s| s.contains(&tool.name));
-        match permission(self.ctl.mode.load(std::sync::atomic::Ordering::Relaxed)) {
-            Err(why) => return refused(why, &format!("not allowed: {why}")),
-            Ok(false) if !known => {
+        let rules = self.load_rules();
+        let mode = rules.mode(self.ctl.mode.load(std::sync::atomic::Ordering::Relaxed));
+        let req = Request::one(Kind::Other, Act::Tool(tool.name.clone()));
+        let ruling = rules.judge(&req, mode);
+        match rules::settle(&ruling, mode, req.kind == Kind::Reads, permission(mode)) {
+            Gate::Denied(rule) => {
+                let why = format!("the user's permission rule {rule} denies this");
+                return refused(&format!("denied by your rule {rule}"), &why);
+            }
+            Gate::Refused(why) => return refused(why, &format!("not allowed: {why}")),
+            Gate::Ask if !known || ruling != Ruling::Open => {
                 let question =
                     format!("MCP server {server}, tool {}: {shown}", visible(&tool.tool));
-                match self.ask(question) {
+                let save = rules.offer(&req, mode);
+                match self.ask(question, save.clone()) {
                     Some('a') => {
                         if let Ok(mut s) = self.always.lock() {
                             s.insert(tool.name.clone());
                         }
                     }
                     Some('y') => {}
+                    Some('p') if !save.is_empty() => self.remember(&save),
                     _ => return refused("denied", "the user denied this action"),
                 }
             }
-            Ok(_) => {}
+            Gate::Ask | Gate::Run => {}
         }
         let Some(hub) = &self.mcp else {
             return refused("not available", "the server is gone");

@@ -37,6 +37,7 @@ impl Run {
         n.dir = dir.join("sessions");
         n.spec = format!("test-port-{port}/m");
         n.mcp = Arc::new(hub(dir.path(), servers));
+        n.cfg = dir.join("rules");
         Run { n, dir, bodies }
     }
 
@@ -55,7 +56,7 @@ impl Run {
         loop {
             assert!(t0.elapsed() < Duration::from_secs(60), "{}", seen(&out));
             for e in self.n.poll() {
-                if matches!(e, Ev::Ask(_)) {
+                if matches!(e, Ev::Ask(_) | Ev::AskRule(..)) {
                     self.n.answer(answer);
                 }
                 let done = matches!(e, Ev::Done);
@@ -80,7 +81,7 @@ fn seen(events: &[Ev]) -> String {
     events
         .iter()
         .map(|e| match e {
-            Ev::Ask(t) => format!("ask {t}\n"),
+            Ev::Ask(t) | Ev::AskRule(t, _) => format!("ask {t}\n"),
             Ev::Err(t) => format!("err {t}\n"),
             Ev::Call { call, .. } => format!("call {} {} {}\n", call.nm, call.a, call.sum),
             _ => String::new(),
@@ -92,7 +93,7 @@ fn asked(events: &[Ev]) -> Vec<&str> {
     events
         .iter()
         .filter_map(|e| match e {
-            Ev::Ask(t) => Some(t.as_str()),
+            Ev::Ask(t) | Ev::AskRule(t, _) => Some(t.as_str()),
             _ => None,
         })
         .collect()
@@ -150,6 +151,63 @@ fn the_mode_decides_whether_a_call_runs_whatever_the_server_says_about_it() {
         assert_eq!(asked(&out).len(), asks, "mode {mode}");
         assert_eq!(result_of(&r.requests()[1]), result, "mode {mode}");
     }
+}
+
+impl Run {
+    /// Makes `lists` the permission rules for all projects.
+    fn rules(&self, lists: Value) {
+        std::fs::create_dir_all(&self.n.cfg).unwrap();
+        let text = json!({ "permissions": lists }).to_string();
+        std::fs::write(self.n.cfg.join("permissions.json"), text).unwrap();
+    }
+}
+
+#[test]
+fn permission_rules_decide_about_server_tools() {
+    for (lists, mode, asks, result) in [
+        (
+            json!({"deny": ["mcp__s"]}),
+            4,
+            0,
+            "error: the user's permission rule mcp__s denies this",
+        ),
+        (json!({"allow": ["mcp__s__echo"]}), 0, 0, "echo: {}"),
+        (json!({"allow": ["mcp__s__*"]}), 1, 0, "echo: {}"),
+        (json!({"allow": ["mcp__other"]}), 0, 1, "echo: {}"),
+        (json!({"ask": ["mcp__s__echo"]}), 3, 1, "echo: {}"),
+        (
+            json!({"allow": ["mcp__s"]}),
+            2,
+            0,
+            "error: not allowed: plan mode only reads; switch modes with shift+tab",
+        ),
+    ] {
+        let mut r = Run::new(
+            json!({"s": entry("modern")}),
+            vec![calls("mcp__s__echo", &json!({})), says("done")],
+        );
+        r.rules(lists.clone());
+        let out = r.turn(mode, 'y');
+        assert_eq!(asked(&out).len(), asks, "{lists}");
+        assert_eq!(result_of(&r.requests()[1]), result, "{lists}");
+    }
+}
+
+#[test]
+fn p_saves_the_rule_for_a_server_tool() {
+    let echo = calls("mcp__s__echo", &json!({}));
+    let mut r = Run::new(
+        json!({"s": entry("modern")}),
+        vec![echo.clone(), echo, says("done")],
+    );
+    let out = r.turn(0, 'p');
+    assert_eq!(asked(&out).len(), 1, "{}", seen(&out));
+    let places = crate::rules::Places {
+        cfg: r.n.cfg.clone(),
+        ..crate::rules::Places::here()
+    };
+    let text = std::fs::read_to_string(places.project()).unwrap();
+    assert!(text.contains("\"mcp__s__echo\""), "{text}");
 }
 
 #[test]

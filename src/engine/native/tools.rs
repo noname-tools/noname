@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::super::{base, one, sv, tail};
+use crate::rules::{Act, Kind, Request};
 use crate::{Ln, Tk};
 
 /// What a tool may do, which decides whether it needs permission.
@@ -142,10 +143,11 @@ pub(crate) fn defs() -> Value {
     ])
 }
 
-/// What a call of tool `n` with arguments `a` may do.
-pub(crate) fn need(n: &str, a: &Value) -> Need {
+/// What a call of tool `n` with arguments `a` may do; the folders `extra` count as part of the
+/// project.
+pub(crate) fn need(n: &str, a: &Value, extra: &[PathBuf]) -> Need {
     match n {
-        "write" | "edit" if guarded(&sv(a, "path")).is_some() => Need::Guarded,
+        "write" | "edit" if guarded(&sv(a, "path"), extra).is_some() => Need::Guarded,
         "write" | "edit" => Need::Edit,
         "bash" => Need::Shell,
         _ => Need::Read,
@@ -170,10 +172,29 @@ pub(crate) fn real(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// A call of tool `n` with arguments `a` as the permission rules see it.
+pub(crate) fn request(n: &str, a: &Value) -> Request {
+    let path = || sv(a, "path");
+    let read = |tool, path| Request::one(Kind::Reads, Act::Read { tool, path });
+    let edit = |tool| {
+        let path = path();
+        Request::one(Kind::Edits, Act::Edit { tool, path })
+    };
+    match n {
+        "read" => read("Read", path()),
+        "grep" => read("Grep", searched(a)),
+        "glob" => read("Glob", ".".into()),
+        "write" => edit("Write"),
+        "edit" => edit("Edit"),
+        "bash" => Request::one(Kind::Runs, Act::Command(sv(a, "command"))),
+        _ => Request::one(Kind::Other, Act::Tool(n.to_string())),
+    }
+}
+
 /// The real path of `p` when an edit of it always needs a question, even in accept edits: it is
-/// outside the working folder, in a `.git` or in noname's config folder, where a change reaches
-/// beyond the project's own files. `None` for any other file.
-pub(crate) fn guarded(p: &str) -> Option<String> {
+/// outside the working folder and the folders `extra`, in a `.git` or in noname's config folder,
+/// where a change reaches beyond the project's own files. `None` for any other file.
+pub(crate) fn guarded(p: &str, extra: &[PathBuf]) -> Option<String> {
     let Some(f) = real(Path::new(&crate::sys::untilde(p))) else {
         return Some(p.to_string());
     };
@@ -181,7 +202,8 @@ pub(crate) fn guarded(p: &str) -> Option<String> {
     let git = f
         .components()
         .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
-    let free = inside(Path::new("")) && !git && !inside(Path::new(&crate::sys::cfgdir()));
+    let ours = inside(Path::new("")) || extra.iter().any(|d| inside(d));
+    let free = ours && !git && !inside(Path::new(&crate::sys::cfgdir()));
     (!free).then(|| shown(&f))
 }
 
@@ -290,15 +312,16 @@ pub(super) fn cap(mut s: String) -> String {
     s
 }
 
-/// Runs tool `n` with arguments `a`; a long command ends early when `stop` is set.
-pub(crate) fn run(n: &str, a: &Value, stop: &AtomicBool) -> Out {
+/// Runs tool `n` with arguments `a`; a long command ends early when `stop` is set. Searches pass
+/// over the files `hidden` names.
+pub(crate) fn run(n: &str, a: &Value, stop: &AtomicBool, hidden: &dyn Fn(&Path) -> bool) -> Out {
     match n {
         "read" => read(a),
         "write" => write(a),
         "edit" => edit(a),
         "bash" => bash(a, stop),
-        "grep" => grep(a),
-        "glob" => glob(a),
+        "grep" => grep(a, hidden),
+        "glob" => glob(a, hidden),
         _ => Out::err(format!("no tool named {n}")),
     }
 }
@@ -673,7 +696,7 @@ fn rel(p: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn glob(a: &Value) -> Out {
+fn glob(a: &Value, hidden: &dyn Fn(&Path) -> bool) -> Out {
     let pat = sv(a, "pattern");
     let pat = pat.trim_start_matches("./");
     let mut fs = vec![];
@@ -682,6 +705,7 @@ fn glob(a: &Value) -> Out {
         .iter()
         .map(|p| rel(p))
         .filter(|r| gmatch(pat, r) || (!pat.contains('/') && gmatch(pat, &base(r))))
+        .filter(|r| !hidden(Path::new(r)))
         .take(500)
         .collect();
     Out {
@@ -697,13 +721,13 @@ fn glob(a: &Value) -> Out {
 }
 
 /// Plain substring search in `path`, a folder or one file, for when there is no ripgrep.
-fn search(pat: &str, path: &Path, g: &str) -> String {
+fn search(pat: &str, path: &Path, g: &str, hidden: &dyn Fn(&Path) -> bool) -> String {
     let mut fs = vec![];
     if path.is_file() {
         fs.push(path.to_path_buf());
     } else {
         walk(path, &mut fs);
-        fs.retain(|f| !secret(f));
+        fs.retain(|f| !secret(f) && !hidden(f));
     }
     let mut s = String::new();
     for f in fs {
@@ -734,16 +758,25 @@ fn found(status: Option<i32>, out: &[u8], err: &[u8]) -> Result<String, Out> {
     Ok(String::from_utf8_lossy(out).into_owned())
 }
 
-fn without_secrets(out: &str) -> String {
+/// The lines of `out` without those of `.env` files and of the files `hidden` names.
+fn without_secrets(out: &str, hidden: &dyn Fn(&Path) -> bool) -> String {
+    let mut last: Option<(&str, bool)> = None;
     out.split_inclusive('\n')
         .filter_map(|l| match l.split_once('\0') {
-            Some((f, rest)) => (!secret(Path::new(f))).then(|| format!("{f}:{rest}")),
+            Some((f, rest)) => {
+                let keep = match last {
+                    Some((known, keep)) if known == f => keep,
+                    _ => !secret(Path::new(f)) && !hidden(Path::new(f)),
+                };
+                last = Some((f, keep));
+                keep.then(|| format!("{f}:{rest}"))
+            }
             None => Some(l.to_string()),
         })
         .collect()
 }
 
-fn grep(a: &Value) -> Out {
+fn grep(a: &Value, hidden: &dyn Fn(&Path) -> bool) -> Out {
     let pat = sv(a, "pattern");
     let path = checked_path(searched(a));
     let one_file = Path::new(&path).is_file();
@@ -771,13 +804,13 @@ fn grep(a: &Value) -> Out {
         match c.output() {
             Ok(o) => match found(o.status.code(), &o.stdout, &o.stderr) {
                 Ok(t) if one_file => t,
-                Ok(t) => without_secrets(&t),
+                Ok(t) => without_secrets(&t, hidden),
                 Err(o) => return o,
             },
             Err(e) => return Out::err(format!("rg: {e}")),
         }
     } else {
-        search(&pat, Path::new(&path), &g)
+        search(&pat, Path::new(&path), &g, hidden)
     };
     let n = text.lines().count();
     let text: String = text.lines().take(300).collect::<Vec<_>>().join("\n");
@@ -797,6 +830,10 @@ fn grep(a: &Value) -> Out {
 mod tests {
     use super::*;
 
+    fn nothing(_: &Path) -> bool {
+        false
+    }
+
     #[test]
     fn globs_match_like_a_shell() {
         assert!(gmatch("src/**/*.rs", "src/engine/native/tools.rs"));
@@ -815,10 +852,10 @@ mod tests {
             "src/../new.txt",
             "src/.github/x",
         ] {
-            assert_eq!(guarded(p), None, "{p}");
+            assert_eq!(guarded(p, &[]), None, "{p}");
         }
         let here = std::env::current_dir().unwrap();
-        assert_eq!(guarded(&here.join("a.txt").to_string_lossy()), None);
+        assert_eq!(guarded(&here.join("a.txt").to_string_lossy(), &[]), None);
         for p in [
             "~/a.txt",
             "../a.txt",
@@ -827,11 +864,11 @@ mod tests {
             ".git/config",
             "src/.GIT/hooks/x",
         ] {
-            assert!(guarded(p).is_some(), "{p}");
+            assert!(guarded(p, &[]).is_some(), "{p}");
         }
         let d = crate::scratch::Scratch::new("guarded");
-        assert!(guarded(&d.join("a.txt").to_string_lossy()).is_some());
-        assert!(guarded(&crate::sys::cfgfile("engines/x")).is_some());
+        assert!(guarded(&d.join("a.txt").to_string_lossy(), &[]).is_some());
+        assert!(guarded(&crate::sys::cfgfile("engines/x"), &[]).is_some());
     }
 
     #[test]
@@ -1012,9 +1049,9 @@ mod tests {
         let d = crate::scratch::Scratch::new("grepfile");
         let f = d.join("a.rs");
         std::fs::write(&f, "fn main() {}\nlet x = 1;\n").unwrap();
-        let s = search("let x", &f, "");
+        let s = search("let x", &f, "", &nothing);
         assert!(s.ends_with("a.rs:2:let x = 1;\n"), "{s}");
-        assert!(search("let x", d.path(), "").contains(":2:let x"));
+        assert!(search("let x", d.path(), "", &nothing).contains(":2:let x"));
     }
 
     #[test]
@@ -1035,7 +1072,7 @@ mod tests {
         let d = crate::scratch::Scratch::new("grepenc");
         std::fs::write(d.join("a.txt"), b"caf\xe9 x = 1\n").unwrap();
         std::fs::write(d.join("b.bin"), b"\0x = 1\xff\n").unwrap();
-        let s = search("x = 1", d.path(), "");
+        let s = search("x = 1", d.path(), "", &nothing);
         assert!(s.contains("a.txt:1:caf\u{fffd} x = 1"), "{s}");
         assert!(!s.contains("b.bin"), "{s}");
     }
@@ -1062,22 +1099,28 @@ mod tests {
             symlink(d.join(".env"), d.join("config")).unwrap();
         }
         for g in ["", ".env*", "*", "**/*"] {
-            let o = grep(&json!({"pattern": "key", "path": d.path(), "glob": g}));
+            let o = grep(
+                &json!({"pattern": "key", "path": d.path(), "glob": g}),
+                &nothing,
+            );
             assert!(o.ok && !o.text.contains("hidden"), "{g}: {}", o.text);
         }
-        let o = grep(&json!({"pattern": "key", "path": d.path(), "glob": ".env*"}));
+        let o = grep(
+            &json!({"pattern": "key", "path": d.path(), "glob": ".env*"}),
+            &nothing,
+        );
         assert!(
             o.text.ends_with(".env.example:1:key = template"),
             "{}",
             o.text
         );
         assert_eq!(o.sum, "1 matches");
-        let s = search("key", d.path(), "");
+        let s = search("key", d.path(), "", &nothing);
         assert!(!s.contains("hidden"), "{s}");
         assert!(s.contains("template") && s.contains("plain"), "{s}");
-        let o = grep(&json!({"pattern": "key", "path": d.join(".env")}));
+        let o = grep(&json!({"pattern": "key", "path": d.join(".env")}), &nothing);
         assert!(o.text.contains("hidden1"), "{}", o.text);
-        assert!(search("key", &d.join(".env"), "").contains("hidden1"));
+        assert!(search("key", &d.join(".env"), "", &nothing).contains("hidden1"));
     }
 
     #[test]
@@ -1092,14 +1135,14 @@ mod tests {
             "/**".into(),
             "~/*".into(),
         ] {
-            let o = glob(&json!({"pattern": p}));
+            let o = glob(&json!({"pattern": p}), &nothing);
             assert_eq!(o.text, "no files match", "{p}");
         }
     }
 
     #[test]
     fn a_path_that_looks_like_an_option_stays_a_path() {
-        let o = grep(&json!({"pattern": "x", "path": "--version"}));
+        let o = grep(&json!({"pattern": "x", "path": "--version"}), &nothing);
         assert!(!o.text.contains("ripgrep"), "{}", o.text);
     }
 
@@ -1111,7 +1154,7 @@ mod tests {
         assert!(o.ok, "{}", o.text);
         assert!(edit(&json!({"path": name, "old": "one", "new": "two"})).ok);
         assert!(read(&json!({"path": name})).text.contains("two"));
-        let o = grep(&json!({"pattern": "two", "path": name}));
+        let o = grep(&json!({"pattern": "two", "path": name}), &nothing);
         assert!(o.text.contains("two"), "{}", o.text);
         assert_eq!(std::fs::read_to_string(&at).unwrap(), "two\n");
         assert!(!Path::new(name).exists());
@@ -1140,11 +1183,41 @@ mod tests {
 
     #[test]
     fn only_writes_and_commands_need_permission() {
-        let need = |n, p: &str| need(n, &json!({"path": p}));
+        let need = |n, p: &str| need(n, &json!({"path": p}), &[]);
         assert_eq!(need("read", "/x"), Need::Read);
         assert_eq!(need("glob", ""), Need::Read);
         assert_eq!(need("edit", "a"), Need::Edit);
         assert_eq!(need("write", ".git/config"), Need::Guarded);
         assert_eq!(need("bash", ""), Need::Shell);
+    }
+
+    #[test]
+    fn an_extra_folder_counts_as_the_project_but_not_its_git() {
+        let d = crate::scratch::Scratch::new("extra");
+        let extra = [d.path().to_path_buf()];
+        let p = |f: &str| d.join(f).to_string_lossy().into_owned();
+        assert_eq!(guarded(&p("a.txt"), &extra), None);
+        assert!(guarded(&p(".git/config"), &extra).is_some());
+        assert!(guarded(&p("../a.txt"), &extra).is_some());
+        assert_eq!(need("write", &json!({"path": p("a")}), &extra), Need::Edit);
+    }
+
+    #[test]
+    fn a_search_passes_over_hidden_files() {
+        let d = crate::scratch::Scratch::new("hidden");
+        for f in ["open.txt", "shut.txt"] {
+            std::fs::write(d.join(f), "needle\n").unwrap();
+        }
+        let hidden = |p: &Path| p.ends_with("shut.txt");
+        let o = grep(&json!({"pattern": "needle", "path": d.path()}), &hidden);
+        assert!(o.text.contains("open.txt"), "{}", o.text);
+        assert!(!o.text.contains("shut.txt"), "{}", o.text);
+        let s = search("needle", d.path(), "", &hidden);
+        assert!(s.contains("open.txt") && !s.contains("shut.txt"), "{s}");
+        let o = glob(&json!({"pattern": "src/**/*.rs"}), &|p| {
+            p.ends_with("lib.rs")
+        });
+        assert!(o.text.contains("src/rules.rs"), "{}", o.text);
+        assert!(!o.text.lines().any(|l| l == "src/lib.rs"), "{}", o.text);
     }
 }

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::{Call, Engine, Ev, Prompt, Reply, one, skills};
 use crate::St;
+use crate::rules::{self, Gate, Kind, Places, Rules, Ruling};
 use tools::{Need, Peek};
 
 /// Shared between the engine and the thread of one turn; every turn gets its own, so a
@@ -73,6 +74,8 @@ pub(crate) struct Native {
     agent: Option<Agent>,
     /// Folder with the session files.
     dir: PathBuf,
+    /// Folder with the permission rules.
+    cfg: PathBuf,
     /// Writes those files, one after another, without holding up the window.
     disk: crate::sys::Queue,
     /// The MCP servers, started once a turn or `/mcp` needs them.
@@ -386,19 +389,19 @@ fn allowed(mode: usize, n: Need) -> Result<bool, &'static str> {
 
 /// What "always" remembers for a call: every edit in the project, every edit of this one file
 /// outside of it, or this exact command.
-fn always_key(name: &str, a: &Value) -> String {
-    match tools::need(name, a) {
+fn always_key(name: &str, a: &Value, extra: &[PathBuf]) -> String {
+    match tools::need(name, a, extra) {
         Need::Shell => format!("bash:{}", super::sv(a, "command")),
-        Need::Guarded => format!("edit:{}", target(a)),
+        Need::Guarded => format!("edit:{}", target(a, extra)),
         _ => "edit".into(),
     }
 }
 
 /// The file an edit with arguments `a` changes, for the question: where it really is when that
 /// is not in the project.
-fn target(a: &Value) -> String {
+fn target(a: &Value, extra: &[PathBuf]) -> String {
     let p = super::sv(a, "path");
-    tools::guarded(&p).unwrap_or(p)
+    tools::guarded(&p, extra).unwrap_or(p)
 }
 
 fn folder_key(d: &Path) -> String {
@@ -432,6 +435,10 @@ struct Turn {
     mcp: Option<Arc<crate::mcp::Hub>>,
     /// The `tools:` line of the agent, empty for all.
     only: Vec<String>,
+    /// Where the permission rules are.
+    rules: Places,
+    /// Whether this turn already said that a rules file is broken.
+    told: std::cell::Cell<bool>,
 }
 
 impl Turn {
@@ -443,9 +450,33 @@ impl Turn {
         self.ctl.stop.load(Ordering::Relaxed)
     }
 
-    /// Asks the user about `what`; `None` when the turn was stopped meanwhile.
-    fn ask(&self, what: String) -> Option<char> {
-        self.ev(Ev::Ask(what));
+    /// The permission rules as they are now.
+    fn load_rules(&self) -> Rules {
+        let rules = Rules::load(&self.rules);
+        if let Some(m) = rules.broken()
+            && !self.told.replace(true)
+        {
+            self.ev(Ev::Reply(format!("**permissions:** {m}")));
+        }
+        rules
+    }
+
+    /// Writes the rules `save` for this project, saying so when that fails.
+    fn remember(&self, save: &[String]) {
+        if let Err(m) = rules::remember(&self.rules, save) {
+            let m = format!("**permissions:** the rule was not saved: {m}");
+            self.ev(Ev::Reply(m));
+        }
+    }
+
+    /// Asks the user about `what`, offering to write the allow rules `save`; `None` when the turn
+    /// was stopped meanwhile.
+    fn ask(&self, what: String, save: Vec<String>) -> Option<char> {
+        self.ev(if save.is_empty() {
+            Ev::Ask(what)
+        } else {
+            Ev::AskRule(what, save)
+        });
         loop {
             match self.ans.recv_timeout(Duration::from_millis(100)) {
                 Ok(c) => return Some(c),
@@ -488,6 +519,12 @@ impl Turn {
     }
 
     fn run(self) {
+        let mut sys = self.sys.clone();
+        let extra = self.load_rules();
+        if !extra.extra().is_empty() {
+            let v: Vec<String> = extra.extra().iter().map(|d| tools::shown(d)).collect();
+            sys.push_str(&format!("\n\nYou may also work in: {}", v.join(", ")));
+        }
         let mut tok = 0u64;
         let mut cuts = 0;
         self.meet_servers();
@@ -531,7 +568,7 @@ impl Turn {
                     break;
                 }
             };
-            let mut msgs = vec![json!({"role": "system", "content": self.sys})];
+            let mut msgs = vec![json!({"role": "system", "content": sys})];
             if let Ok(h) = self.ctl.hist.lock() {
                 msgs.extend(h.iter().cloned());
             }
@@ -686,44 +723,61 @@ impl Turn {
             show(St::Err, "interrupted".into(), vec![]);
             return "error: the user stopped the turn".into();
         }
-        let peek = tools::peek(&c.name, &a, &self.free);
+        let rules = self.load_rules();
+        let extra = rules.extra();
+        let mut free = self.free.clone();
+        free.extend(extra.iter().filter_map(|d| tools::real(d)));
+        let peek = tools::peek(&c.name, &a, &free);
         let (need, ak) = match &peek {
             Some(p) => (Need::Peek, peek_key(p)),
-            None => (tools::need(&c.name, &a), always_key(&c.name, &a)),
+            None => (
+                tools::need(&c.name, &a, extra),
+                always_key(&c.name, &a, extra),
+            ),
         };
         let known = self.always.lock().is_ok_and(|s| match &peek {
             Some(Peek::Outside(f)) => f.ancestors().any(|d| s.contains(&folder_key(d))),
             _ => s.contains(&ak),
         });
-        match allowed(self.ctl.mode.load(Ordering::Relaxed), need) {
-            Err(why) => {
+        let mode = rules.mode(self.ctl.mode.load(Ordering::Relaxed));
+        let req = tools::request(&c.name, &a);
+        let ruling = rules.judge(&req, mode);
+        let reads = req.kind == Kind::Reads;
+        match rules::settle(&ruling, mode, reads, allowed(mode, need)) {
+            Gate::Denied(rule) => {
+                show(St::Err, format!("denied by your rule {rule}"), vec![]);
+                return format!("error: the user's permission rule {rule} denies this");
+            }
+            Gate::Refused(why) => {
                 show(St::Err, why.into(), vec![]);
                 return format!("error: not allowed: {why}");
             }
-            Ok(false) if !known => {
+            Gate::Ask if !known || ruling != Ruling::Open => {
                 let what = match &peek {
                     Some(Peek::Secret(f) | Peek::Outside(f)) => {
                         format!("{} {}", c.name, tools::shown(f))
                     }
                     None if need == Need::Shell => super::sv(&a, "command"),
-                    None => format!("{} {}", c.name, target(&a)),
+                    None => format!("{} {}", c.name, target(&a, extra)),
                 };
-                match self.ask(what) {
+                let save = rules.offer(&req, mode);
+                match self.ask(what, save.clone()) {
                     Some('a') => {
                         if let Ok(mut s) = self.always.lock() {
                             s.insert(ak);
                         }
                     }
                     Some('y') => {}
+                    Some('p') if !save.is_empty() => self.remember(&save),
                     _ => {
                         show(St::Err, "denied".into(), vec![]);
                         return "error: the user denied this action".into();
                     }
                 }
             }
-            Ok(_) => {}
+            Gate::Ask | Gate::Run => {}
         }
-        let o = tools::run(&c.name, &a, &self.ctl.stop);
+        let o = tools::run(&c.name, &a, &self.ctl.stop, &|p| rules.hides(p));
         show(if o.ok { St::Ok } else { St::Err }, o.sum, o.body);
         o.text
     }
@@ -759,6 +813,7 @@ impl Native {
             pend: Arc::new(Mutex::new(vec![])),
             skills: vec![],
             dir: sdir(),
+            cfg: PathBuf::from(crate::sys::cfgdir()),
             disk: crate::sys::Queue::new(),
             mcp: Arc::new(crate::mcp::Hub::new(crate::mcp::Paths::here())),
             panel: None,
@@ -973,6 +1028,11 @@ impl Engine for Native {
                 .agent
                 .as_ref()
                 .map_or_else(Vec::new, |a| a.tools.clone()),
+            rules: Places {
+                cfg: self.cfg.clone(),
+                ..Places::here()
+            },
+            told: std::cell::Cell::new(false),
         };
         std::thread::spawn(move || t.run());
         self.rx = Some(rx);
@@ -1455,6 +1515,7 @@ mod tests {
             fixed: true,
             agent: None,
             dir: PathBuf::new(),
+            cfg: PathBuf::from("/nonexistent/noname-rules"),
             disk: crate::sys::Queue::new(),
             mcp: Arc::new(crate::mcp::Hub::new(crate::mcp::Paths::here())),
             panel: None,
@@ -1700,6 +1761,11 @@ mod tests {
             ans,
             mcp: None,
             only: vec![],
+            rules: Places {
+                cfg: n.cfg.clone(),
+                ..Places::here()
+            },
+            told: std::cell::Cell::new(false),
         };
         (t, rx, atx)
     }
@@ -1716,7 +1782,7 @@ mod tests {
     fn asked(rx: &Receiver<Ev>) -> Vec<String> {
         rx.try_iter()
             .filter_map(|e| match e {
-                Ev::Ask(t) => Some(t),
+                Ev::Ask(t) | Ev::AskRule(t, _) => Some(t),
                 _ => None,
             })
             .collect()
@@ -2040,8 +2106,9 @@ mod tests {
                 effort: "",
             })
             .unwrap();
-            let v = until(&mut n, |e| matches!(e, Ev::Done | Ev::Ask(_)));
-            v.iter().any(|e| matches!(e, Ev::Ask(_)))
+            let asks = |e: &Ev| matches!(e, Ev::Ask(_) | Ev::AskRule(..));
+            let v = until(&mut n, |e| matches!(e, Ev::Done) || asks(e));
+            v.iter().any(asks)
         };
         for f in own.iter().chain(&linked) {
             assert!(!asks(f), "{f:?}");
@@ -2335,14 +2402,189 @@ mod tests {
 
     #[test]
     fn always_remembers_edits_and_exact_commands() {
-        assert_eq!(always_key("edit", &json!({"path": "a"})), "edit");
-        assert_eq!(always_key("write", &json!({"path": "b"})), "edit");
-        let k = always_key("write", &json!({"path": "../b"}));
+        assert_eq!(always_key("edit", &json!({"path": "a"}), &[]), "edit");
+        assert_eq!(always_key("write", &json!({"path": "b"}), &[]), "edit");
+        let k = always_key("write", &json!({"path": "../b"}), &[]);
         assert!(k.starts_with("edit:") && !k.contains(".."), "{k}");
         assert_eq!(
-            always_key("bash", &json!({"command": "ls -l"})),
+            always_key("bash", &json!({"command": "ls -l"}), &[]),
             "bash:ls -l"
         );
+    }
+
+    /// An engine whose permission rules are those of the lists, in a folder of their own.
+    /// The absolute path `real`, written with `/`, as a rule names it.
+    fn absolute(real: &str) -> String {
+        if cfg!(windows) {
+            real.into()
+        } else {
+            format!("/{real}")
+        }
+    }
+
+    fn ruled(tag: &str, rules: Value) -> (Native, crate::scratch::Scratch) {
+        let d = crate::scratch::Scratch::new(tag);
+        let text = json!({ "permissions": rules }).to_string();
+        std::fs::write(d.join("permissions.json"), text).unwrap();
+        let mut n = engine();
+        n.cfg = d.path().to_path_buf();
+        (n, d)
+    }
+
+    /// The questions with their offered rules, and the lines of the finished calls, in `rx`.
+    type Said = (Vec<(String, Vec<String>)>, Vec<String>);
+
+    fn said(rx: &Receiver<Ev>) -> Said {
+        let mut asked = vec![];
+        let mut lines = vec![];
+        for e in rx.try_iter() {
+            match e {
+                Ev::Ask(t) => asked.push((t, vec![])),
+                Ev::AskRule(t, save) => asked.push((t, save)),
+                Ev::Call { call, .. } if call.st != St::Run => lines.push(call.sum),
+                Ev::Reply(t) => lines.push(t),
+                _ => {}
+            }
+        }
+        (asked, lines)
+    }
+
+    fn sh(command: &str) -> api::Ask {
+        tool_call("bash", json!({ "command": command }))
+    }
+
+    #[test]
+    fn a_deny_rule_holds_in_every_mode_and_tells_the_model_why() {
+        let (mut n, _d) = ruled("deny", json!({"deny": ["Bash(echo no *)"]}));
+        for mode in [0, 1, 2, 3, 4] {
+            let (t, rx, _atx) = turn(&mut n, mode);
+            let out = t.call("k", &sh("echo no thanks"));
+            let (asked, lines) = said(&rx);
+            assert!(asked.is_empty(), "{mode}");
+            assert_eq!(lines, ["denied by your rule Bash(echo no *)"], "{mode}");
+            assert!(out.contains("permission rule Bash(echo no *)"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_rules_counts_within_the_turn() {
+        let (mut n, d) = ruled("live", json!({}));
+        let (t, rx, atx) = turn(&mut n, 0);
+        atx.send('n').unwrap();
+        t.call("k", &sh("echo hi"));
+        assert_eq!(said(&rx).0.len(), 1);
+        let text = json!({"permissions": {"allow": ["Bash(echo *)"]}}).to_string();
+        std::fs::write(d.join("permissions.json"), text).unwrap();
+        let out = t.call("k", &sh("echo hi"));
+        assert!(said(&rx).0.is_empty() && out.contains("hi"), "{out}");
+    }
+
+    #[test]
+    fn an_ask_rule_asks_in_auto_and_after_always() {
+        let (mut n, _d) = ruled("ask", json!({"ask": ["Bash(echo *)"]}));
+        for mode in [0, 3, 4] {
+            let (t, rx, atx) = turn(&mut n, mode);
+            for _ in 0..2 {
+                atx.send('a').unwrap();
+                t.call("k", &sh("echo hi"));
+                let (asked, _) = said(&rx);
+                assert_eq!(asked, [("echo hi".to_string(), vec![])], "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn p_writes_the_offered_rule_for_the_project() {
+        let (mut n, d) = ruled("save", json!({}));
+        let (t, rx, atx) = turn(&mut n, 0);
+        atx.send('p').unwrap();
+        let out = t.call("k", &sh("echo saved"));
+        let (asked, _) = said(&rx);
+        assert_eq!(asked[0].1, ["Bash(echo saved)"]);
+        assert!(out.contains("saved"), "{out}");
+        let file = Places {
+            cfg: d.path().to_path_buf(),
+            ..Places::here()
+        }
+        .project();
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains("Bash(echo saved)"), "{text}");
+        t.call("k", &sh("echo saved"));
+        assert!(said(&rx).0.is_empty());
+    }
+
+    #[test]
+    fn a_broken_rules_file_is_said_once_and_asks_even_in_bypass() {
+        let (mut n, d) = ruled("junk", json!({}));
+        std::fs::write(d.join("permissions.json"), "{\noops").unwrap();
+        let (t, rx, atx) = turn(&mut n, 4);
+        for round in 0..2 {
+            atx.send('n').unwrap();
+            t.call("k", &sh("echo hi"));
+            let (asked, lines) = said(&rx);
+            assert_eq!(asked, [("echo hi".to_string(), vec![])]);
+            let told = lines.iter().filter(|l| l.contains("line 2")).count();
+            assert_eq!(told, usize::from(round == 0), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_rule_and_an_extra_folder_read_without_a_question_but_no_env_file() {
+        let d = crate::scratch::Scratch::new("outside");
+        filled(&d, &["extra/a.txt", "extra/.env", "ruled/b.txt"]);
+        let real = real_name(d.path());
+        let rules = json!({
+            "additionalDirectories": [format!("{real}/extra")],
+            "allow": [format!("Read({}/ruled/**)", absolute(&real))],
+        });
+        let (mut n, _cfg) = ruled("reads", rules);
+        let (t, rx, atx) = turn(&mut n, 0);
+        for f in ["extra/a.txt", "ruled/b.txt"] {
+            let out = t.call(
+                "k",
+                &tool_call("read", json!({"path": format!("{real}/{f}")})),
+            );
+            assert!(said(&rx).0.is_empty() && out.contains("hunter2"), "{out}");
+        }
+        atx.send('n').unwrap();
+        let env = tool_call("read", json!({"path": format!("{real}/extra/.env")}));
+        let out = t.call("k", &env);
+        assert!(said(&rx).0.len() == 1 && !out.contains("hunter2"), "{out}");
+    }
+
+    #[test]
+    fn accept_edits_edits_in_an_extra_folder() {
+        let d = crate::scratch::Scratch::new("writable");
+        let rules = json!({"additionalDirectories": [real_name(d.path())]});
+        let (mut n, _cfg) = ruled("edits", rules);
+        let (t, rx, atx) = turn(&mut n, 1);
+        t.call("k", &write_call(&d.join("new.txt")));
+        assert!(said(&rx).0.is_empty() && d.join("new.txt").exists());
+        atx.send('n').unwrap();
+        t.call("k", &write_call(&d.join(".git/config")));
+        assert_eq!(said(&rx).0.len(), 1);
+    }
+
+    #[test]
+    fn a_search_leaves_out_what_a_deny_rule_names() {
+        let d = crate::scratch::Scratch::new("search");
+        filled(&d, &["open.txt", "shut/key.txt"]);
+        let real = real_name(d.path());
+        let rules = json!({
+            "additionalDirectories": [real.clone()],
+            "deny": [format!("Read({}/shut/**)", absolute(&real))],
+        });
+        let (mut n, _cfg) = ruled("grep", rules);
+        let (t, rx, _atx) = turn(&mut n, 0);
+        let grep = |p: &Path| tool_call("grep", json!({"pattern": "hunter", "path": p}));
+        let out = t.call("k", &grep(d.path()));
+        assert!(
+            out.contains("open.txt") && !out.contains("key.txt"),
+            "{out}"
+        );
+        let out = t.call("k", &grep(&d.join("shut")));
+        assert!(out.contains("permission rule"), "{out}");
+        assert!(said(&rx).0.is_empty());
     }
 
     fn ok() -> (String, bool) {

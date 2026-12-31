@@ -38,7 +38,7 @@ pub(crate) fn gate(mode: usize, about: &Subject) -> Verdict {
         (2, Subject::Read(_)) => Verdict::Ask,
         (2, _) => Verdict::Deny,
         (1, Subject::Edit(paths))
-            if !paths.is_empty() && paths.iter().all(|p| guarded(p).is_none()) =>
+            if !paths.is_empty() && paths.iter().all(|p| guarded(p, &[]).is_none()) =>
         {
             Verdict::Allow
         }
@@ -146,7 +146,7 @@ fn edit(p: &Value, files: &[(String, Value)], cwd: &str) -> (Subject, String) {
     let mut lines = vec![];
     let shown = |p: &str| {
         let named = std::path::Path::new(cwd).join(p);
-        let where_a_link_leads = guarded(p).filter(|f| std::path::Path::new(f) != named);
+        let where_a_link_leads = guarded(p, &[]).filter(|f| std::path::Path::new(f) != named);
         where_a_link_leads.unwrap_or_else(|| short(p, cwd).to_string())
     };
     for (path, kind) in files {
