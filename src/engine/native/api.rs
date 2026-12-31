@@ -28,6 +28,8 @@ pub(crate) struct Step {
     /// The index the provider gave each of `calls`, for OpenAI's format.
     slots: Vec<Option<u64>>,
     pub(crate) tok: u64,
+    /// The tokens the context holds after this answer, as the provider counted them.
+    pub(crate) context: Option<u64>,
     /// The limit that cut the answer short, if one did.
     pub(crate) cut: Option<&'static str>,
     /// Whether the provider said that the answer is complete.
@@ -151,7 +153,8 @@ fn host(url: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The request body for `model` of provider `p`, with its limit for the length of the answer.
+/// The request body for `model` of provider `p`, with its limit for the length of the answer and
+/// the `effort` level, if one is given.
 ///
 /// # Errors
 ///
@@ -161,6 +164,7 @@ pub(crate) fn request(
     model: &str,
     msgs: &[Value],
     tools: &Value,
+    effort: Option<&str>,
 ) -> Result<Value, String> {
     let set = p.max_tokens.clone()?;
     let host = host(&p.url);
@@ -174,6 +178,12 @@ pub(crate) fn request(
     let mut b = body(p.api, model, msgs, tools);
     if let Some((key, n)) = limit {
         b[key] = json!(n);
+    }
+    if let Some(e) = effort {
+        match p.api {
+            Api::Openai => b["reasoning_effort"] = json!(e),
+            Api::Anthropic => b["output_config"] = json!({"effort": e}),
+        }
     }
     Ok(b)
 }
@@ -296,6 +306,7 @@ impl Step {
     fn openai(&mut self, v: &Value) -> Option<Piece> {
         if let Some(t) = v["usage"]["total_tokens"].as_u64() {
             self.tok = t;
+            self.context = (t > 0).then_some(t);
         }
         let c = &v["choices"][0];
         self.cut = limit(&c["finish_reason"]).or(self.cut);
@@ -363,6 +374,8 @@ impl Step {
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 let new = n("input_tokens").saturating_add(n("cache_read_input_tokens"));
                 self.tok = self.tok.saturating_add(new);
+                let held = new.saturating_add(n("cache_creation_input_tokens"));
+                self.context = (held > 0).then_some(held);
                 None
             }
             "message_delta" => {
@@ -370,6 +383,7 @@ impl Step {
                 self.whole |= v["delta"]["stop_reason"].is_string();
                 let out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
                 self.tok = self.tok.saturating_add(out);
+                self.context = self.context.map(|c| c.saturating_add(out));
                 None
             }
             "content_block_start" => {
@@ -646,7 +660,7 @@ mod tests {
         let limits = |name: &str, src: &str| {
             let base = super::super::prov::builtin(name);
             let p = super::super::prov::parse(name, src, base);
-            let b = request(&p, "m", &[], &json!([])).unwrap();
+            let b = request(&p, "m", &[], &json!([]), None).unwrap();
             (
                 b.get("max_tokens").and_then(Value::as_u64),
                 b.get("max_completion_tokens").and_then(Value::as_u64),
@@ -697,6 +711,40 @@ mod tests {
         assert_eq!(s.drop_cut_calls(), [None, l, l, None]);
         let left: Vec<&str> = s.calls.iter().map(|c| c.args.as_str()).collect();
         assert_eq!(left, [args[0], "", "", "{}"]);
+    }
+
+    #[test]
+    fn the_effort_goes_in_the_field_of_each_wire_format() {
+        let p = |name| super::super::prov::builtin(name).unwrap();
+        let b = request(&p("openai"), "m", &[], &json!([]), Some("high")).unwrap();
+        assert_eq!(b["reasoning_effort"], "high");
+        assert!(b.get("output_config").is_none());
+        let b = request(&p("anthropic"), "m", &[], &json!([]), Some("max")).unwrap();
+        assert_eq!(b["output_config"], json!({"effort": "max"}));
+        assert!(b.get("reasoning_effort").is_none());
+        for name in ["openai", "anthropic"] {
+            let b = request(&p(name), "m", &[], &json!([]), None).unwrap();
+            assert!(b.get("output_config").is_none() && b.get("reasoning_effort").is_none());
+        }
+    }
+
+    #[test]
+    fn the_context_is_what_the_last_call_held() {
+        let mut s = Step::default();
+        s.line(
+            Api::Openai,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":12,"total_tokens":42}}"#,
+        );
+        assert_eq!(s.context, Some(42));
+        let mut s = Step::default();
+        for l in [
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":6}}}"#,
+            r#"data: {"type":"message_delta","usage":{"output_tokens":5}}"#,
+        ] {
+            s.line(Api::Anthropic, l);
+        }
+        assert_eq!((s.context, s.tok), (Some(25), 19));
+        assert_eq!(Step::default().context, None);
     }
 
     #[test]

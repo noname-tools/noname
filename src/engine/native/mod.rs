@@ -574,7 +574,7 @@ impl Turn {
                 msgs.extend(h.iter().cloned());
             }
             let offered = self.offered();
-            let body = match api::request(&p, &model, &msgs, &offered) {
+            let body = match api::request(&p, &model, &msgs, &offered, None) {
                 Ok(b) => b,
                 Err(m) => {
                     self.ev(Ev::Err(format!("native did not answer: {m}")));
