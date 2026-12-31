@@ -2,6 +2,7 @@
 
 use super::geo::Geo;
 use crate::*;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The upper and the lower status row, each split into left, centre and right.
 type Rows = [[Vec<Ch>; 3]; 2];
@@ -98,6 +99,14 @@ impl V1 {
                 }
             }
         }
+        // a folder that does not fit loses its start, so that the other side stays whole
+        let over = (sw(&ls) + sw(&rs) + 1).saturating_sub(w);
+        if over > 0 {
+            for s in ls.iter_mut().chain(&mut rs).filter(|s| s.content == a.cwd) {
+                let room = s.content.width().saturating_sub(over).max(8);
+                s.content = tail(&s.content, room).into();
+            }
+        }
         let cok = cwn > 0 && fits(&ls, &rs);
         f.render_widget(Paragraph::new(lr(ls, rs, w)), g.col(y, 1));
         if cok {
@@ -112,6 +121,24 @@ impl V1 {
             );
         }
     }
+}
+
+/// The end of `s` in at most `w` columns, with a mark where the start is gone.
+fn tail(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    let mut used = 1;
+    let mut kept: Vec<char> = s
+        .chars()
+        .rev()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= w
+        })
+        .collect();
+    kept.reverse();
+    format!("…{}", kept.into_iter().collect::<String>())
 }
 
 /// Puts every part of the status rows where the layout settings want it.
@@ -284,4 +311,49 @@ fn toast(a: &App) -> Option<Vec<Span<'static>>> {
     let (t, e) = a.toast.as_ref().filter(|x| !x.0.starts_with("mode"))?;
     let v = decode(t, a.t + 60 - e, a.t, 13, st(L2()), &gd());
     (!v.is_empty()).then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_end_of_a_folder_stays_when_it_has_to_be_cut() {
+        assert_eq!(tail("~/projects/noname", 40), "~/projects/noname");
+        assert_eq!(tail("~/projects/noname", 8), "…/noname");
+        assert_eq!(tail("~/設計/設計", 6), "…/設計");
+    }
+
+    #[test]
+    fn a_long_folder_gives_way_to_the_model_name() {
+        let mut a = App::new();
+        a.cwd = "~/projects/private/noname/worktrees/cmds".into();
+        a.br = "core/cmds".into();
+        a.mname = "anthropic/claude-sonnet-5-6".into();
+        a.t = 100_000;
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+            sh: Sheet::default(),
+        };
+        let mut term = Terminal::new(TestBackend::new(60, 24)).expect("the test backend");
+        term.draw(|f| v.draw(f, &a)).expect("drawn");
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..60).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let row = rows
+            .iter()
+            .find(|r| r.contains("(core/cmds)"))
+            .expect("the folder row");
+        assert!(
+            row.contains('…') && row.contains("cmds (core/cmds)"),
+            "{row:?}"
+        );
+        assert!(row.contains("anthropic/claude-sonnet-5-6"), "{row:?}");
+    }
 }
