@@ -317,6 +317,10 @@ pub(crate) trait Engine {
     fn mcp_servers(&self) -> Option<McpList> {
         None
     }
+    /// Whether noname's permission rules decide about what the engine asks to do.
+    fn follows_rules(&self) -> bool {
+        false
+    }
     /// The engine's version.
     fn version(&self) -> Version {
         Version::Unknown

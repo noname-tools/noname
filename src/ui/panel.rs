@@ -297,9 +297,23 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
             }
             extra.push(Line::from(bar));
             extra.push(Line::default());
-            let page: &[(char, String)] = p.pages.get(p.tab).map_or(&[], |x| x.as_slice());
+            let lines: &[(char, String)] = p.pages.get(p.tab).map_or(&[], |x| x.as_slice());
+            let page: Vec<(char, String)> = lines
+                .iter()
+                .flat_map(|(c, l)| {
+                    if *c == 'k' {
+                        noname::hanging(l, 18, w.saturating_sub(4))
+                    } else {
+                        vec![l.clone()]
+                    }
+                    .into_iter()
+                    .map(move |l| (*c, l))
+                })
+                .collect();
+            p.drawn.set(page.len());
+            let off = p.off.min(page.len().saturating_sub(1));
             let hh = (rows as usize * 2 / 3).clamp(6, 30);
-            for (c, l) in page.iter().skip(p.off).take(hh) {
+            for (c, l) in page.iter().skip(off).take(hh) {
                 match c {
                     // a row of buttons (`b`) or of dot separated names (`d`); the picked one starts with `*`
                     'b' | 'd' => {
@@ -374,7 +388,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 let s = match c {
                     'h' => st(L2()).bold(),
                     'i' => st(L2()),
-                    'w' => st(WH()),
+                    'w' | 'k' => st(WH()),
                     'g' => st(GR()),
                     'y' => st(PK()),
                     'r' => st(RD()),
@@ -384,8 +398,8 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                 let l = fit_text(l, w.saturating_sub(4), '~');
                 extra.push(Line::from(vec![pad(2), Span::styled(l, s)]));
             }
-            let more = if page.len() > p.off + hh {
-                format!("  ·  ↓ {} more", page.len() - p.off - hh)
+            let more = if page.len() > off + hh {
+                format!("  ·  ↓ {} more", page.len() - off - hh)
             } else {
                 String::new()
             };
