@@ -17,7 +17,7 @@ use self::exec::Exec;
 use self::rpc::Launch;
 use self::server::Server;
 use super::cli::{Cli, set_model};
-use super::{Cut, Engine, Ev, List, Prompt, Reply};
+use super::{Can, Cut, Engine, Ev, List, Prompt, Reply, Version};
 use crate::mcp::Row;
 
 /// The models codex offers, for the picker. It waits for codex, so it belongs on its own thread.
@@ -93,10 +93,18 @@ impl Codex {
         if let Some(chat) = self.server.carry.take() {
             c.carry(chat);
         }
+        let compacting = self.server.compacting();
         self.server.drop_conn();
         let mut v = vec![Ev::Sys(format!(
             "codex app-server does not work here ({why}), so codex cannot ask and runs with codex exec  ·  update codex"
         ))];
+        if compacting {
+            v.extend([
+                Ev::Err("not compacted: codex exec cannot compact".into()),
+                Ev::Failed,
+                Ev::Done,
+            ]);
+        }
         if let Some(q) = self.server.queued.take()
             && let Err(m) = c.send(&q.prompt())
         {
@@ -193,10 +201,43 @@ impl Engine for Codex {
     }
 
     fn commands(&self) -> Vec<(String, String)> {
-        match &self.exec {
-            Some(x) => x.commands(),
-            None => vec![("effort".to_string(), "switch effort level".to_string())],
-        }
+        self.exec.as_ref().map_or_else(Vec::new, |x| x.commands())
+    }
+
+    fn can(&self, c: Can) -> bool {
+        self.exec.is_none() && c != Can::Context
+    }
+
+    fn compact(&mut self, keep: &str) -> Result<(), String> {
+        self.server.compact(keep)
+    }
+
+    fn effort_levels(&self) -> Vec<String> {
+        self.server.effort_levels()
+    }
+
+    fn effort_changed(&mut self) {
+        self.server.effort_changed();
+    }
+
+    fn btw(&mut self, q: &str, effort: &str) -> Result<(), String> {
+        self.server.btw(q, effort)
+    }
+
+    fn btw_close(&mut self) {
+        self.server.btw_close();
+    }
+
+    fn rename(&mut self, title: &str) -> Result<(), String> {
+        self.server.rename(title)
+    }
+
+    fn branch(&mut self, name: &str) -> Result<(), String> {
+        self.server.branch(name)
+    }
+
+    fn version(&self) -> Version {
+        Version::Ask("codex")
     }
 
     fn limits(&self) -> bool {
