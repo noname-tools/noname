@@ -224,7 +224,9 @@ A number before a key repeats it, like `3j` or `5x`. Numbers before and after an
 
 ### Visual mode
 
-Move to grow the selection, then press `d` or `x`, `y`, `c`, `>`, `<` or `p`. `o` jumps to the other end of the selection. `esc` leaves visual mode.
+Move to grow the selection, then press `d` or `x`, `y`, `c`, `>`, `<`, `p` or `P`. `o` jumps to the other end of the selection. `esc` leaves visual mode.
+
+`p` replaces the selection with the copied text and copies what it replaced. `P` does the same and keeps the copied text, so you can paste it again. Copied lines split the line around a selection of characters and go in between the two halves.
 
 ### Commands
 
