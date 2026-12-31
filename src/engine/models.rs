@@ -54,6 +54,16 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+/// Keeps the models an engine offered in its session for its tab `tab`.
+pub(crate) fn offer(tab: &str, models: &[String]) {
+    let mut l = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if models.is_empty() || l.get(tab).is_some_and(|old| old == models) {
+        return;
+    }
+    l.insert(tab.to_string(), models.to_vec());
+    VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
 fn row(engine: &str, model: &str, label: &str, note: &str) -> (String, String, String) {
     (
         label.to_string(),
@@ -84,7 +94,7 @@ fn tabs_of(engines: Vec<super::reg::Eng>, claude: &[(String, String)]) -> Vec<Ta
             Kind::Cli(c) if c == "opencode" => opencode_rows(),
             Kind::Cli(c) if c == "codex" => codex_rows(&e.name),
             Kind::Cli(_) => vec![row(&e.name, "", "default", "its own setting")],
-            Kind::Acp(_) => vec![row(&format!("acp:{}", e.name), "", "default", "over ACP")],
+            Kind::Acp(_) => acp_rows(&e.name),
             Kind::Api(p) => api_rows(&e.name, p, ok.is_some()),
             Kind::Broken(why) => vec![row("native", &e.name, "error", why)],
         };
@@ -117,6 +127,14 @@ fn codex_rows(name: &str) -> Vec<(String, String, String)> {
     fetch("codex", super::codex::models);
     let mut rows = vec![row(name, "", "default", "its own setting")];
     rows.extend(listed("codex").iter().map(|m| row(name, m, m, "")));
+    rows
+}
+
+/// The default of ACP agent `name`, and the models it offered in a session of this run.
+fn acp_rows(name: &str) -> Vec<(String, String, String)> {
+    let engine = format!("acp:{name}");
+    let mut rows = vec![row(&engine, "", "default", "over ACP")];
+    rows.extend(listed(&engine).iter().map(|m| row(&engine, m, m, "")));
     rows
 }
 
@@ -245,6 +263,20 @@ mod tests {
                 ("gpt-9", "mine\tgpt-9"),
                 ("gpt-1", "mine\tgpt-1")
             ]
+        );
+    }
+
+    #[test]
+    fn an_acp_tab_lists_the_models_the_agent_offered() {
+        let row = |m: &str, label: &str, note: &str| {
+            (label.into(), note.into(), format!("acp:offered\t{m}"))
+        };
+        assert_eq!(acp_rows("offered"), [row("", "default", "over ACP")]);
+        offer("acp:offered", &["m1".to_string()]);
+        offer("acp:offered", &[]);
+        assert_eq!(
+            acp_rows("offered"),
+            [row("", "default", "over ACP"), row("m1", "m1", "")]
         );
     }
 

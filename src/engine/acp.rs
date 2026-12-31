@@ -7,7 +7,11 @@
 //! agent, so agents use their own tools. MCP servers are passed on to the agent, which connects
 //! them itself. noname's permission rules answer the requests they cover, see [`crate::rules`].
 
+mod choices;
+mod list;
 mod mcp;
+#[cfg(test)]
+mod settings_tests;
 mod wanted;
 
 use std::collections::{HashMap, VecDeque};
@@ -19,6 +23,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
+use super::cli::Log;
 use super::{Call, Can, Engine, Ev, McpList, Prompt, Reply, Version, one, spawn_err, sv, tail};
 use crate::mcp::{Hub, Paths};
 use crate::proc;
@@ -27,6 +32,7 @@ use crate::{Ln, St, Tk};
 
 mod session;
 
+pub(crate) use self::choices::{Choices, Set};
 use self::session::{Abilities, Side};
 
 /// What a request noname sent is waiting for.
@@ -35,6 +41,7 @@ enum Want {
     Init,
     New,
     Load,
+    Choose,
     Prompt,
     Title,
     Fork,
@@ -96,6 +103,15 @@ pub(crate) struct Acp {
     loading: bool,
     can_load: bool,
     can_img: bool,
+    /// Whether the agent can list its sessions, once it said.
+    can_list: Option<bool>,
+    /// Whether the agent answered `initialize`.
+    initialized: bool,
+    /// Variables the agent is started with, besides noname's own.
+    pub(crate) vars: Vec<(&'static str, String)>,
+    pub(crate) choices: Choices,
+    /// The setting and value of the running request for one.
+    choosing: Option<(Set, String)>,
     /// The prompt waiting for the session to be ready, its text last.
     queued: Option<Vec<Value>>,
     /// Id of the running `session/prompt`.
@@ -158,6 +174,11 @@ impl Acp {
             loading: false,
             can_load: false,
             can_img: false,
+            can_list: None,
+            initialized: false,
+            vars: vec![],
+            choices: Choices::default(),
+            choosing: None,
             queued: None,
             prompt: None,
             mode: 0,
@@ -191,6 +212,7 @@ impl Acp {
         };
         let mut cmd = Command::new(crate::sys::bin(bin));
         cmd.args(&self.cmd[1..])
+            .envs(self.vars.iter().map(|(k, v)| (*k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -205,7 +227,13 @@ impl Acp {
         };
         let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
         thread::spawn(move || {
+            let note = |t: String| {
+                // the receiver is gone only when the engine was dropped
+                let _ = tx.send(json!({"_note": t}));
+            };
+            let mut log = Log::from_env(&note);
             for l in crate::sys::lines(out) {
+                log.line(&l, &note);
                 if let Ok(v) = serde_json::from_str::<Value>(&l)
                     && tx.send(v).is_err()
                 {
@@ -236,16 +264,32 @@ impl Acp {
         self.ch = Some(ch);
         self.out = Some(Box::new(crate::sys::Pipe::new(inp)));
         self.rx = Some(rx);
-        self.call(
-            Want::Init,
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                "clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")},
-            }),
-        );
+        self.initialized = false;
+        self.call(Want::Init, "initialize", handshake());
         Ok(())
+    }
+
+    /// The model the session runs on, else the picked one.
+    fn reported_model(&mut self) -> Vec<Ev> {
+        let m = self
+            .choices
+            .current(Set::Model)
+            .or_else(|| self.choices.chosen(Set::Model))
+            .filter(|m| *m != self.model)
+            .map(String::from);
+        match m {
+            Some(m) => {
+                self.model = m.clone();
+                vec![Ev::Model(m)]
+            }
+            None => vec![],
+        }
+    }
+
+    /// Takes the settings of the session that was just opened.
+    fn opened(&mut self, r: &Value) {
+        self.choices.opened(r);
+        super::models::offer(&self.id(), self.choices.models());
     }
 
     fn kill(&mut self) {
@@ -265,6 +309,7 @@ impl Acp {
             self.notes
                 .push(Ev::SideEnd(Some(format!("{} stopped", self.name))));
         }
+        self.choosing = None;
     }
 
     fn write(&mut self, v: &Value) {
@@ -321,8 +366,8 @@ impl Acp {
         out
     }
 
-    /// Sends the queued prompt once the session is ready. A stopped prompt has to answer first:
-    /// agents refuse a new prompt while the old one still runs.
+    /// Sends the queued prompt once the session is ready and set as wanted. A stopped prompt has
+    /// to answer first: agents refuse a new prompt while the old one still runs.
     fn flush(&mut self) {
         if self.servers.holding() || self.wait.values().any(|w| w.holds_messages()) {
             return;
@@ -330,6 +375,13 @@ impl Acp {
         let Some(sid) = self.sid.clone() else {
             return;
         };
+        if self.queued.is_some()
+            && let Some((set, value, method, params)) = self.choices.next(&sid)
+        {
+            self.choosing = Some((set, value));
+            self.call(Want::Choose, method, params);
+            return;
+        }
         let Some(mut blocks) = self.queued.take() else {
             return;
         };
@@ -432,6 +484,11 @@ impl Acp {
                 out.extend(self.open());
                 return out;
             }
+            if w == Want::Choose
+                && let Some((_, value)) = self.choosing.take()
+            {
+                m = format!("could not switch to {value}: {m}  ·  pick another with /model");
+            }
             if w == Want::Init || w == Want::New {
                 m = format!("{m}; sign in to {} first if it needs that", self.name);
                 // without a session the agent is no use: the next message starts it again
@@ -442,39 +499,37 @@ impl Acp {
         let r = &v["result"];
         match w {
             Want::Init => {
+                self.initialized = true;
                 self.can_load = r["agentCapabilities"]["loadSession"] == true;
                 self.can_img = r["agentCapabilities"]["promptCapabilities"]["image"] == true;
                 self.servers.http = Some(r["agentCapabilities"]["mcpCapabilities"]["http"] == true);
                 self.able.greeted(r);
+                self.can_list = Some(
+                    self.can_load
+                        && r["agentCapabilities"]["sessionCapabilities"]["list"].is_object(),
+                );
                 self.open()
             }
             Want::New => {
                 self.sid = r["sessionId"].as_str().map(String::from);
                 self.able.opened(r);
-                let m = r["models"]["currentModelId"]
-                    .as_str()
-                    .map(String::from)
-                    .or_else(|| {
-                        r["configOptions"].as_array().and_then(|a| {
-                            a.iter()
-                                .find(|o| o["category"] == "model" || o["id"] == "model")
-                                .and_then(|o| o["currentValue"].as_str().map(String::from))
-                        })
-                    });
+                self.opened(r);
                 self.flush();
-                match m.filter(|m| !m.is_empty()) {
-                    Some(m) => {
-                        self.model = m.clone();
-                        vec![Ev::Model(m)]
-                    }
-                    None => vec![],
-                }
+                self.reported_model()
             }
             Want::Load => {
                 self.loading = false;
                 self.able.opened(r);
+                self.opened(r);
                 self.flush();
-                vec![]
+                self.reported_model()
+            }
+            Want::Choose => {
+                if let Some((set, value)) = self.choosing.take() {
+                    self.choices.changed(set, &value, r);
+                }
+                self.flush();
+                self.reported_model()
             }
             Want::Prompt => {
                 self.prompt = None;
@@ -735,6 +790,15 @@ impl Drop for Acp {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// The parameters of `initialize`: noname offers no file system or terminal.
+fn handshake() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")},
+    })
 }
 
 /// The words of the command line `line`, split at whitespace outside quotes. Single and double
@@ -1022,6 +1086,9 @@ impl Engine for Acp {
     }
 
     fn ingest(&mut self, e: Value) -> Vec<Ev> {
+        if let Some(note) = e["_note"].as_str() {
+            return vec![Ev::Sys(note.to_string())];
+        }
         if e["_eof"] == true {
             // a stopped prompt that has not answered yet is no reason to report the exit
             let busy = self.prompt.is_some()
@@ -1129,6 +1196,12 @@ impl Engine for Acp {
             } else {
                 format!("/{c} {arg}")
             })
+        } else if c == "model"
+            && !arg.is_empty()
+            && (!self.initialized || !self.choices.models().is_empty())
+        {
+            self.choices.choose(Set::Model, arg);
+            Reply::Model(arg.to_string())
         } else {
             Reply::Unknown
         }
@@ -1140,6 +1213,19 @@ impl Engine for Acp {
 
     fn limits(&self) -> bool {
         false
+    }
+
+    fn lists_sessions(&self) -> bool {
+        self.can_list != Some(false)
+    }
+
+    fn sessions(&self) -> Result<super::List, String> {
+        let cwd = Self::cwd();
+        let (name, cmd, vars) = (self.name.clone(), self.cmd.clone(), self.vars.clone());
+        let current = self.sid.clone();
+        Ok(Box::new(move || {
+            list::run(&name, &cmd, &vars, &cwd, current.as_deref())
+        }))
     }
 
     fn carry(&mut self, c: String) -> Option<String> {
