@@ -12,6 +12,7 @@ mod diff;
 mod engine;
 pub mod free;
 pub mod img;
+mod mcp;
 mod md;
 mod own;
 pub mod perms;
