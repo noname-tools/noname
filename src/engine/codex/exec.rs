@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::cli::{Proto, Req};
-use super::{Call, Ev, one, sv, tail};
+use super::super::cli::{Proto, Req};
+use super::super::{Call, Ev, one, sv, tail};
 use crate::{Ln, St, Tk};
 
 /// Codex as a [`Proto`].
@@ -95,7 +95,7 @@ impl Proto for Codex {
         true
     }
 
-    fn sessions(cwd: &str) -> Result<Vec<super::Sess>, String> {
+    fn sessions(cwd: &str) -> Result<Vec<super::super::Sess>, String> {
         let mut rpc = Rpc::start()?;
         rpc.call(
             "initialize",
@@ -112,7 +112,7 @@ impl Proto for Codex {
                 "sourceKinds": ["cli", "vscode", "exec", "appServer"],
             }),
         )?;
-        Ok(threads(&r, super::now_secs()?))
+        Ok(threads(&r, super::super::now_secs()?))
     }
 
     fn rewind(sid: &str, back: usize) -> Result<Option<String>, String> {
@@ -150,7 +150,7 @@ impl Proto for Codex {
 }
 
 /// The sessions in a `thread/list` result as (id, title, details), `now` being the time in seconds.
-fn threads(r: &Value, now: u64) -> Vec<super::Sess> {
+fn threads(r: &Value, now: u64) -> Vec<super::super::Sess> {
     r["data"]
         .as_array()
         .map(|a| a.as_slice())
@@ -166,7 +166,7 @@ fn threads(r: &Value, now: u64) -> Vec<super::Sess> {
                 return None;
             }
             let at = t["updatedAt"].as_u64().unwrap_or(0);
-            let mut meta = super::age(now.saturating_sub(at));
+            let mut meta = super::super::age(now.saturating_sub(at));
             let model = sv(t, "model");
             if !model.is_empty() {
                 meta += &format!("  ·  {model}");
@@ -204,7 +204,9 @@ impl Rpc {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         crate::proc::guard(&mut cmd);
-        let mut ch = cmd.spawn().map_err(|e| super::spawn_err("codex", &e))?;
+        let mut ch = cmd
+            .spawn()
+            .map_err(|e| super::super::spawn_err("codex", &e))?;
         crate::proc::track_child(&ch);
         let (Some(inp), Some(out)) = (ch.stdin.take(), ch.stdout.take()) else {
             crate::proc::reap(&mut ch);
@@ -290,7 +292,7 @@ fn item(it: &Value, done: bool) -> Option<Ev> {
                     let ch = it["changes"].as_array().cloned().unwrap_or_default();
                     let p = ch
                         .iter()
-                        .map(|c| super::base(&sv(c, "path")))
+                        .map(|c| super::super::base(&sv(c, "path")))
                         .collect::<Vec<_>>()
                         .join(", ");
                     (Tk::Edit, "edit".to_string(), p)
@@ -447,8 +449,8 @@ mod tests {
         assert!(threads(&json!({}), 0).is_empty());
     }
 
-    use super::super::Prompt;
-    use super::super::cli::Cli;
+    use super::super::super::Prompt;
+    use super::super::super::cli::Cli;
     use super::*;
 
     #[test]
