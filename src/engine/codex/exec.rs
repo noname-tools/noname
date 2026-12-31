@@ -1,15 +1,14 @@
-//! The Codex engine: one `codex exec --json` per message. Rewinding forks the session through
-//! `codex app-server`, which `codex exec` has no flag for.
+//! Codex without `app-server`: one `codex exec --json` per message, which can never ask. Rewinding
+//! and the session list still go through `app-server`, which `codex exec` has no flag for.
 
-use std::io::Write;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::process::Command;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::super::cli::{Proto, Req};
 use super::super::{Call, Ev, one, sv, tail};
+use super::history;
+use super::rpc::Launch;
 use crate::{Ln, St, Tk};
 
 /// Codex as a [`Proto`].
@@ -96,167 +95,11 @@ impl Proto for Codex {
     }
 
     fn sessions(cwd: &str) -> Result<Vec<super::super::Sess>, String> {
-        let mut rpc = Rpc::start()?;
-        rpc.call(
-            "initialize",
-            json!({"clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")}}),
-        )?;
-        rpc.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))?;
-        let r = rpc.call(
-            "thread/list",
-            json!({
-                "cwd": cwd,
-                "limit": 50,
-                "sortKey": "updated_at",
-                "sortDirection": "desc",
-                "sourceKinds": ["cli", "vscode", "exec", "appServer"],
-            }),
-        )?;
-        Ok(threads(&r, super::super::now_secs()?))
+        history::sessions(&Launch::codex(&[]), cwd)
     }
 
     fn rewind(sid: &str, back: usize) -> Result<Option<String>, String> {
-        let mut rpc = Rpc::start()?;
-        rpc.call(
-            "initialize",
-            json!({"clientInfo": {"name": "noname", "version": env!("CARGO_PKG_VERSION")}}),
-        )?;
-        rpc.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))?;
-        let mut turns = vec![];
-        let mut cur = Value::Null;
-        loop {
-            let r = rpc.call(
-                "thread/turns/list",
-                json!({"threadId": sid, "sortDirection": "asc", "cursor": cur}),
-            )?;
-            turns.extend(r["data"].as_array().cloned().unwrap_or_default());
-            cur = r["nextCursor"].clone();
-            if cur.is_null() {
-                break;
-            }
-        }
-        let Some(last) = kept(&turns, back)? else {
-            return Ok(None);
-        };
-        let r = rpc.call(
-            "thread/fork",
-            json!({"threadId": sid, "lastTurnId": last, "excludeTurns": true}),
-        )?;
-        r["thread"]["id"]
-            .as_str()
-            .map(|id| Some(id.to_string()))
-            .ok_or_else(|| "codex did not name the rewound session".to_string())
-    }
-}
-
-/// The sessions in a `thread/list` result as (id, title, details), `now` being the time in seconds.
-fn threads(r: &Value, now: u64) -> Vec<super::super::Sess> {
-    r["data"]
-        .as_array()
-        .map(|a| a.as_slice())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|t| {
-            let id = sv(t, "id");
-            let title = [sv(t, "name"), sv(t, "preview")]
-                .into_iter()
-                .map(|x| one(&x, 100))
-                .find(|x| !x.is_empty())?;
-            if id.is_empty() {
-                return None;
-            }
-            let at = t["updatedAt"].as_u64().unwrap_or(0);
-            let mut meta = super::super::age(now.saturating_sub(at));
-            let model = sv(t, "model");
-            if !model.is_empty() {
-                meta += &format!("  ·  {model}");
-            }
-            Some((id, title, meta))
-        })
-        .collect()
-}
-
-/// The id of the last turn to keep when `back` turns are dropped from `turns` (oldest first),
-/// or `None` when none is left.
-fn kept(turns: &[Value], back: usize) -> Result<Option<String>, String> {
-    if back > turns.len() {
-        return Err(format!(
-            "the session has {} turns, the chat {back} to drop",
-            turns.len()
-        ));
-    }
-    Ok(turns[..turns.len() - back].last().map(|t| sv(t, "id")))
-}
-
-/// A short lived `codex app-server`, spoken to with JSON-RPC over stdio.
-struct Rpc {
-    ch: Child,
-    inp: ChildStdin,
-    rx: Receiver<Value>,
-    id: u64,
-}
-
-impl Rpc {
-    fn start() -> Result<Rpc, String> {
-        let mut cmd = Command::new(crate::sys::bin("codex"));
-        cmd.arg("app-server")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        crate::proc::guard(&mut cmd);
-        let mut ch = cmd
-            .spawn()
-            .map_err(|e| super::super::spawn_err("codex", &e))?;
-        crate::proc::track_child(&ch);
-        let (Some(inp), Some(out)) = (ch.stdin.take(), ch.stdout.take()) else {
-            crate::proc::reap(&mut ch);
-            return Err("codex app-server has no pipes".into());
-        };
-        let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
-        std::thread::spawn(move || {
-            for l in crate::sys::lines(out) {
-                if let Ok(v) = serde_json::from_str::<Value>(&l)
-                    && tx.send(v).is_err()
-                {
-                    break;
-                }
-            }
-        });
-        Ok(Rpc { ch, inp, rx, id: 0 })
-    }
-
-    fn send(&mut self, v: &Value) -> Result<(), String> {
-        match writeln!(self.inp, "{v}").and_then(|()| self.inp.flush()) {
-            Ok(()) => Ok(()),
-            Err(e) => Err(format!("codex app-server: {e}")),
-        }
-    }
-
-    /// Sends request `m` and waits for its result.
-    fn call(&mut self, m: &str, params: Value) -> Result<Value, String> {
-        self.id += 1;
-        let id = self.id;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": m, "params": params}))?;
-        loop {
-            let v = self
-                .rx
-                .recv_timeout(Duration::from_secs(20))
-                .map_err(|_| format!("codex app-server did not answer {m}"))?;
-            if v["id"] != id {
-                continue;
-            }
-            if let Some(e) = v.get("error") {
-                return Err(format!("codex: {}", one(&sv(e, "message"), 200)));
-            }
-            return Ok(v["result"].clone());
-        }
-    }
-}
-
-impl Drop for Rpc {
-    fn drop(&mut self) {
-        crate::proc::untrack_pid(self.ch.id() as i32);
-        crate::proc::reap(&mut self.ch);
+        history::rewind(&Launch::codex(&[]), sid, back)
     }
 }
 
@@ -369,7 +212,8 @@ fn unwrap(c: &str) -> String {
     c.to_string()
 }
 
-fn cfg_model() -> String {
+/// The model in codex's config file, or "codex" when it names none.
+pub(super) fn cfg_model() -> String {
     let h = crate::sys::uservar("CODEX_HOME")
         .unwrap_or_else(|| format!("{}/.codex", crate::sys::home()));
     std::fs::read_to_string(format!("{h}/config.toml"))
@@ -428,39 +272,11 @@ fn build(r: &Req) -> (Command, Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn thread_list_becomes_picker_rows() {
-        let r = json!({"data": [
-            {"id": "t1", "preview": "open discord\nmore", "name": null, "model": "gpt-x", "updatedAt": 1000},
-            {"id": "t2", "preview": "", "name": "Named", "model": null, "updatedAt": 100},
-            {"id": "t3", "preview": "", "name": null, "updatedAt": 100}
-        ]});
-        let v = threads(&r, 1000 + 300);
-        assert_eq!(v.len(), 2);
-        assert_eq!(
-            v[0],
-            (
-                "t1".into(),
-                "open discord".into(),
-                "5m ago  ·  gpt-x".into()
-            )
-        );
-        assert_eq!(v[1].1, "Named");
-        assert!(threads(&json!({}), 0).is_empty());
-    }
+    use serde_json::json;
 
     use super::super::super::Prompt;
     use super::super::super::cli::Cli;
     use super::*;
-
-    #[test]
-    fn a_rewind_keeps_the_turns_before_the_dropped_ones() {
-        let t: Vec<Value> = ["a", "b", "c"].iter().map(|i| json!({"id": i})).collect();
-        assert_eq!(kept(&t, 0), Ok(Some("c".into())));
-        assert_eq!(kept(&t, 1), Ok(Some("b".into())));
-        assert_eq!(kept(&t, 3), Ok(None));
-        assert!(kept(&t, 4).is_err());
-    }
 
     fn args(c: &Cli<Codex>, x: &str) -> (Vec<String>, Option<String>) {
         let p = Prompt {

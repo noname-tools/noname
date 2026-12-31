@@ -28,6 +28,49 @@ fn openlog(p: &str) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// The raw event log `NONAME_ENGINE_LOG=FILE` asks for, for bug reports about an engine.
+pub(crate) struct Log {
+    file: Option<std::fs::File>,
+    logged: u64,
+}
+
+impl Log {
+    /// Opens the log when one is asked for; `note` hears why it cannot be written.
+    pub(crate) fn from_env(note: &impl Fn(String)) -> Log {
+        let mut file = None;
+        let asked = std::env::var("NONAME_ENGINE_LOG")
+            .ok()
+            .filter(|x| !x.is_empty());
+        if let Some(p) = asked {
+            match openlog(&p) {
+                Ok(f) => file = Some(f),
+                Err(e) => note(format!("NONAME_ENGINE_LOG {p}: {e}")),
+            }
+        }
+        Log { file, logged: 0 }
+    }
+
+    /// Appends the line `l`, starting over past the cap.
+    pub(crate) fn line(&mut self, l: &str, note: &impl Fn(String)) {
+        if let Some(f) = &mut self.file
+            && self.logged > MAXLOG
+        {
+            self.logged = 0;
+            if let Err(e) = f.set_len(0) {
+                note(format!("NONAME_ENGINE_LOG stopped: {e}"));
+                self.file = None;
+            }
+        }
+        if let Some(f) = &mut self.file {
+            if let Err(e) = writeln!(f, "{l}") {
+                note(format!("NONAME_ENGINE_LOG stopped: {e}"));
+                self.file = None;
+            }
+            self.logged += l.len() as u64 + 1;
+        }
+    }
+}
+
 /// The session state a CLI run needs to build its command line.
 pub(crate) struct Req<'a> {
     /// Session to continue, if one is known.
@@ -163,7 +206,7 @@ pub(crate) struct Cli<P: Proto> {
 }
 
 /// `why` a run of the CLI `name` failed, with what the user can do about it.
-fn advice(name: &str, why: &str) -> String {
+pub(crate) fn advice(name: &str, why: &str) -> String {
     let l = why.to_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| l.contains(w));
     let num = |n: &str| {
@@ -386,40 +429,14 @@ impl<P: Proto> Engine for Cli<P> {
                 }
             })
         });
-        // NONAME_ENGINE_LOG=FILE keeps every raw event line, for bug reports about an engine
-        let log = std::env::var("NONAME_ENGINE_LOG")
-            .ok()
-            .filter(|x| !x.is_empty());
         thread::spawn(move || {
             let note = |t: String| {
                 // the receiver is gone only when the engine was dropped
                 let _ = tx.send(json!({"event": "_note", "text": t}));
             };
-            let mut lf = None;
-            let mut logged = 0;
-            if let Some(p) = log {
-                match openlog(&p) {
-                    Ok(f) => lf = Some(f),
-                    Err(e) => note(format!("NONAME_ENGINE_LOG {p}: {e}")),
-                }
-            }
+            let mut log = Log::from_env(&note);
             for l in crate::sys::lines(out) {
-                if let Some(f) = &mut lf
-                    && logged > MAXLOG
-                {
-                    logged = 0;
-                    if let Err(e) = f.set_len(0) {
-                        note(format!("NONAME_ENGINE_LOG stopped: {e}"));
-                        lf = None;
-                    }
-                }
-                if let Some(f) = &mut lf {
-                    if let Err(e) = writeln!(f, "{l}") {
-                        note(format!("NONAME_ENGINE_LOG stopped: {e}"));
-                        lf = None;
-                    }
-                    logged += l.len() as u64 + 1;
-                }
+                log.line(&l, &note);
                 if let Ok(v) = serde_json::from_str::<Value>(&l)
                     && tx.send(v).is_err()
                 {
