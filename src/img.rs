@@ -19,6 +19,8 @@ pub enum Clip {
     Files(Vec<PathBuf>),
     /// Plain text.
     Text(String),
+    /// The clipboard holds something that is neither text nor an image noname can read (Wayland).
+    NoText,
     /// Nothing usable, or the clipboard tool failed or hung.
     Empty,
 }
@@ -486,30 +488,7 @@ pub fn clip() -> Clip {
         && crate::sys::which("wl-paste").is_some()
         && !crate::sys::xclip_first();
     if wl {
-        let Ok(ty) = run(Command::new("wl-paste").arg("--list-types")) else {
-            return Clip::Empty;
-        };
-        let ty = ty
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        if let Some(t) = pick(&ty)
-            && let Some(b) = out(Command::new("wl-paste").args(["--no-newline", "--type", t]))
-        {
-            return Clip::Img(b);
-        }
-        if ty.lines().any(|l| l.trim() == "text/uri-list")
-            && let Some(b) =
-                out(Command::new("wl-paste").args(["--no-newline", "--type", "text/uri-list"]))
-        {
-            let v = uris(&b);
-            if !v.is_empty() {
-                return Clip::Files(v);
-            }
-        }
-        return match out(Command::new("wl-paste").arg("--no-newline")) {
-            Some(b) => text(b),
-            None => Clip::Empty,
-        };
+        return wl_clip(&|| Command::new("wl-paste"));
     }
     if crate::sys::which("xclip").is_some() {
         let Ok(ty) =
@@ -546,6 +525,78 @@ pub fn clip() -> Clip {
         };
     }
     Clip::Empty
+}
+
+/// What a paste says when the result is [`Clip::NoText`].
+pub(crate) const NO_TEXT: &str =
+    "pasting did not work: the clipboard holds no text  ·  copy text and try again";
+
+/// The type to ask `wl-paste` for to get text out of the listed `types`: plain UTF-8 first, then
+/// the other names of plain text, then any other `text/` type. `None` when no type is text.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn text_type(types: &str) -> Option<&str> {
+    let rank = |t: &str| match t {
+        "UTF8_STRING" => Some(1),
+        "STRING" => Some(3),
+        "TEXT" => Some(4),
+        _ => {
+            let t = t.to_ascii_lowercase();
+            match t.as_str() {
+                "text/plain;charset=utf-8" => Some(0),
+                "text/plain" => Some(2),
+                _ if t.starts_with("text/plain;") => Some(5),
+                _ if t.starts_with("text/") => Some(6),
+                _ => None,
+            }
+        }
+    };
+    types
+        .lines()
+        .map(str::trim)
+        .filter_map(|t| rank(t).map(|r| (r, t)))
+        .min_by_key(|x| x.0)
+        .map(|x| x.1)
+}
+
+/// The Wayland clipboard, read through the `wl-paste` command that `wl_paste` makes.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wl_clip(wl_paste: &dyn Fn() -> Command) -> Clip {
+    let Ok(ty) = run(wl_paste().arg("--list-types")) else {
+        return Clip::Empty;
+    };
+    let ty = ty
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let read = |t: &str| run(wl_paste().args(["--no-newline", "--type", t]));
+    if let Some(t) = pick(&ty) {
+        match read(t) {
+            Ok(Some(b)) => return Clip::Img(b),
+            Ok(None) => {}
+            Err(()) => return Clip::Empty,
+        }
+    }
+    if ty.lines().any(|l| l.trim() == "text/uri-list") {
+        match read("text/uri-list") {
+            Ok(b) => {
+                let v = b.map(|b| uris(&b)).unwrap_or_default();
+                if !v.is_empty() {
+                    return Clip::Files(v);
+                }
+            }
+            Err(()) => return Clip::Empty,
+        }
+    }
+    let Some(t) = text_type(&ty) else {
+        return if ty.trim().is_empty() {
+            Clip::Empty
+        } else {
+            Clip::NoText
+        };
+    };
+    match read(t) {
+        Ok(Some(b)) => text(b),
+        _ => Clip::Empty,
+    }
 }
 
 /// Set when a clipboard tool did not answer and was stopped.
@@ -692,6 +743,85 @@ mod tests {
         assert_eq!(paste_trouble(true, false), None);
         assert!(paste_trouble(false, false).is_some_and(|m| m.contains("not installed")));
         assert!(paste_trouble(true, true).is_some_and(|m| m.contains("did not answer")));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn offering(types: &str) -> Clip {
+        wl_clip(&|| {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                r#"if [ "$1" = --list-types ]; then printf '%s' "$TYPES"; else printf 'got %s' "$*"; fi"#,
+                "wl-paste",
+            ])
+            .env("TYPES", types);
+            c
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_clipboard_without_a_text_type_is_not_read_as_text() {
+        for types in [
+            "image/bmp\n",
+            "image/tiff\napplication/x-qt-image\n",
+            "application/octet-stream\n",
+            "TARGETS\nTIMESTAMP\n",
+        ] {
+            assert!(matches!(offering(types), Clip::NoText), "{types:?}");
+        }
+        assert!(matches!(offering(""), Clip::Empty));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn text_is_asked_for_by_its_type() {
+        for (types, want) in [
+            ("text/html\ntext/plain\n", "text/plain"),
+            (
+                "TEXT\nSTRING\nUTF8_STRING\ntext/plain;charset=UTF-8\n",
+                "text/plain;charset=UTF-8",
+            ),
+            ("image/bmp\nSTRING\n", "STRING"),
+            ("TEXT\n", "TEXT"),
+            ("text/html\nUTF8_STRING\n", "UTF8_STRING"),
+            ("text/plain;charset=utf-16\ntext/plain\n", "text/plain"),
+            ("text/rtf\n", "text/rtf"),
+        ] {
+            assert_eq!(text_type(types), Some(want), "{types:?}");
+            let got = format!("got --no-newline --type {want}");
+            assert!(
+                matches!(offering(types), Clip::Text(t) if t == got),
+                "{types:?}"
+            );
+        }
+        for types in ["", "image/png\n", "application/x-text\n", "COMPOUND_TEXT\n"] {
+            assert_eq!(text_type(types), None, "{types:?}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn images_and_image_files_are_still_read() {
+        assert!(matches!(
+            offering("image/png\ntext/plain\n"),
+            Clip::Img(b) if b == b"got --no-newline --type image/png"
+        ));
+        assert!(matches!(offering("text/uri-list\n"), Clip::Text(_)));
+        let dir = crate::scratch::Scratch::new("wl-uris");
+        let png = dir.join("a.png");
+        std::fs::write(&png, "x").expect("the scratch folder is writable");
+        let c = wl_clip(&|| {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                r#"if [ "$1" = --list-types ]; then echo text/uri-list; else echo "file://$PNG"; fi"#,
+                "wl-paste",
+            ])
+            .env("PNG", &png);
+            c
+        });
+        assert!(matches!(c, Clip::Files(v) if v == [png.clone()]));
     }
 
     #[cfg(unix)]

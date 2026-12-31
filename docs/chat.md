@@ -79,6 +79,8 @@ Each image becomes an `[image #1]` token in the input. PNG, JPEG, GIF and WebP w
 
 On Linux, reading the clipboard needs `wl-paste` (Wayland) or `xclip` (X11). On macOS and Windows it works out of the box.
 
+With `wl-paste`, text is pasted only when the clipboard offers it as text. If it holds something else, say a BMP or TIFF picture, nothing is pasted and noname says so.
+
 **Files.** Type `@` and a few letters, and a menu of matching files and folders in your project shows up. Hidden files and build folders like `target` and `node_modules` are left out. Move with `up` and `down`, take one with `enter`, `tab` or `right`, or press `esc` to hide the menu. The path goes into your prompt as `@path/to/file`, so the agent knows which file you mean.
 
 ## Permissions
