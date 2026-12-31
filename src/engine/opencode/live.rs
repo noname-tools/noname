@@ -12,7 +12,7 @@ use super::perm;
 use super::{Opencode, Own, cfg_model, cli_args, how_to_send, list_sessions, own, run_cli};
 use crate::engine::acp::{Acp, Set};
 use crate::engine::cli::{Cli, set_model};
-use crate::engine::{Cut, Engine, Ev, List, Prompt, Reply};
+use crate::engine::{Can, Cut, Engine, Ev, List, McpList, Prompt, Reply, Version};
 
 /// How long `opencode acp` gets to answer before `opencode run` takes over.
 const ACP_START: Duration = Duration::from_secs(60);
@@ -510,6 +510,44 @@ impl Engine for Live {
                 self.carry.get_or_insert_with(|| c.clone());
                 self.acp.carry(c)
             }
+        }
+    }
+
+    fn can(&self, c: Can) -> bool {
+        self.run.is_none() && self.acp.can(c)
+    }
+
+    fn rename(&mut self, title: &str) -> Result<(), String> {
+        self.acp.rename(title)
+    }
+
+    fn branch(&mut self, name: &str) -> Result<(), String> {
+        self.acp.branch(name)
+    }
+
+    fn btw(&mut self, q: &str, effort: &str) -> Result<(), String> {
+        self.acp.btw(q, effort)
+    }
+
+    fn btw_close(&mut self) {
+        self.acp.btw_close();
+    }
+
+    fn mcp_servers(&self) -> Option<McpList> {
+        match &self.run {
+            Some(_) => None,
+            None => self.acp.mcp_servers(),
+        }
+    }
+
+    fn follows_rules(&self) -> bool {
+        self.run.is_none()
+    }
+
+    fn version(&self) -> Version {
+        match self.acp.version() {
+            Version::Unknown => Version::Ask("opencode"),
+            v => v,
         }
     }
 

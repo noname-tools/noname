@@ -101,7 +101,7 @@ Press `ctrl+b` while Claude is working to move the running work to the backgroun
 
 `/btw QUESTION` asks something on the side while the main chat keeps working. The answer shows on its own, apart from the chat. Press `esc` to close it.
 
-It works on Claude Code, Codex, noname's own agent and ACP agents that can fork a session and have a read-only mode, see [engines.md](engines.md#nonames-commands-on-each-engine). Nothing of it goes into the main chat, and it cannot write.
+It works on Claude Code, Codex, noname's own agent, opencode and ACP agents that can fork a session and have a read-only mode, see [engines.md](engines.md#nonames-commands-on-each-engine). Nothing of it goes into the main chat, and it cannot write.
 
 On Claude Code the side question runs in a separate Claude session that starts as a copy of the current one, so it knows what you have been talking about. It runs on the model and effort of the current session, whether you chose them at start or with `/model` and `/effort` (with ultracode on it uses `xhigh`), and takes none of its other start flags. It has no tools, answers in a few sentences, and is not saved.
 

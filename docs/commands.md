@@ -16,7 +16,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/clear`, `/new` | Starts a new session with an empty context. With Claude Code, what happens to the old session's files is up to **session files on /clear** in [settings](settings.md#sessions). | All |
 | `/resume`, `/continue` | Opens a list of older sessions in this folder, newest first. | Claude Code, Codex, opencode, native, ACP agents that list sessions |
 | `/resume ID` | Continues session `ID`. With Claude Code it loads right away. With other engines the next message continues that session. | All |
-| `/btw QUESTION` | Asks a quick side question. The answer is brief and apart from the chat, on a copy of the session that cannot write, and the main chat keeps going. See [extras.md](extras.md#side-questions-with-btw). | Claude Code, Codex, native, some ACP agents |
+| `/btw QUESTION` | Asks a quick side question. The answer is brief and apart from the chat, on a copy of the session that cannot write, and the main chat keeps going. See [extras.md](extras.md#side-questions-with-btw). | Claude Code, Codex, native, opencode, some ACP agents |
 | `/compact`, `/compact WHAT TO KEEP` | Summarizes the conversation to free context. `esc` stops it. See [engines.md](engines.md#context-and-compact). | Claude Code, Codex, native |
 | `/context` | Shows what takes how much of the context. | Claude Code, native |
 | `/tasks`, `/bashes` | Shows background shells, monitors, agents and workflows. | All |
@@ -53,7 +53,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/hooks` | Lists the hooks in your settings files. `enter` opens the file. | Claude Code |
 | `/plugin`, `/plugins` | Lists your plugins. `enter` turns one on or off. | Claude Code |
 | `/plugin COMMAND` | Runs `claude plugin COMMAND` in the background and shows what it says, for example `/plugin install NAME`. | Claude Code |
-| `/branch`, `/branch NAME` | Copies this session and goes on in the copy, with the name you give. The old session stays as it is. | Claude Code, Codex, native, some ACP agents |
+| `/branch`, `/branch NAME` | Copies this session and goes on in the copy, with the name you give. The old session stays as it is. | Claude Code, Codex, native, opencode, some ACP agents |
 | `/release-notes` | Shows what is new in the last three versions of Claude Code. | Claude Code |
 | `/keybindings` | Opens the key file of Claude Code's own screen in the code editor. | Claude Code |
 | `/logout` | Signs out from your Anthropic account, after a question. | Claude Code |

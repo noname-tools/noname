@@ -94,6 +94,8 @@ fn noname_shows_the_mcp_servers_it_passes_on_to_opencode() {
     assert!(e.lists_mcp());
     assert_eq!(e.mcp(None), None);
     assert!(e.poll().iter().any(|ev| matches!(ev, Ev::Mcp(Ok(_)))));
+    assert!(e.follows_rules() && e.mcp_servers().is_some());
+    assert!(matches!(e.version(), Version::Ask("opencode")));
 }
 
 #[test]
@@ -125,7 +127,8 @@ mod fake {
     printf '%s\n' "$line" >> {dir}/sent
     id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     case "$line" in
-      *'"initialize"'*) echo "{{\"id\":$id,\"result\":{{\"agentCapabilities\":{{\"loadSession\":true}}}}}}" ;;
+      *'"initialize"'*) echo "{{\"id\":$id,\"result\":{{\"agentInfo\":{{\"version\":\"9.9\"}},\"agentCapabilities\":{{\"loadSession\":true,\"sessionCapabilities\":{{\"fork\":{{}}}}}}}}}}" ;;
+      *'"session/fork"'*) echo "{{\"id\":$id,\"result\":{{\"sessionId\":\"copy\"}}}}" ;;
       *'"session/new"'*) echo "{{\"id\":$id,\"result\":{{\"sessionId\":\"s1\"}}}}" ;;
       *'"session/load"'*) echo "{{\"id\":$id,\"result\":{{}}}}" ;;
       *'"session/prompt"'*)
@@ -215,6 +218,10 @@ esac
         say(&mut a, "again");
         done(&mut a);
         assert_eq!(methods(&d).len(), 4, "the same process takes the next one");
+        let version = a.en.as_ref().map(|e| e.version());
+        assert!(matches!(version, Some(Version::Known(v)) if v == "9.9"));
+        say(&mut a, "/branch");
+        step_until(&mut a, |a| a.resume_args() == "-r opencode:copy");
     }
 
     #[test]
@@ -255,7 +262,9 @@ esac
         say(&mut a, "more");
         done(&mut a);
         assert_eq!(said(&a).matches("cannot ask").count(), 1);
-        assert!(!a.en.as_ref().is_some_and(|e| e.lists_mcp()));
+        let e = a.en.as_ref().expect("engine");
+        assert!(!e.lists_mcp() && !e.follows_rules() && !e.can(Can::Branch));
+        assert!(e.mcp_servers().is_none());
     }
 
     #[test]

@@ -99,16 +99,16 @@ The slash commands each engine adds are listed in [commands.md](commands.md#comm
 
 Claude Code has its own commands for all of these. On the other engines noname provides them as far as the engine can. A command of the engine with the same name wins over noname's `/status`, `/usage`, `/compact`, `/context`, `/btw`, `/branch`, `/memory`, `/skills` and `/help`.
 
-| Command | Codex | ACP agents | APIs | opencode, Antigravity |
-|---|---|---|---|---|
-| `/status`, `/usage`, `/skills`, `/help` | yes | yes | yes | yes |
-| `/memory` | yes | `opencode acp`, `gemini acp`, `qwen acp` | yes | opencode |
-| `/compact` | yes | no | yes | no |
-| `/context` | no | no | yes | no |
-| `/effort` | yes | no | yes | no |
-| `/btw` | yes | agents that fork sessions and have a read-only mode | yes | no |
-| `/rename` | yes | agents that name sessions | yes | no |
-| `/branch` | yes | agents that fork sessions | yes | no |
+| Command | Codex | ACP agents | APIs | opencode | Antigravity |
+|---|---|---|---|---|---|
+| `/status`, `/usage`, `/skills`, `/help` | yes | yes | yes | yes | yes |
+| `/memory` | yes | `gemini acp`, `qwen acp` | yes | yes | no |
+| `/compact` | yes | no | yes | opencode's own | no |
+| `/context` | no | no | yes | no | no |
+| `/effort` | yes | no | yes | no | no |
+| `/btw` | yes | agents that fork sessions and have a read-only mode | yes | yes | no |
+| `/rename` | yes | agents that name sessions | yes | no | no |
+| `/branch` | yes | agents that fork sessions | yes | yes | no |
 
 What an ACP agent can do is known once it runs, so the menu offers `/btw`, `/rename` and `/branch` until then, and they ask you to send a message first.
 
