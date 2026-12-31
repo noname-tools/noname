@@ -5,9 +5,10 @@
 //!
 //! Protocol: <https://agentclientprotocol.com>. noname offers no file system or terminal to the
 //! agent, so agents use their own tools. MCP servers are passed on to the agent, which connects
-//! them itself.
+//! them itself. noname's permission rules answer the requests they cover, see [`crate::rules`].
 
 mod mcp;
+mod wanted;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, Read, Write};
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 use super::{Call, Engine, Ev, Prompt, Reply, one, spawn_err, sv, tail};
 use crate::proc;
+use crate::rules::{self, Decision, Places, Rules};
 use crate::{Ln, St, Tk};
 
 /// What a request noname sent is waiting for.
@@ -30,6 +32,29 @@ enum Want {
     Load,
     Prompt,
     Other,
+}
+
+/// A permission request that waits for the user.
+struct Waiting {
+    /// The request id.
+    id: Value,
+    /// The options the agent offers.
+    opts: Vec<Value>,
+    /// The tool call it is about.
+    tool: Value,
+    /// The rules "always in this project" would write.
+    save: Vec<String>,
+}
+
+impl Waiting {
+    fn question(&self) -> Ev {
+        let what = question(&self.tool);
+        if self.save.is_empty() {
+            Ev::Ask(what)
+        } else {
+            Ev::AskRule(what, self.save.clone())
+        }
+    }
 }
 
 /// An ACP agent as an [`Engine`].
@@ -61,9 +86,14 @@ pub(crate) struct Acp {
     msg: String,
     think: String,
     tools: HashMap<String, Value>,
-    /// Permission questions waiting for the user, oldest first and shown one at a time: request
-    /// id, options and the question as the chat shows it.
-    asks: VecDeque<(Value, Vec<Value>, String)>,
+    /// Permission questions waiting for the user, oldest first and shown one at a time.
+    asks: VecDeque<Waiting>,
+    /// The tool calls a rule denied, with the line their block shows.
+    denied: HashMap<String, String>,
+    /// What was last said about a broken rules file.
+    warned: Option<String>,
+    /// Folder with the permission rules.
+    cfg: std::path::PathBuf,
     cmds: Vec<(String, String)>,
     model: String,
     env: Vec<std::path::PathBuf>,
@@ -109,6 +139,9 @@ impl Acp {
             think: String::new(),
             tools: HashMap::new(),
             asks: VecDeque::new(),
+            denied: HashMap::new(),
+            warned: None,
+            cfg: std::path::PathBuf::from(crate::sys::cfgdir()),
             cmds: vec![],
             model: String::new(),
             env: vec![],
@@ -277,6 +310,7 @@ impl Acp {
         self.msg.clear();
         self.think.clear();
         self.tools.clear();
+        self.denied.clear();
         let id = self.call(
             Want::Prompt,
             "session/prompt",
@@ -305,7 +339,7 @@ impl Acp {
 
     /// Cancels every permission question that waits for the user.
     fn unask(&mut self) {
-        while let Some((id, _, _)) = self.asks.pop_front() {
+        while let Some(Waiting { id, .. }) = self.asks.pop_front() {
             self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
         }
     }
@@ -448,25 +482,85 @@ impl Acp {
             self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
             return vec![];
         }
-        let opts = p["options"].as_array().cloned().unwrap_or_default();
-        let kind = sv(&t, "kind");
-        let edit = matches!(kind.as_str(), "edit" | "delete" | "move");
-        let auto = match self.mode {
-            3 | 4 => Some('y'),
-            1 if edit && !beyond(&t) => Some('y'),
-            2 if edit || kind == "execute" => Some('n'),
-            _ => None,
+        let w = Waiting {
+            id,
+            opts: p["options"].as_array().cloned().unwrap_or_default(),
+            tool: t,
+            save: vec![],
         };
-        if let Some(c) = auto {
-            self.choose(&id, &opts, c);
-            return vec![];
+        let mut out = vec![];
+        if let Some(w) = self.ruled(w, &mut out) {
+            if self.asks.is_empty() {
+                out.push(w.question());
+            }
+            self.asks.push_back(w);
         }
-        let what = question(&t);
-        self.asks.push_back((id, opts, what.clone()));
-        if self.asks.len() == 1 {
-            vec![Ev::Ask(what)]
-        } else {
-            vec![]
+        out
+    }
+
+    fn places(&self) -> Places {
+        Places {
+            cfg: self.cfg.clone(),
+            ..Places::here()
+        }
+    }
+
+    /// Answers the request `w` where the rules or the mode decide it, and hands it back where the
+    /// user has to.
+    fn ruled(&mut self, mut w: Waiting, out: &mut Vec<Ev>) -> Option<Waiting> {
+        let rules = Rules::load(&self.places());
+        if let Some(m) = rules.broken()
+            && self.warned.as_deref() != Some(m)
+        {
+            self.warned = Some(m.to_string());
+            out.push(Ev::Reply(format!("**permissions:** {m}")));
+        }
+        w.save = vec![];
+        match rules.decide(&wanted::request(&w.tool), self.mode) {
+            Decision::Run => self.choose(&w.id, &w.opts, 'y'),
+            Decision::RunByRule => {
+                let Some(once) = w.opts.iter().find(|o| o["kind"] == "allow_once") else {
+                    return Some(w);
+                };
+                let once = std::slice::from_ref(once).to_vec();
+                self.choose(&w.id, &once, 'y');
+            }
+            Decision::Denied(rule) => {
+                self.choose(&w.id, &w.opts, 'n');
+                out.push(self.deny(&w.tool, &rule));
+            }
+            Decision::Refused => self.choose(&w.id, &w.opts, 'n'),
+            Decision::Ask(save) => {
+                w.save = save;
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    /// The block of the tool call `t`, saying that `rule` denied it.
+    fn deny(&mut self, t: &Value, rule: &str) -> Ev {
+        let id = sv(t, "toolCallId");
+        if !self.tools.contains_key(&id) {
+            self.seg += 1;
+            self.think.clear();
+        }
+        self.tools.insert(id.clone(), t.clone());
+        self.denied
+            .insert(id.clone(), format!("denied by your rule {rule}"));
+        self.block(&id, t)
+    }
+
+    /// The chat block of the tool call `t` with the id `id`.
+    fn block(&self, id: &str, t: &Value) -> Ev {
+        let mut call = call(t);
+        if let Some(line) = self.denied.get(id) {
+            call.st = St::Err;
+            call.sum = one(line, 80);
+        }
+        Ev::Call {
+            key: format!("{}.{id}", self.turn),
+            call,
         }
     }
 
@@ -540,10 +634,7 @@ impl Acp {
                     }
                 };
                 self.tools.insert(key.clone(), t.clone());
-                vec![Ev::Call {
-                    key: format!("{}.{key}", self.turn),
-                    call: call(&t),
-                }]
+                vec![self.block(&key, &t)]
             }
             "plan" => vec![Ev::Todo(
                 u["entries"]
@@ -695,15 +786,6 @@ fn files(t: &Value) -> Vec<&str> {
         }
     }
     v
-}
-
-/// Whether the tool call `t` names a file the own agent asks about even in accept edits, or no file
-/// at all, so that nobody can tell.
-fn beyond(t: &Value) -> bool {
-    let v = files(t);
-    v.is_empty()
-        || v.iter()
-            .any(|p| super::native::tools::guarded(p, &[]).is_some())
 }
 
 /// The permission question for the tool call `t`. Unlike the chat line of the call it is not
@@ -929,6 +1011,7 @@ impl Engine for Acp {
         self.sid = None;
         self.primed = false;
         self.carry = None;
+        self.warned = None;
     }
 
     fn resume(&mut self, id: &str) {
@@ -979,19 +1062,31 @@ impl Engine for Acp {
         self.mcp_panel(act)
     }
 
-    fn answer(&mut self, c: char) -> Vec<Ev> {
+    fn answer(&mut self, mut c: char) -> Vec<Ev> {
         if let Some(out) = self.answered_server(c) {
             return out;
         }
-        let Some((id, opts, _)) = self.asks.pop_front() else {
+        let Some(w) = self.asks.pop_front() else {
             return vec![];
         };
-        self.choose(&id, &opts, c);
-        // the next waiting question takes the answered one's place
-        self.asks
-            .front()
-            .map(|(_, _, what)| vec![Ev::Ask(what.clone())])
-            .unwrap_or_default()
+        let mut out = vec![];
+        if c == 'p' && !w.save.is_empty() {
+            if let Err(m) = rules::remember(&self.places(), &w.save) {
+                let m = format!("**permissions:** the rule was not saved: {m}");
+                out.push(Ev::Reply(m));
+            }
+            c = 'y';
+        }
+        self.choose(&w.id, &w.opts, c);
+        // the next waiting question takes the answered one's place, unless the rules now answer it
+        while let Some(next) = self.asks.pop_front() {
+            if let Some(next) = self.ruled(next, &mut out) {
+                out.push(next.question());
+                self.asks.push_front(next);
+                break;
+            }
+        }
+        out
     }
 
     fn set_env(&mut self, dirs: Vec<std::path::PathBuf>) {
@@ -1043,6 +1138,7 @@ mod tests {
         let s = Sink::default();
         let mut e = Acp::new("opencode", vec![]);
         e.out = Some(Box::new(s.clone()));
+        e.cfg = "/nonexistent/noname-rules".into();
         e.call(Want::Init, "initialize", json!({}));
         let mut a = App::with_engine(Box::new(e)).expect("app");
         a.mode = mode;
@@ -1087,6 +1183,125 @@ mod tests {
             Some("ses_d6c268feeffeOIKPBbj1voSllE")
         );
         assert!(e.commands().iter().any(|(n, _)| n == "review"));
+    }
+
+    /// An agent in permission mode `mode` whose rules are those of the lists, in their own folder.
+    fn ruled(tag: &str, mode: usize, rules: Value) -> (App, Sink, crate::scratch::Scratch) {
+        let d = crate::scratch::Scratch::new(tag);
+        let text = json!({ "permissions": rules }).to_string();
+        std::fs::write(d.join("permissions.json"), text).expect("written");
+        let s = Sink::default();
+        let mut e = Acp::new("opencode", vec![]);
+        e.out = Some(Box::new(s.clone()));
+        e.cfg = d.path().to_path_buf();
+        e.call(Want::Init, "initialize", json!({}));
+        let mut a = App::with_engine(Box::new(e)).expect("app");
+        a.mode = mode;
+        a.inp = "go".into();
+        a.submit();
+        ready(&mut a);
+        (a, s, d)
+    }
+
+    /// Asks to run `command`, with the options of the kinds `options`.
+    fn run_request(a: &mut App, id: u64, command: &str, options: &[&str]) {
+        let options: Vec<Value> = options
+            .iter()
+            .map(|k| json!({"optionId": k, "name": k, "kind": k}))
+            .collect();
+        a.feed(
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+                "sessionId": "s1",
+                "toolCall": {"toolCallId": format!("c{id}"), "title": "Run", "kind": "execute",
+                    "rawInput": {"command": command}},
+                "options": options,
+            }}),
+        );
+    }
+
+    const ALL: [&str; 3] = ["allow_once", "allow_always", "reject_once"];
+
+    fn question_of(a: &App) -> Option<&crate::Ask> {
+        match a.bs.get(a.ask?)? {
+            B::Ask(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_deny_rule_rejects_the_request_and_says_so_on_the_call() {
+        let (mut a, s, _d) = ruled("acp-deny", 4, json!({"deny": ["Bash(rm *)"]}));
+        run_request(&mut a, 7, "ls && rm x", &ALL);
+        assert!(a.ask.is_none());
+        assert_eq!(outcome(&s, 7)["optionId"], "reject_once");
+        let line = |a: &App| {
+            a.bs.iter().find_map(|b| match b {
+                B::Tl(t) => Some((t.st, t.sum.clone())),
+                _ => None,
+            })
+        };
+        let want = Some((St::Err, "denied by your rule Bash(rm *)".to_string()));
+        assert_eq!(line(&a), want);
+        a.feed(
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "c7", "status": "failed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "rejected"}}]}}}),
+        );
+        assert_eq!(line(&a), want);
+    }
+
+    #[test]
+    fn an_allow_rule_answers_once_and_never_always() {
+        let (mut a, s, _d) = ruled("acp-allow", 0, json!({"allow": ["Bash(ls *)"]}));
+        run_request(&mut a, 7, "ls -l", &["allow_always", "allow_once"]);
+        assert!(a.ask.is_none());
+        assert_eq!(outcome(&s, 7)["optionId"], "allow_once");
+        run_request(&mut a, 8, "ls -l", &["allow_always", "reject_once"]);
+        assert!(question_of(&a).is_some_and(|k| k.save.is_empty()));
+    }
+
+    #[test]
+    fn an_ask_rule_asks_in_auto_mode() {
+        let (mut a, _s, _d) = ruled("acp-ask", 3, json!({"ask": ["Bash(git push *)"]}));
+        run_request(&mut a, 7, "ls", &ALL);
+        assert!(a.ask.is_none());
+        run_request(&mut a, 8, "git push", &ALL);
+        assert!(question_of(&a).is_some_and(|k| k.save.is_empty()));
+    }
+
+    #[test]
+    fn p_saves_the_rule_and_answers_the_waiting_requests_it_covers() {
+        let (mut a, s, d) = ruled("acp-save", 0, json!({}));
+        run_request(&mut a, 7, "cargo test", &ALL);
+        run_request(&mut a, 8, "cargo test -p x", &ALL);
+        run_request(&mut a, 9, "cargo build", &ALL);
+        let save = question_of(&a).map(|k| k.save.clone());
+        assert_eq!(save, Some(vec!["Bash(cargo test *)".to_string()]));
+        a.answer('p');
+        assert_eq!(outcome(&s, 7)["optionId"], "allow_once");
+        assert_eq!(outcome(&s, 8)["optionId"], "allow_once");
+        let next = question_of(&a).map(|k| k.cmd.clone());
+        assert!(next.is_some_and(|c| c.contains("cargo build")));
+        let places = Places {
+            cfg: d.path().to_path_buf(),
+            ..Places::here()
+        };
+        let text = std::fs::read_to_string(places.project()).expect("written");
+        assert!(text.contains("Bash(cargo test *)"), "{text}");
+    }
+
+    #[test]
+    fn a_broken_rules_file_is_said_once_and_asks_in_bypass() {
+        let (mut a, _s, d) = ruled("acp-broken", 4, json!({}));
+        std::fs::write(d.join("permissions.json"), "{").expect("written");
+        run_request(&mut a, 7, "ls", &ALL);
+        a.answer('n');
+        run_request(&mut a, 8, "ls", &ALL);
+        assert!(a.ask.is_some());
+        let told =
+            a.bs.iter()
+                .filter(|b| matches!(b, B::T(t) | B::Sys(t) if t.contains("broken")));
+        assert_eq!(told.count(), 1);
     }
 
     fn ready(a: &mut App) {
