@@ -390,6 +390,16 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     })
 }
 
+/// Writes `v` as one line to a child's stdin and lets go of it when that fails; a dead child is
+/// noticed through its closed output, not here.
+pub(crate) fn send_line(out: &mut Option<Box<dyn io::Write + Send>>, v: &Value) {
+    if let Some(o) = out
+        && o.write_all(format!("{v}\n").as_bytes()).is_err()
+    {
+        *out = None;
+    }
+}
+
 /// The value of string key `k` in `v`, or "".
 pub(crate) fn sv(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()

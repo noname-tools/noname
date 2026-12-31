@@ -191,12 +191,7 @@ impl Acp {
     }
 
     fn write(&mut self, v: &Value) {
-        if let Some(o) = &mut self.out {
-            // a dead agent is noticed through its closed output, not here
-            if o.write_all(format!("{v}\n").as_bytes()).is_err() {
-                self.out = None;
-            }
-        }
+        super::send_line(&mut self.out, v);
     }
 
     fn call(&mut self, w: Want, method: &str, params: Value) -> u64 {
