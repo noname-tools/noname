@@ -2271,6 +2271,7 @@ impl App {
             },
             Setting::MoveFolder => sweep::folder(),
             Setting::CodeMode => on(claude::defcode()),
+            Setting::AutoCompact => on(engine::native::compact::auto()),
             Setting::Profile => claude::defprofile().unwrap_or_else(|| "default".into()),
             Setting::CheckUpdates => {
                 if self.ups.is_empty() {
@@ -2355,6 +2356,11 @@ impl App {
             Setting::Layout(j) => {
                 let n = LAYOUT[j].1.len();
                 setlay(j, (lay(j) + 1) % n);
+            }
+            Setting::AutoCompact => {
+                let v = !engine::native::compact::auto();
+                engine::native::compact::set_auto(v);
+                self.toast(format!("auto compact  {}", on(v)));
             }
             Setting::RightClickPaste => {
                 let v = !rclick();
@@ -5516,6 +5522,8 @@ pub enum Setting {
     RightClickPaste,
     /// Window opacity.
     Opacity,
+    /// Whether noname's own agent compacts before its context is full.
+    AutoCompact,
     /// Free token total in the footer.
     FreeTokens,
     /// Claude token total in the footer.
@@ -5546,6 +5554,7 @@ impl Setting {
             Setting::Layout(j) => LAYOUT[j].0,
             Setting::RightClickPaste => "right-click paste",
             Setting::Opacity => "opacity",
+            Setting::AutoCompact => "auto compact",
             Setting::FreeTokens => "free token count",
             Setting::ClaudeTokens => "claude token count",
             Setting::SessionFiles => "session files on /clear",
@@ -5570,7 +5579,7 @@ fn shown_settings(free_tokens: bool, claude_tokens: bool) -> Vec<Setting> {
 }
 
 /// All rows of the `/noname` settings menu, top to bottom; [`App::settings`] leaves out the ones that do not apply.
-pub const SETTINGS: [Setting; 24] = [
+pub const SETTINGS: [Setting; 25] = [
     Setting::Updates,
     Setting::Theme,
     Setting::DefaultEngine,
@@ -5594,6 +5603,7 @@ pub const SETTINGS: [Setting; 24] = [
     Setting::MoveFolder,
     Setting::CodeMode,
     Setting::Profile,
+    Setting::AutoCompact,
     Setting::CheckUpdates,
 ];
 
@@ -6529,6 +6539,7 @@ mod settings_tests {
                 "move folder",
                 "code mode at start",
                 "profile at start",
+                "auto compact",
                 "check for updates",
             ]
         );

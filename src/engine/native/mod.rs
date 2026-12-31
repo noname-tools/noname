@@ -3,10 +3,15 @@
 //! (`prov`), sessions are JSON lines files that can be resumed.
 
 pub(crate) mod api;
+mod ask;
+pub(crate) mod compact;
 mod facts;
 pub(crate) mod http;
 mod mcp;
+mod prompt;
 pub(crate) mod prov;
+mod sessions;
+mod side;
 pub(crate) mod tools;
 
 use std::collections::HashSet;
@@ -18,7 +23,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Call, Engine, Ev, Prompt, Reply, one, skills};
+use super::{Call, Can, Engine, Ev, Prompt, Reply, Version, one, skills};
 use crate::St;
 use crate::rules::{self, Gate, Kind, Places, Rules, Ruling};
 use tools::{Need, Peek};
@@ -85,6 +90,14 @@ pub(crate) struct Native {
     panel: Option<u64>,
     /// The server `/mcp` asked about.
     trusting: Option<String>,
+    /// The name of the session given with `/rename`, or "".
+    title: String,
+    /// What the providers' model lists say about their models.
+    facts: facts::Cache,
+    /// How full the session's context is.
+    meter: Arc<Mutex<compact::Meter>>,
+    /// The `/btw` question being answered.
+    side: Option<side::Side>,
 }
 
 /// Folder for native sessions: `noname\sessions` under `LOCALAPPDATA` on Windows, otherwise
@@ -109,7 +122,7 @@ fn cut(hist: &[Value], back: usize) -> Result<usize, String> {
     let users: Vec<usize> = hist
         .iter()
         .enumerate()
-        .filter(|(_, m)| m["role"] == "user")
+        .filter(|(_, m)| m["role"] == "user" && !compact::is_summary(m))
         .map(|(i, _)| i)
         .collect();
     users
@@ -117,6 +130,9 @@ fn cut(hist: &[Value], back: usize) -> Result<usize, String> {
         .checked_sub(back)
         .and_then(|k| users.get(k).copied())
         .ok_or_else(|| {
+            if hist.iter().any(compact::is_summary) {
+                return "/compact summarized that message, rewind to a later one".into();
+            }
             format!(
                 "the session has {} messages, the chat {back} to drop",
                 users.len()
@@ -206,35 +222,6 @@ fn close_calls(hist: &mut Vec<Value>) {
             i += 1;
         }
     }
-}
-
-/// Reads a session file: (working folder, model, messages).
-fn load(p: &std::path::Path) -> Option<(String, String, Vec<Value>)> {
-    // lint-allow(swallowed-error): the callers report a missing session themselves or skip the file
-    let t = std::fs::read_to_string(p).ok()?;
-    let mut ls = t.lines();
-    let meta: Value = serde_json::from_str(ls.next()?).ok()?;
-    let msgs = ls.filter_map(|l| serde_json::from_str(l).ok()).collect();
-    let f = |k: &str| meta[k].as_str().unwrap_or("").to_string();
-    Some((f("cwd"), f("model"), msgs))
-}
-
-/// The newest session in the folder `d` that was started in the working folder.
-fn latest(d: &std::path::Path) -> Option<String> {
-    let here = cwd();
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(d)
-        // lint-allow(swallowed-error): no sessions folder yet means there is no session to continue
-        .ok()?
-        .flatten()
-        // a save cut short by a kill leaves its temporary file behind
-        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    v.sort();
-    v.iter()
-        .rev()
-        .find(|(_, p)| load(p).is_some_and(|(c, _, _)| c == here))
-        .and_then(|(_, p)| Some(p.file_stem()?.to_str()?.to_string()))
 }
 
 /// An agent profile: `<config>/agents/<name>.md` with optional `model:` and `tools:` lines
@@ -342,8 +329,13 @@ fn defs_for(a: Option<&Agent>) -> Value {
     }
 }
 
-/// The system prompt: the setting, the project's agent rules and the available skills.
-fn system(skills: &[(String, String, PathBuf)], agent: Option<&Agent>) -> String {
+/// The system prompt: the setting, the project's rules as (file name, text) and the available
+/// skills.
+fn system(
+    skills: &[(String, String, PathBuf)],
+    agent: Option<&Agent>,
+    rules: Option<&(&str, String)>,
+) -> String {
     let mut s = format!(
         "You are a coding agent running in noname, a terminal UI. Working folder: {}. OS: {}. Date: {}.\n\
          Use the tools to read files, change them and run commands. Read before you edit. \
@@ -352,17 +344,8 @@ fn system(skills: &[(String, String, PathBuf)], agent: Option<&Agent>) -> String
         std::env::consts::OS,
         date(now())
     );
-    for f in ["AGENTS.md", "CLAUDE.md"] {
-        match std::fs::read(f) {
-            // a letter that is not UTF-8 is replaced, so it does not hide the rules
-            Ok(b) => {
-                let t: String = String::from_utf8_lossy(&b).chars().take(20_000).collect();
-                s.push_str(&format!("\n\n# Project rules ({f})\n\n{t}"));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => crate::report(format!("{f} could not be read: {}", crate::sys::why(&e))),
-        }
+    if let Some((f, t)) = rules {
+        s.push_str(&format!("\n\n# Project rules ({f})\n\n{t}"));
     }
     if !skills.is_empty() {
         s.push_str("\n\n");
@@ -409,6 +392,12 @@ fn folder_key(d: &Path) -> String {
     format!("read:{}", d.display())
 }
 
+/// What is remembered for a rules file that leads to `p`, and whether it may be read.
+fn rules_key(p: &Peek, may: bool) -> String {
+    let (Peek::Secret(f) | Peek::Outside(f)) = p;
+    format!("{}rules:{}", if may { "" } else { "no-" }, f.display())
+}
+
 fn holds_home(d: &Path) -> bool {
     d.parent().is_none()
         || Path::new(&crate::sys::home())
@@ -427,7 +416,14 @@ fn peek_key(p: &Peek) -> String {
 struct Turn {
     spec: String,
     tools: Value,
+    /// The system prompt, built when the turn starts.
     sys: String,
+    skills: Vec<(String, String, PathBuf)>,
+    agent: Option<Agent>,
+    /// The effort level picked in noname, or "".
+    effort: String,
+    facts: facts::Cache,
+    meter: Arc<Mutex<compact::Meter>>,
     free: Vec<PathBuf>,
     ctl: Arc<Ctl>,
     always: Arc<Mutex<HashSet<String>>>,
@@ -519,13 +515,114 @@ impl Turn {
         }
     }
 
-    fn run(self) {
-        let mut sys = self.sys.clone();
+    /// Whether the project rules that lead to `p` may go into the prompt, decided like a read of
+    /// that file; asks the user once per session where the permission rules leave it open.
+    fn may_read_rules(&self, file: &str, p: &Peek) -> bool {
+        let (Peek::Secret(f) | Peek::Outside(f)) = p;
+        let rules = self.load_rules();
+        let mode = rules.mode(self.ctl.mode.load(Ordering::Relaxed));
+        let req = tools::request("read", &json!({"path": f}));
+        let ruling = rules.judge(&req, mode);
+        let keep = |may| {
+            if let Ok(mut s) = self.always.lock() {
+                s.insert(rules_key(p, may));
+            }
+            may
+        };
+        match rules::settle(
+            &ruling,
+            mode,
+            req.kind == Kind::Reads,
+            allowed(mode, Need::Peek),
+        ) {
+            Gate::Denied(_) | Gate::Refused(_) => return false,
+            Gate::Run => return keep(true),
+            Gate::Ask => {}
+        }
+        let known = |may| {
+            self.always
+                .lock()
+                .is_ok_and(|s| s.contains(&rules_key(p, may)))
+        };
+        if ruling == Ruling::Open && (known(true) || known(false)) {
+            return known(true);
+        }
+        let what = format!(
+            "read {} as project rules, {file} links there",
+            tools::shown(f)
+        );
+        let save = rules.offer(&req, mode);
+        match self.ask(what, save.clone()) {
+            Some('p') if !save.is_empty() => self.remember(&save),
+            Some('n') => return keep(false),
+            Some(_) => {}
+            None => return false,
+        }
+        keep(true)
+    }
+
+    /// The provider, the model and the key the turn talks to.
+    fn reach(&self) -> Result<(prov::Prov, String, String), String> {
+        let (p, model) = prov::split(&self.spec)?;
+        if p.url.is_empty() {
+            return Err(format!(
+                "no provider `{}`  ·  built in: {}, or add one as a file in {}",
+                p.name,
+                prov::names().join(", "),
+                crate::engine::reg::dir()
+            ));
+        }
+        if model.is_empty() {
+            return Err(format!(
+                "no model is picked  ·  type /model {}/MODEL (list them with /models {})",
+                p.name, p.name
+            ));
+        }
+        p.context.clone()?;
+        let key = prov::key(&p)?;
+        Ok((p, model, key))
+    }
+
+    /// The effort level to send to `p`, unless its provider or the model does not take it; that is
+    /// said once.
+    fn effort_for(&self, p: &prov::Prov, model: &str, facts: &facts::Facts) -> Option<String> {
+        if self.effort.is_empty() {
+            return None;
+        }
+        let Ok(mut m) = self.meter.lock() else {
+            return None;
+        };
+        if m.no_effort.contains(&self.spec) {
+            return None;
+        }
+        if facts
+            .efforts
+            .as_ref()
+            .is_some_and(|l| !l.contains(&self.effort))
+        {
+            m.no_effort.insert(self.spec.clone());
+            self.ev(Ev::Reply(format!(
+                "**{}:** {model} does not take effort {}, asked without it",
+                p.name, self.effort
+            )));
+            return None;
+        }
+        Some(self.effort.clone())
+    }
+
+    fn read_rules(&mut self) {
+        let rules = prompt::rules(|f, p| self.may_read_rules(f, p));
+        self.sys = system(&self.skills, self.agent.as_ref(), rules.as_ref());
         let extra = self.load_rules();
         if !extra.extra().is_empty() {
             let v: Vec<String> = extra.extra().iter().map(|d| tools::shown(d)).collect();
-            sys.push_str(&format!("\n\nYou may also work in: {}", v.join(", ")));
+            self.sys
+                .push_str(&format!("\n\nYou may also work in: {}", v.join(", ")));
         }
+    }
+
+    fn run(mut self) {
+        self.read_rules();
         let mut tok = 0u64;
         let mut cuts = 0;
         self.meet_servers();
@@ -539,42 +636,26 @@ impl Turn {
                 )));
                 break;
             }
-            let (p, model) = match prov::split(&self.spec) {
+            let (p, model, key) = match self.reach() {
                 Ok(x) => x,
                 Err(m) => {
                     self.ev(Ev::Err(format!("native did not answer: {m}")));
                     break;
                 }
             };
-            if p.url.is_empty() {
-                self.ev(Ev::Err(format!(
-                    "native did not answer: no provider `{}`  ·  built in: {}, or add one as a file in {}",
-                    p.name,
-                    prov::names().join(", "),
-                    crate::engine::reg::dir()
-                )));
+            let facts = facts::of(&self.facts, &p, &key, &model);
+            let compacted = self.make_room(&p, &model, &key, &facts);
+            tok = tok.saturating_add(compacted.unwrap_or(0));
+            if self.stopped() {
                 break;
             }
-            if model.is_empty() {
-                self.ev(Ev::Err(format!(
-                    "native did not answer: no model is picked  ·  type /model {}/MODEL (list them with /models {})",
-                    p.name, p.name
-                )));
-                break;
-            }
-            let key = match prov::key(&p) {
-                Ok(k) => k,
-                Err(m) => {
-                    self.ev(Ev::Err(format!("native did not answer: {m}")));
-                    break;
-                }
-            };
-            let mut msgs = vec![json!({"role": "system", "content": sys})];
+            let effort = self.effort_for(&p, &model, &facts);
+            let mut msgs = vec![json!({"role": "system", "content": self.sys})];
             if let Ok(h) = self.ctl.hist.lock() {
                 msgs.extend(h.iter().cloned());
             }
             let offered = self.offered();
-            let body = match api::request(&p, &model, &msgs, &offered, None) {
+            let body = match api::request(&p, &model, &msgs, &offered, effort.as_deref()) {
                 Ok(b) => b,
                 Err(m) => {
                     self.ev(Ev::Err(format!("native did not answer: {m}")));
@@ -622,6 +703,17 @@ impl Turn {
             };
             st.end(status);
             if let Some(e) = &st.err {
+                if let Some(l) = effort.filter(|_| ask::refuses_effort(status, e)) {
+                    if let Ok(mut m) = self.meter.lock() {
+                        m.no_effort.insert(self.spec.clone());
+                    }
+                    self.ev(Ev::Reply(format!(
+                        "**{}:** does not take effort {l} ({}), asked again without it",
+                        p.name,
+                        one(e, 200)
+                    )));
+                    continue;
+                }
                 self.ev(Ev::Err(format!(
                     "{} did not answer: {}",
                     p.name,
@@ -632,6 +724,7 @@ impl Turn {
             tok = tok.saturating_add(st.tok);
             let cut = st.drop_cut_calls();
             self.finish(&st);
+            self.measure(&st, &facts, compacted.is_some());
             if st.calls.is_empty() {
                 if let Some(l) = st.cut {
                     self.ev(Ev::Reply(format!(
@@ -676,6 +769,22 @@ impl Turn {
             self.ev(Ev::Recap { tok, secs: None });
         }
         self.ev(Ev::Done);
+    }
+
+    /// Keeps and reports how full the context is after the answer `st`.
+    fn measure(&self, st: &api::Step, facts: &facts::Facts, compacted: bool) {
+        let Some(used) = st.context else { return };
+        let len = self.ctl.hist.lock().map_or(0, |h| h.len());
+        if let Ok(mut m) = self.meter.lock() {
+            m.used = Some((used, len));
+        }
+        self.ev(Ev::Context {
+            used: Some(used),
+            window: facts.window,
+        });
+        if compacted && facts.window.is_some_and(|w| compact::Meter::full(used, w)) {
+            self.give_up();
+        }
     }
 
     fn refuse_cut(&self, provider: &str, c: &api::Ask, limit: &str) -> String {
@@ -819,11 +928,16 @@ impl Native {
             mcp: Arc::new(crate::mcp::Hub::new(crate::mcp::Paths::here())),
             panel: None,
             trusting: None,
+            title: String::new(),
+            facts: facts::Cache::default(),
+            meter: Arc::default(),
+            side: None,
         };
         if let Some(a) = agent_name {
             n.use_agent(&a);
         }
-        if let Some(id) = sid.or_else(|| last.then(|| latest(&sdir())).flatten()) {
+        if let Some(id) = sid.or_else(|| last.then(|| sessions::latest(&sdir(), &cwd())).flatten())
+        {
             n.resume(&id);
         }
         n
@@ -872,20 +986,32 @@ impl Native {
         self.save();
     }
 
-    /// Makes session `id` with `model` and messages `msgs` the current one.
-    fn open(&mut self, id: &str, model: String, mut msgs: Vec<Value>) {
+    /// Makes the saved session `s` with id `id` the current one.
+    fn open(&mut self, id: &str, s: sessions::Saved) {
+        let sessions::Saved {
+            model,
+            title,
+            context,
+            mut msgs,
+            ..
+        } = s;
         // a turn still running belongs to the old session; neither its history nor its events
         // must end up in this one
         if self.ctl.is_some() {
             self.stop();
         }
         self.always = Arc::default();
+        self.meter = Arc::default();
+        self.side = None;
         if !self.fixed && !model.is_empty() {
             self.spec = model;
         }
         for m in &msgs {
             let t = m["content"].as_str().unwrap_or("").trim();
             match m["role"].as_str() {
+                Some("user") if compact::is_summary(m) => self.note(Ev::Sys(
+                    "earlier messages were summarized by /compact".into(),
+                )),
                 // every user message gets a chat block, so a rewind counts the same messages
                 Some("user") => self.note(Ev::User(user_text(&m["content"]))),
                 Some("assistant") if !t.is_empty() => self.note(Ev::Reply(t.to_string())),
@@ -894,8 +1020,62 @@ impl Native {
         }
         // sessions saved before stopped turns were closed can still end in an open tool call
         close_calls(&mut msgs);
+        if let Some(used) = context {
+            if let Ok(mut m) = self.meter.lock() {
+                m.used = Some((used, msgs.len()));
+            }
+            self.note(Ev::Context {
+                used: Some(used),
+                window: self.facts_now().window,
+            });
+        }
+        self.note(Ev::Title(title.clone()));
+        self.title = title;
         self.hist = msgs;
         self.sid = id.to_string();
+    }
+
+    /// What is known about the model that runs, without asking for it.
+    fn facts_now(&self) -> facts::Facts {
+        match prov::split(&self.spec) {
+            Ok((p, model)) => facts::known(&self.facts, &p, &model),
+            Err(m) => {
+                crate::report(m);
+                facts::Facts::default()
+            }
+        }
+    }
+
+    /// The history as it is now, also in the middle of a turn.
+    fn history(&self) -> Vec<Value> {
+        let mut h = self
+            .ctl
+            .as_ref()
+            .and_then(|c| c.hist.lock().ok().map(|h| h.clone()))
+            .unwrap_or_else(|| self.hist.clone());
+        close_calls(&mut h);
+        h
+    }
+
+    /// The project rules as far as they go without a new question to the user.
+    fn rules_now(&self) -> Option<(&'static str, String)> {
+        let denied = Rules::load(&self.places());
+        prompt::rules(|_, p| {
+            let (Peek::Secret(f) | Peek::Outside(f)) = p;
+            !denied.hides(f)
+                && self
+                    .always
+                    .lock()
+                    .is_ok_and(|s| s.contains(&rules_key(p, true)))
+        })
+    }
+
+    /// Where the permission rules of this session are.
+    fn places(&self) -> Places {
+        Places {
+            cfg: self.cfg.clone(),
+            ..Places::here()
+        }
     }
 
     fn note(&self, e: Ev) {
@@ -913,7 +1093,14 @@ impl Native {
             self.note(unsaved("this session was not saved", &e, d));
             return;
         }
-        let mut s = json!({"cwd": cwd(), "model": self.spec, "t": now()}).to_string();
+        let mut meta = json!({"cwd": cwd(), "model": self.spec, "t": now()});
+        if !self.title.is_empty() {
+            meta["title"] = json!(self.title);
+        }
+        if let Some((used, _)) = self.meter.lock().ok().and_then(|m| m.used) {
+            meta["ctx"] = json!(used);
+        }
+        let mut s = meta.to_string();
         for m in &self.hist {
             s.push('\n');
             s.push_str(&m.to_string());
@@ -930,6 +1117,33 @@ impl Native {
                 p.push(unsaved("this session was not saved", &e, &d));
             }
         });
+    }
+
+    /// A turn of the current session.
+    fn turn(&self, ctl: Arc<Ctl>, tx: Sender<Ev>, ans: Receiver<char>, effort: &str) -> Turn {
+        let listed = skills(&self.skills);
+        Turn {
+            spec: self.spec.clone(),
+            tools: defs_for(self.agent.as_ref()),
+            sys: String::new(),
+            free: tools::free_roots(&self.skills, &listed),
+            skills: listed,
+            agent: self.agent.clone(),
+            effort: effort.to_string(),
+            facts: self.facts.clone(),
+            meter: self.meter.clone(),
+            ctl,
+            always: self.always.clone(),
+            tx,
+            ans,
+            mcp: mcp::for_agent(&self.mcp, self.agent.as_ref()),
+            only: self
+                .agent
+                .as_ref()
+                .map_or_else(Vec::new, |a| a.tools.clone()),
+            rules: self.places(),
+            told: std::cell::Cell::new(false),
+        }
     }
 
     /// Lists the models of `p` in the background.
@@ -993,7 +1207,7 @@ impl Engine for Native {
 
     fn send(&mut self, p: &Prompt) -> Result<(), String> {
         if self.sid.is_empty() {
-            self.sid = format!("{:x}{:04x}", now(), std::process::id() & 0xffff);
+            self.sid = sessions::new_id(&self.dir, now(), "");
         }
         let content = if p.imgs.is_empty() {
             json!(p.text)
@@ -1014,27 +1228,7 @@ impl Engine for Native {
         let (atx, arx) = channel();
         let ctl = Ctl::new(self.hist.clone(), atx, p.mode);
         self.ctl = Some(ctl.clone());
-        let listed = skills(&self.skills);
-        let t = Turn {
-            spec: self.spec.clone(),
-            tools: defs_for(self.agent.as_ref()),
-            sys: system(&listed, self.agent.as_ref()),
-            free: tools::free_roots(&self.skills, &listed),
-            ctl,
-            always: self.always.clone(),
-            tx,
-            ans: arx,
-            mcp: mcp::for_agent(&self.mcp, self.agent.as_ref()),
-            only: self
-                .agent
-                .as_ref()
-                .map_or_else(Vec::new, |a| a.tools.clone()),
-            rules: Places {
-                cfg: self.cfg.clone(),
-                ..Places::here()
-            },
-            told: std::cell::Cell::new(false),
-        };
+        let t = self.turn(ctl, tx, arx, p.effort);
         std::thread::spawn(move || t.run());
         self.rx = Some(rx);
         Ok(())
@@ -1047,6 +1241,13 @@ impl Engine for Native {
             .map(|mut p| std::mem::take(&mut *p))
             .unwrap_or_default();
         out.extend(self.hear_servers());
+        if let Some(side) = &self.side {
+            let (v, over) = side.poll();
+            out.extend(v);
+            if over {
+                self.side = None;
+            }
+        }
         let evs: Vec<Ev> = match &self.rx {
             Some(r) => r.try_iter().collect(),
             None => return out,
@@ -1081,22 +1282,25 @@ impl Engine for Native {
         self.stop();
         self.hist.clear();
         self.sid.clear();
+        self.title.clear();
         self.always = Arc::default();
+        self.meter = Arc::default();
+        self.side = None;
     }
 
     fn resume(&mut self, id: &str) {
         // its last lines may still be on their way
         self.disk.wait(WRITTEN);
         let f = self.dir.join(format!("{id}.jsonl"));
-        let mut got = load(&f);
+        let mut got = sessions::load(&f);
         if self.ctl.is_some() && (self.sid == id || got.is_some()) {
             // the end of the running turn belongs to its session
             self.stop();
             self.disk.wait(WRITTEN);
-            got = load(&f);
+            got = sessions::load(&f);
         }
         match got {
-            Some((_, model, msgs)) => self.open(id, model, msgs),
+            Some(s) => self.open(id, s),
             None => self.note(Ev::Sys(format!("no native session {id}"))),
         }
     }
@@ -1116,6 +1320,14 @@ impl Engine for Native {
         }
         let cut = cut(&self.hist, back)?;
         self.hist.truncate(cut);
+        if let Ok(mut m) = self.meter.lock() {
+            m.used = None;
+            m.stuck = false;
+        }
+        self.note(Ev::Context {
+            used: None,
+            window: None,
+        });
         self.save();
         Ok(None)
     }
@@ -1206,19 +1418,6 @@ impl Engine for Native {
                 }));
                 Reply::Toast("agents".into())
             }
-            "skills" => {
-                let s = skills(&self.skills);
-                let t = if s.is_empty() {
-                    "no environment skills (start with `noname <env>`)".to_string()
-                } else {
-                    s.iter()
-                        .map(|(n, d, _)| format!("- **{n}**: {d}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                self.note(Ev::Reply(t));
-                Reply::Toast("skills".into())
-            }
             _ => Reply::Unknown,
         }
     }
@@ -1228,7 +1427,6 @@ impl Engine for Native {
             ("model", "show or switch: /model PROVIDER/MODEL"),
             ("models", "list models: /models [PROVIDER]"),
             ("providers", "configured providers and their keys"),
-            ("skills", "skills from the environment"),
             ("agent", "show or switch the agent profile: /agent NAME"),
             ("agents", "list agent profiles"),
         ]
@@ -1243,6 +1441,128 @@ impl Engine for Native {
 
     fn set_env(&mut self, dirs: Vec<PathBuf>) {
         self.skills = dirs;
+    }
+
+    fn can(&self, _c: Can) -> bool {
+        true
+    }
+
+    fn compact(&mut self, keep: &str) -> Result<(), String> {
+        if self.hist.is_empty() {
+            return Err("nothing to compact yet".into());
+        }
+        let (tx, rx) = channel();
+        let (atx, arx) = channel();
+        let ctl = Ctl::new(self.hist.clone(), atx, 0);
+        self.ctl = Some(ctl.clone());
+        let mut t = self.turn(ctl, tx, arx, "");
+        let rules = self.rules_now();
+        t.sys = system(&t.skills, t.agent.as_ref(), rules.as_ref());
+        let keep = keep.to_string();
+        std::thread::spawn(move || t.compact_now(&keep));
+        self.rx = Some(rx);
+        Ok(())
+    }
+
+    fn context(&mut self) {
+        let skills = skills(&self.skills);
+        let (agent, rules) = (self.agent.clone(), self.rules_now());
+        let (spec, hist, pend) = (self.spec.clone(), self.history(), self.pend.clone());
+        let (cache, used) = (
+            self.facts.clone(),
+            self.meter.lock().ok().and_then(|m| m.size(&hist)),
+        );
+        // the window may have to be asked for
+        std::thread::spawn(move || {
+            let window = match prov::split(&spec) {
+                Ok((p, model)) if !p.url.is_empty() => match prov::key(&p) {
+                    Ok(key) => facts::of(&cache, &p, &key, &model).window,
+                    Err(_) => facts::known(&cache, &p, &model).window,
+                },
+                _ => None,
+            };
+            let tools = defs_for(agent.as_ref());
+            let parts = prompt::Parts {
+                skills: &skills,
+                agent: agent.as_ref(),
+                rules,
+                tools: &tools,
+                hist: &hist,
+            };
+            if let Ok(mut q) = pend.lock() {
+                q.push(Ev::Reply(prompt::report(&parts, window, used)));
+            }
+        });
+    }
+
+    fn effort_levels(&self) -> Vec<String> {
+        self.facts_now()
+            .efforts
+            .unwrap_or_else(|| crate::EFF.iter().map(|e| e.to_string()).collect())
+    }
+
+    fn effort_changed(&mut self) {
+        if let Ok(mut m) = self.meter.lock() {
+            m.no_effort.clear();
+        }
+    }
+
+    fn btw(&mut self, q: &str, effort: &str) -> Result<(), String> {
+        let skills = skills(&self.skills);
+        let rules = self.rules_now();
+        self.side = Some(side::Side::start(side::Question {
+            spec: self.spec.clone(),
+            sys: system(&skills, self.agent.as_ref(), rules.as_ref()),
+            hist: self.history(),
+            text: q.to_string(),
+            effort: effort.to_string(),
+            meter: self.meter.clone(),
+        }));
+        Ok(())
+    }
+
+    fn btw_close(&mut self) {
+        self.side = None;
+    }
+
+    fn rename(&mut self, title: &str) -> Result<(), String> {
+        if self.sid.is_empty() {
+            return Err("nothing to name yet, send a message first".into());
+        }
+        self.title = title.to_string();
+        self.save();
+        self.note(Ev::Title(title.to_string()));
+        Ok(())
+    }
+
+    fn branch(&mut self, name: &str) -> Result<(), String> {
+        if self.sid.is_empty() || self.hist.is_empty() {
+            return Err("nothing to branch yet".into());
+        }
+        // the old session is saved once more, as its last save may still have failed
+        self.save();
+        let from = self.sid.clone();
+        self.sid = sessions::new_id(&self.dir, now(), &from);
+        if !name.is_empty() {
+            self.title = name.to_string();
+        }
+        self.save();
+        self.note(Ev::Title(self.title.clone()));
+        self.note(Ev::Branched { from });
+        Ok(())
+    }
+
+    fn lists_sessions(&self) -> bool {
+        true
+    }
+
+    fn sessions(&self) -> Result<super::List, String> {
+        let (dir, here, current) = (self.dir.clone(), cwd(), self.sid.clone());
+        Ok(Box::new(move || Ok(sessions::list(&dir, &here, &current))))
+    }
+
+    fn version(&self) -> Version {
+        Version::Known(concat!("noname ", env!("CARGO_PKG_VERSION")).into())
     }
 }
 
@@ -1300,7 +1620,7 @@ fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
     ];
     if status == 413 || (status == 400 && long.iter().any(|w| l.contains(w))) {
         return format!(
-            "the chat is too long for this model ({e})  ·  /clear starts a new one, /model picks one with more room"
+            "the chat is too long for this model ({e})  ·  /compact shortens it, /clear starts a new one, /model picks one with more room"
         );
     }
     match status {
@@ -1421,7 +1741,7 @@ mod tests {
             (v[0].0.as_str(), v[0].1.as_str()),
             ("deep-research", "Dig deep.")
         );
-        assert!(system(&v, None).contains("- deep-research: Dig deep."));
+        assert!(system(&v, None, None).contains("- deep-research: Dig deep."));
     }
 
     #[test]
@@ -1436,7 +1756,8 @@ mod tests {
         let t = defs_for(Some(&a));
         assert_eq!(t.as_array().unwrap().len(), 3);
         assert!(
-            system(&[], Some(&a)).ends_with("# You are the agent \"reviewer\"\n\nReview only.")
+            system(&[], Some(&a), None)
+                .ends_with("# You are the agent \"reviewer\"\n\nReview only.")
         );
         let c = parse_agent("claude", "---\ntools: Read, Grep, Bash(git:*)\n---\n");
         let defs = defs_for(Some(&c));
@@ -1461,9 +1782,12 @@ mod tests {
             "{\"cwd\":\"/w\",\"model\":\"ollama/q\",\"t\":1}\n{\"role\":\"user\",\"content\":\"hi\"}\nnot json\n",
         )
         .unwrap();
-        let (c, m, msgs) = load(&f).unwrap();
-        assert_eq!((c.as_str(), m.as_str(), msgs.len()), ("/w", "ollama/q", 1));
-        assert!(load(&d.join("missing.jsonl")).is_none());
+        let s = sessions::load(&f).unwrap();
+        assert_eq!(
+            (s.cwd.as_str(), s.model.as_str(), s.msgs.len()),
+            ("/w", "ollama/q", 1)
+        );
+        assert!(sessions::load(&d.join("missing.jsonl")).is_none());
     }
 
     #[test]
@@ -1521,6 +1845,10 @@ mod tests {
             mcp: Arc::new(crate::mcp::Hub::new(crate::mcp::Paths::here())),
             panel: None,
             trusting: None,
+            title: String::new(),
+            facts: facts::Cache::default(),
+            meter: Arc::default(),
+            side: None,
         }
     }
 
@@ -1537,7 +1865,7 @@ mod tests {
         n.save();
         n.disk.wait(WRITTEN);
         assert_eq!(std::fs::read_to_string(&before).unwrap(), "old\n");
-        assert!(load(&f).is_some());
+        assert!(sessions::load(&f).is_some());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1555,7 +1883,7 @@ mod tests {
         std::fs::write(d.join("s.jsonl"), &s).unwrap();
         // newer than the session, or as new, where it sorts last by name
         std::fs::write(d.join("s.jsonl.1.tmp"), &s).unwrap();
-        assert_eq!(latest(d.path()).as_deref(), Some("s"));
+        assert_eq!(sessions::latest(d.path(), &cwd()).as_deref(), Some("s"));
     }
 
     #[test]
@@ -1695,14 +2023,14 @@ mod tests {
         n.send(&p).unwrap();
         n.disk.wait(WRITTEN);
         let f = d.join(format!("{}.jsonl", n.session().unwrap()));
-        assert_eq!(load(&f).unwrap().2.len(), 1);
+        assert_eq!(sessions::load(&f).unwrap().msgs.len(), 1);
         if let Some(c) = &n.ctl
             && let Ok(mut h) = c.hist.lock()
         {
             h.push(json!({"role": "assistant", "content": "half"}));
         }
         drop(n);
-        assert_eq!(load(&f).unwrap().2.len(), 2);
+        assert_eq!(sessions::load(&f).unwrap().msgs.len(), 2);
     }
 
     #[test]
@@ -1732,14 +2060,23 @@ mod tests {
         n.ctl = Some(ctl.clone());
         n.rx = Some(rx);
         let b = vec![json!({"role": "user", "content": "from b"})];
-        n.open("b", String::new(), b.clone());
+        n.open(
+            "b",
+            sessions::Saved {
+                cwd: String::new(),
+                model: String::new(),
+                title: String::new(),
+                context: None,
+                msgs: b.clone(),
+            },
+        );
         assert!(ctl.stop.load(Ordering::Relaxed));
         // the old turn finishes after the switch
         if let Ok(mut h) = ctl.hist.lock() {
             h.push(json!({"role": "assistant", "content": "late"}));
         }
         assert!(tx.send(Ev::Reply("late".into())).is_err());
-        assert!(matches!(&n.poll()[..], [Ev::User(t)] if t == "from b"));
+        assert!(matches!(&n.poll()[..], [Ev::User(t), Ev::Title(_)] if t == "from b"));
         assert_eq!(n.hist, b);
         assert_eq!(n.sid, "b");
     }
@@ -1755,6 +2092,11 @@ mod tests {
             spec: n.spec.clone(),
             tools: tools::defs(),
             sys: String::new(),
+            skills: vec![],
+            agent: None,
+            effort: String::new(),
+            facts: n.facts.clone(),
+            meter: n.meter.clone(),
             free: vec![],
             ctl,
             always: n.always.clone(),
@@ -2125,7 +2467,7 @@ mod tests {
         assert!(allow(&n));
         n.reset();
         assert!(allow(&n), "still allowed after /clear");
-        n.open("b", String::new(), vec![]);
+        n.open("b", sessions::Saved::default());
         assert!(allow(&n), "still allowed after /resume");
     }
 
@@ -2181,7 +2523,7 @@ mod tests {
         n.stop();
         n.disk.wait(WRITTEN);
         let f = d.join(format!("{}.jsonl", n.session().unwrap()));
-        let last = load(&f).unwrap().2.pop().unwrap();
+        let last = sessions::load(&f).unwrap().msgs.pop().unwrap();
         assert_eq!(
             last,
             json!({"role": "assistant", "content": "\nStep 1, step 2"})
