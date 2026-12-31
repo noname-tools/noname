@@ -14,7 +14,7 @@ use serde_json::Value;
 pub(crate) type Running = Arc<Mutex<Option<Child>>>;
 
 /// Starts the line curl writes after the answer with its HTTP status.
-const MARK: &str = "noname-http-status: ";
+pub(crate) const MARK: &str = "noname-http-status: ";
 
 /// A string as a double-quoted curl config value.
 fn q(s: &str) -> String {
@@ -39,7 +39,8 @@ pub(crate) fn config(url: &str, headers: &[(String, String)], body: Option<&str>
     c
 }
 
-fn spawn(cfg: String) -> Result<Child, String> {
+/// Starts curl on the config `cfg`, tracked so it ends with noname.
+pub(crate) fn spawn(cfg: String) -> Result<Child, String> {
     let curl = crate::sys::systool("curl").ok_or("the native engine needs curl")?;
     let mut cmd = Command::new(curl);
     cmd.args(["-K", "-"])
@@ -70,7 +71,8 @@ fn split_status(s: &str) -> (&str, u16) {
     }
 }
 
-fn finish(ch: &mut Child) -> Result<(), String> {
+/// Waits for the curl `ch` and says why it failed, when it did.
+pub(crate) fn finish(ch: &mut Child) -> Result<(), String> {
     crate::proc::untrack_pid(ch.id() as i32);
     // lint-allow(flattened-error): the message is shown in the chat, which takes text
     let st = ch.wait().map_err(|e| format!("curl: {e}"))?;
