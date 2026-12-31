@@ -154,7 +154,7 @@ pub(crate) fn need(n: &str, a: &Value) -> Need {
 
 /// Where `p` really is, with `..` and links resolved. The end of the path may not exist yet;
 /// `None` for a link to nowhere, as writing to it creates a file its name does not show.
-fn real(p: &Path) -> Option<PathBuf> {
+pub(crate) fn real(p: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in std::env::current_dir().ok()?.join(p).components() {
         match c {

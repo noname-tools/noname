@@ -738,7 +738,7 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
 
 /// The `/permissions` window at tick `t`, as lines of width `w` added to `v`.
 fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>) {
-    use noname::perms::{FOLDERS, LISTS, short};
+    use noname::perms::{FOLDERS, short};
     // what does not fit into a narrow window goes on in the next line
     let flow = |v: &mut Vec<Line<'static>>, head: Span<'static>, parts: Vec<Span<'static>>| {
         let mut l = Line::from(head);
@@ -750,7 +750,7 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
         }
         v.push(l);
     };
-    let tabs = LISTS.iter().enumerate().flat_map(|(i, l)| {
+    let tabs = p.lists.iter().enumerate().flat_map(|(i, l)| {
         let c = if i == p.tab {
             st(WH()).bold().reversed()
         } else {
@@ -765,7 +765,7 @@ fn perms(p: &noname::perms::Panel, t: u64, w: usize, v: &mut Vec<Line<'static>>)
     );
     let say =
         |c: Color, m: &str| Line::from(Span::styled(fit_text(&format!("  {m}"), w, '~'), st(c)));
-    v.push(say(FA(), LISTS[p.tab].2));
+    v.push(say(FA(), p.lists[p.tab].2));
     for m in &p.bad {
         let l = wsegs(&[(format!("  {m}"), st(RD()))], w);
         v.extend(l.into_iter().map(Line::from));
