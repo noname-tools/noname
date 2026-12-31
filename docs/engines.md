@@ -202,6 +202,8 @@ The agent has six tools:
 
 One turn ends after 200 steps of the agent; send `continue` to go on.
 
+When an answer reaches a length limit in the middle of a tool call, that call does not run. The chat says so, and the model is asked to split it into smaller steps. Complete calls before it still run. After three steps in a row with such a call, the turn ends.
+
 Reading in the project is free. Reading outside it and reading a `.env` file ask first. The permission mode decides:
 
 | Mode | Reads outside the project and of `.env` files | Edits (`write`, `edit`) | Commands (`bash`) |
@@ -281,6 +283,7 @@ cli = codex
 | `key` | where the API key comes from, see below |
 | `api` | `openai` (the default) or `anthropic` |
 | `model` | the model to use when you don't pick one |
+| `max_tokens` | the longest answer of one step of an API, in tokens, as a positive whole number |
 | `cli` | `claude`, `codex`, `opencode` or `agy` |
 
 The key can come from four places:
@@ -291,6 +294,8 @@ The key can come from four places:
 | `cmd:COMMAND` | the first line the command prints, for example `cmd:pass show llm` |
 | `file:PATH` | the first line of a file |
 | anything else | the value itself |
+
+Without `max_tokens`, noname asks Anthropic's own API (`api.anthropic.com`) for up to 64000 tokens and other Anthropic-style APIs for 16000. OpenAI-style APIs get no limit, so their own default counts. A limit that the model does not allow is refused by the server.
 
 Prefer `env:`, `cmd:` or `file:` over writing the key into the file. Leave `key` out for a server that needs none. If the key source is set but gives nothing, the tab does not show up.
 

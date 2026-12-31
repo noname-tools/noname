@@ -23,6 +23,8 @@ pub(crate) struct Prov {
     pub(crate) api: Api,
     /// Model used when only the provider is named.
     pub(crate) model: String,
+    /// The `max_tokens` of the engine file, `None` when it has none, or why its value is unusable.
+    pub(crate) max_tokens: Result<Option<u64>, String>,
 }
 
 const BUILTIN: [(&str, &str, &str, Api, &str); 9] = [
@@ -109,6 +111,7 @@ pub(crate) fn parse(name: &str, src: &str, base: Option<Prov>) -> Prov {
         key: String::new(),
         api: Api::Openai,
         model: String::new(),
+        max_tokens: Ok(None),
     });
     if let Some(u) = m.get("url") {
         p.url = u.trim_end_matches('/').to_string();
@@ -126,6 +129,14 @@ pub(crate) fn parse(name: &str, src: &str, base: Option<Prov>) -> Prov {
     if let Some(x) = m.get("model") {
         p.model = x.clone();
     }
+    if let Some(x) = m.get("max_tokens") {
+        p.max_tokens = match x.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!(
+                "{name}: max_tokens must be a positive whole number, not `{x}`  ·  fix that line in its engine file"
+            )),
+        };
+    }
     p
 }
 
@@ -140,6 +151,7 @@ pub(crate) fn builtin(name: &str) -> Option<Prov> {
             key: k.into(),
             api: a,
             model: m.into(),
+            max_tokens: Ok(None),
         })
 }
 
@@ -249,6 +261,7 @@ pub(crate) fn split(spec: &str) -> Result<(Prov, String), String> {
         key: String::new(),
         api: Api::Openai,
         model: String::new(),
+        max_tokens: Ok(None),
     });
     let m = if m.is_empty() {
         prov.model.clone()
@@ -365,6 +378,7 @@ mod tests {
                 key: format!("cmd:{c}"),
                 api: Api::Openai,
                 model: String::new(),
+                max_tokens: Ok(None),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             assert_eq!(ready(&p, move || tx.send(()).unwrap()), None);

@@ -3,7 +3,9 @@
 
 use serde_json::{Map, Value, json};
 
-use super::prov::Api;
+use super::prov::{Api, Prov};
+
+const ANTHROPIC_OWN_MAX: u64 = 64_000;
 
 /// One tool call the model asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,6 +140,41 @@ pub(crate) fn body(api: Api, model: &str, msgs: &[Value], tools: &Value) -> Valu
             b
         }
     }
+}
+
+fn host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |x| x.1);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let name = host.split(':').next().unwrap_or(host);
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The request body for `model` of provider `p`, with its limit for the length of the answer.
+///
+/// # Errors
+///
+/// Returns a message for the chat when the `max_tokens` of the engine file is unusable.
+pub(crate) fn request(
+    p: &Prov,
+    model: &str,
+    msgs: &[Value],
+    tools: &Value,
+) -> Result<Value, String> {
+    let set = p.max_tokens.clone()?;
+    let host = host(&p.url);
+    let limit = match p.api {
+        Api::Anthropic => set
+            .or((host == "api.anthropic.com").then_some(ANTHROPIC_OWN_MAX))
+            .map(|n| ("max_tokens", n)),
+        Api::Openai if host == "api.openai.com" => set.map(|n| ("max_completion_tokens", n)),
+        Api::Openai => set.map(|n| ("max_tokens", n)),
+    };
+    let mut b = body(p.api, model, msgs, tools);
+    if let Some((key, n)) = limit {
+        b[key] = json!(n);
+    }
+    Ok(b)
 }
 
 /// An OpenAI content part as an Anthropic one.
@@ -375,6 +412,19 @@ impl Step {
         }));
     }
 
+    /// The limit that cut each of `calls` short, `None` for a complete one. The arguments of a cut
+    /// call are emptied, as providers may refuse a history that holds half of a JSON object.
+    pub(crate) fn drop_cut_calls(&mut self) -> Vec<Option<&'static str>> {
+        let cut = self.cut;
+        self.calls
+            .iter_mut()
+            .map(|c| {
+                let half = serde_json::from_str::<Map<String, Value>>(&c.args).is_err();
+                cut.filter(|_| half).inspect(|_| c.args.clear())
+            })
+            .collect()
+    }
+
     /// The assistant message to add to the history.
     pub(crate) fn message(&self) -> Value {
         let mut m = Map::new();
@@ -569,6 +619,64 @@ mod tests {
         let (c, e) = cut(Api::Anthropic, l);
         assert_eq!(c, Some("the token limit"));
         assert!(e.unwrap().contains("token limit"));
+    }
+
+    #[test]
+    fn the_length_limit_depends_on_the_host_and_the_engine_file() {
+        let limits = |name: &str, src: &str| {
+            let base = super::super::prov::builtin(name);
+            let p = super::super::prov::parse(name, src, base);
+            let b = request(&p, "m", &[], &json!([])).unwrap();
+            (
+                b.get("max_tokens").and_then(Value::as_u64),
+                b.get("max_completion_tokens").and_then(Value::as_u64),
+            )
+        };
+        assert_eq!(limits("anthropic", ""), (Some(64_000), None));
+        for url in [
+            "https://API.Anthropic.com:443/v1",
+            "https://user@api.anthropic.com./v1",
+        ] {
+            let src = format!("url = {url}");
+            assert_eq!(limits("anthropic", &src), (Some(64_000), None), "{url}");
+        }
+        for url in [
+            "https://proxy.test/v1",
+            "https://api.anthropic.com.proxy.test/v1",
+            "https://proxy.test/api.anthropic.com",
+        ] {
+            let src = format!("url = {url}\napi = anthropic");
+            assert_eq!(limits("mine", &src), (Some(16_000), None), "{url}");
+        }
+        assert_eq!(
+            limits("anthropic", "max_tokens = 128000"),
+            (Some(128_000), None)
+        );
+        for name in ["openai", "ollama", "openrouter"] {
+            assert_eq!(limits(name, ""), (None, None), "{name}");
+        }
+        assert_eq!(limits("openai", "max_tokens = 900"), (None, Some(900)));
+        assert_eq!(limits("ollama", "max_tokens = 900"), (Some(900), None));
+    }
+
+    #[test]
+    fn only_the_half_written_calls_of_a_cut_answer_are_dropped() {
+        let call = |args: &str| Ask {
+            args: args.into(),
+            ..Ask::default()
+        };
+        let args = [r#"{"path":"a"}"#, r#"{"path":"b","content":"ha"#, "", "{}"];
+        let mut s = Step {
+            calls: args.map(call).into(),
+            ..Step::default()
+        };
+        assert_eq!(s.drop_cut_calls(), [None; 4]);
+        assert_eq!(s.calls[1].args, args[1]);
+        s.cut = Some("the token limit");
+        let l = Some("the token limit");
+        assert_eq!(s.drop_cut_calls(), [None, l, l, None]);
+        let left: Vec<&str> = s.calls.iter().map(|c| c.args.as_str()).collect();
+        assert_eq!(left, [args[0], "", "", "{}"]);
     }
 
     #[test]
