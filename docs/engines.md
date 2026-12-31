@@ -81,15 +81,15 @@ Every engine shows its answers, tool calls and diffs in the same chat, and every
 | Engine | Runs | Asks before actions | Rewind | Usage bars and cost |
 |---|---|---|---|---|
 | Claude Code | one long running `claude` | yes | code and conversation | yes |
-| Codex | `codex exec` per message | no | conversation | no |
-| opencode | `opencode run` per message | no | conversation | no |
-| Antigravity | `agy -p` per message | no | conversation, as a new session | no |
-| ACP agents | the agent, kept running | yes | conversation, as a new session | no |
-| APIs | noname's own agent | yes | conversation | no |
+| Codex | `codex exec` per message | no | code and conversation | no |
+| opencode | `opencode run` per message | no | code and conversation | no |
+| Antigravity | `agy -p` per message | no | code and conversation, as a new session | no |
+| ACP agents | the agent, kept running | yes | code and conversation, as a new session | no |
+| APIs | noname's own agent | yes | code and conversation | no |
 
 Only Claude reports context, the 5-hour and weekly limits, and what an answer cost. On other engines the footer leaves the usage bars out, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
 
-On every engine but Claude, rewind only goes back in the conversation. Your files stay as they are.
+Rewind brings back files on every engine. Claude Code does that itself, for the others noname keeps [file snapshots](chat.md#file-snapshots). The sections below say how each engine takes the conversation back. `/diff` also works everywhere.
 
 Codex, opencode and Antigravity run once per message with no one to answer, so they cannot ask you. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
 
@@ -120,7 +120,7 @@ Codex cannot ask, so the mode picks its sandbox:
 
 - **Models:** Codex uses the model from its own config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model`, or type `/model NAME` to run the next messages on another one.
 - **Resume:** `noname -r codex:ID`, or `/resume` to pick from the Codex sessions of this folder.
-- **Rewind:** noname asks `codex app-server` to fork the session without the dropped turns.
+- **Rewind:** noname restores the files from its snapshot, and asks `codex app-server` to fork the session without the dropped turns.
 - **Commands:** none of its own.
 
 ### opencode
@@ -140,7 +140,7 @@ In accept edits, `--auto` approves edits and noname adds `{"permission":{"bash":
 
 - **Models:** the tab lists what `opencode models` prints. Picking one switches, and so does `/models PROVIDER/MODEL`.
 - **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
-- **Rewind:** noname forks the session through `opencode api`, before the oldest dropped message.
+- **Rewind:** noname restores the files from its snapshot, and forks the session through `opencode api`, before the oldest dropped message.
 - **Commands:** `/models`, `/sessions`, `/agents`, `/mcps`, `/stats`, plus opencode's own commands and skills.
 
 ### Antigravity
@@ -161,7 +161,7 @@ When agy refuses a tool, noname shows the reason as a line in the chat.
 - **Models:** agy uses the model from `~/.gemini/antigravity-cli/settings.json` and shows the real one once it starts. Start noname with `--model` to pick another one.
 - **Images:** pasted images go in as file paths the agent can open.
 - **Resume:** `noname -r agy:ID`.
-- **Rewind:** agy can only rewind in its own TUI. So noname starts a new session and sends the chat you kept along with your next message.
+- **Rewind:** noname restores the files from its snapshot. agy can only rewind its conversation in its own TUI, so noname starts a new session and sends the chat you kept along with your next message.
 - **Commands:** agy's menu commands, like `/model` or `/permissions`, need its own TUI. Any other `/NAME` goes to agy, which runs its own commands and skills.
 
 ### ACP agents
@@ -182,7 +182,7 @@ A mode you switch to during a turn counts from the next question on.
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
 - **Images:** an agent that takes none gets the message without them, and the chat says so.
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
-- **Rewind:** ACP cannot cut a session. noname starts a new one and sends the chat you kept along with your next message.
+- **Rewind:** noname restores the files from its snapshot. ACP cannot cut a session, so noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
 
 ### APIs (noname's own agent)
@@ -231,7 +231,7 @@ This covers the `read` and `grep` tools. `glob` only lists files in the project.
 - **Models:** picked in `/model`, or with `/model PROVIDER/MODEL`, which also saves it for next time. At start, `--model` comes first, then the `NONAME_MODEL` environment variable, then the saved model. Without any of them, noname starts on ollama.
 - **Sessions:** saved as files in `~/.local/share/noname/sessions` (`%LOCALAPPDATA%\noname\sessions` on Windows). `noname -c` continues the latest one started in the same folder.
 - **Resume:** `noname -r native:ID`.
-- **Rewind:** cuts the conversation back. Files stay as they are.
+- **Rewind:** restores the files from noname's snapshot and cuts the conversation back. A resumed session keeps its snapshots for 7 days.
 - **Commands:** `/model`, `/models`, `/providers`, `/skills`, `/agent`, `/agents`.
 
 ## Resuming on another engine

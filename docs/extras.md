@@ -132,7 +132,6 @@ These commands only exist when Claude is the engine. These are some of them, [co
 | Command | What it does |
 |---|---|
 | `/mcp` | lists your MCP servers; `enter` reconnects the selected one, `space` or `d` turns it on or off |
-| `/diff` | lists all changes in the workspace; `enter` shows the diff of a file, `esc` goes back |
 | `/rename NAME` | gives the session a title, see [sessions.md](sessions.md#naming-a-session) |
 | `/remote-control` or `/rc` | lets you continue this session from claude.ai or the Claude app; `/rc on` and `/rc off` set it, without an argument it toggles |
 | `/profile` | switches the Claude config folder, see [sessions.md](sessions.md#claude-profiles) |

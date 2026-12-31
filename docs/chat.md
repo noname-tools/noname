@@ -245,4 +245,23 @@ When the conversation goes back, the prompt you picked comes back into the input
 
 `esc` goes back from the options to the list, and a second `esc` closes it.
 
-Undoing file changes only works with Claude. With other engines, rewind goes back in the conversation only, and your files stay as they are. See [engines.md](engines.md).
+Both work on every engine. With Claude as the engine, Claude Code restores the files itself. With the others, noname does, from its own file snapshots, and the question says how many files will change. If the files cannot be restored, the conversation stays as it is too.
+
+### File snapshots
+
+This is about every engine but Claude. Before a message goes to the engine, noname records the files of the working folder, and a rewind brings them back to that state: changed and deleted files return, and files made since are removed. A file keeps its permissions, and links stay links. Only files that differ are written, and nothing outside the working folder is touched.
+
+The message waits for its snapshot. `esc` in that moment takes the message back into the input, unsent.
+
+The snapshots live in a git repository of noname's own, in the [cache folder](config.md#cache-folder). Your repository, its index, config, hooks and stash are never touched. They are kept for 7 days.
+
+Not covered, so never restored or removed:
+
+- ignored files (`.gitignore`, `.git/info/exclude` and your global excludes)
+- files over 5 MB
+- repositories and submodules inside the working folder
+- empty folders
+
+There are no snapshots when git is not installed, when the working folder is your home folder, a folder above it or the root, or when it holds more than 50,000 files that are not ignored. noname says so when you try to rewind files. If a snapshot takes longer than 5 seconds, the message goes out without it, the chat says so, and noname does not try again until you restart it.
+
+Messages sent while Claude was the engine have no snapshot from noname, so after `/model` to another engine their files cannot be rewound.
