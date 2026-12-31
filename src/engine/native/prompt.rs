@@ -63,7 +63,10 @@ pub(super) fn report(p: &Parts, window: Option<u64>, used: Option<u64>) -> Strin
         rows.push(("skills".into(), t(&skill_text(p.skills))));
     }
     if let Some(a) = p.agent.filter(|a| !a.prompt.is_empty()) {
-        rows.push((format!("agent {}", a.name), t(&a.prompt)));
+        rows.push((
+            format!("agent {}", crate::fit_text(&a.name, 20, '…')),
+            t(&a.prompt),
+        ));
     }
     if p.tools.as_array().is_some_and(|a| !a.is_empty()) {
         rows.push(("tools".into(), t(&p.tools.to_string())));
@@ -88,7 +91,8 @@ pub(super) fn report(p: &Parts, window: Option<u64>, used: Option<u64>) -> Strin
     out.push_str(&format!("{:<wide$}~{}", "total", compact::count(total)));
     if let Some(w) = window.filter(|w| *w > 0) {
         out.push_str(&format!(
-            " of {} ({}%)",
+            "\n{:<wide$} {}  ({}% full)",
+            "window",
             compact::count(w),
             total.saturating_mul(100) / w
         ));
@@ -135,7 +139,7 @@ mod tests {
             "tools",
             "MCP tools          ~",
             "messages           ~1.0k",
-            "of 10.0k (",
+            "window              10.0k  (",
             "counted 1.2k tokens",
         ] {
             assert!(r.contains(want), "{want:?} in {r}");
