@@ -674,6 +674,17 @@ pub(crate) fn part(
                             v.push(row(vec![pad(4), Span::styled(l, st(MU()))]));
                         }
                     }
+                    if !k.save.is_empty() {
+                        v.push(row(vec![
+                            Span::styled("[p]", st(LI()).bold()),
+                            Span::styled(" always in this project:", st(FG())),
+                        ]));
+                        for rule in &k.save {
+                            for l in chop(&askline(rule), iw.saturating_sub(8).max(8)) {
+                                v.push(row(vec![pad(4), Span::styled(l, st(WH()))]));
+                            }
+                        }
+                    }
                     v.push(Line::from(vec![
                         pad(2),
                         Span::styled(format!("+{}+", "-".repeat(iw)), st(pc)),

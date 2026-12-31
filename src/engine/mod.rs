@@ -63,6 +63,8 @@ pub(crate) enum Ev {
     Ask(String),
     /// The open permission question no longer waits for an answer.
     Withdraw,
+    /// [`Ev::Ask`] that also offers to always allow this in the project, by writing these rules.
+    AskRule(String, Vec<String>),
     /// Reply (`think` false) or thinking text under `key`; replaces what `key` showed before.
     Msg {
         key: String,
@@ -262,8 +264,9 @@ pub(crate) trait Engine {
     fn mcp(&mut self, _act: Option<(&str, bool)>) -> Option<String> {
         None
     }
-    /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always; returns events
-    /// to show right away, such as questions that waited for this one.
+    /// The answer to the last [`Ev::Ask`]: `y` yes, `n` no, `a` yes and always, `p` yes and write
+    /// the rules of [`Ev::AskRule`]; returns events to show right away, such as questions that
+    /// waited for this one.
     fn answer(&mut self, _c: char) -> Vec<Ev> {
         vec![]
     }
@@ -933,6 +936,19 @@ impl App {
         }
     }
 
+    /// Shows the question about `cmd`; `save` are the rules "always in this project" would write.
+    fn asked(&mut self, cmd: String, save: Vec<String>) {
+        if !self.claude() {
+            self.pk.take_if(|p| p.kind == 2);
+        }
+        self.bs.push(B::Ask(crate::Ask {
+            cmd,
+            save,
+            ..Default::default()
+        }));
+        self.ask = Some(self.bs.len() - 1);
+    }
+
     /// Answers the engine's open permission question.
     pub(crate) fn eanswer(&mut self, c: char) {
         let Some(i) = self.ask.take() else { return };
@@ -989,16 +1005,8 @@ impl App {
             Ev::Model(m) => self.mname = m,
             Ev::User(t) => self.bs.push(B::U(t, String::new())),
             Ev::Mcp(rows) => self.mcprows(rows),
-            Ev::Ask(cmd) => {
-                if !self.claude() {
-                    self.pk.take_if(|p| p.kind == 2);
-                }
-                self.bs.push(B::Ask(crate::Ask {
-                    cmd,
-                    ..Default::default()
-                }));
-                self.ask = Some(self.bs.len() - 1);
-            }
+            Ev::Ask(cmd) => self.asked(cmd, vec![]),
+            Ev::AskRule(cmd, save) => self.asked(cmd, save),
             Ev::Withdraw => {
                 if let Some(B::Ask(a)) = self.ask.take().and_then(|i| self.bs.get_mut(i)) {
                     a.ans = Some('w');
@@ -1558,6 +1566,25 @@ mod tests {
         assert!(a.ask.is_none() && a.bs.is_empty());
         a.answer('y');
         assert!(a.bs.is_empty());
+    }
+
+    #[test]
+    fn p_answers_only_a_question_that_offers_a_rule() {
+        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        let press = |a: &mut App| {
+            a.dlgsync();
+            a.t += crate::QGRACE;
+            a.key(crate::Ke::new(crate::K::Char('p'), crate::M::NONE));
+        };
+        a.apply(Ev::Ask("ls".into()));
+        press(&mut a);
+        assert!(a.ask.is_some());
+        assert_eq!(a.inp, "p");
+        a.inp.clear();
+        a.apply(Ev::AskRule("ls".into(), vec!["Bash(ls)".into()]));
+        press(&mut a);
+        assert!(a.ask.is_none());
+        assert!(matches!(a.bs.last(), Some(B::Ask(k)) if k.ans == Some('p')));
     }
 
     #[test]

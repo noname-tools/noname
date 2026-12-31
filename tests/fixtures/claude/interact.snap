@@ -12,6 +12,7 @@
             grant: [
                 "only this one, Claude has no rule for it",
             ],
+            save: [],
         },
     ),
     Ask(
@@ -23,6 +24,7 @@
             grant: [
                 "mode accept edits  ·  for this session",
             ],
+            save: [],
         },
     ),
     Qa(
@@ -45,6 +47,7 @@
             grant: [
                 "only this one, Claude has no rule for it",
             ],
+            save: [],
         },
     ),
     Ask(
@@ -56,6 +59,7 @@
             grant: [
                 "only this one, Claude has no rule for it",
             ],
+            save: [],
         },
     ),
     Sys(
