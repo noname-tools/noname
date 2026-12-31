@@ -132,11 +132,12 @@ model = big-model
 | `key` | the API key: `env:VAR`, `cmd:COMMAND`, `file:PATH` or the key itself |
 | `api` | `openai` (the default) or `anthropic` |
 | `model` | the model used when you don't pick one |
+| `max_tokens` | the longest answer of one step of an API, in tokens |
 | `cli` | `claude`, `codex`, `opencode` or `agy` |
 
 Keys noname does not know are ignored. A file named like a built-in engine changes only the keys you write. Files whose name starts with `.` are skipped.
 
-`<config>/providers/<name>` is the older format for APIs. It takes `url`, `key`, `api` and `model` the same way.
+`<config>/providers/<name>` is the older format for APIs. It takes `url`, `key`, `api`, `model` and `max_tokens` the same way.
 
 All the details, with examples for each kind, are in [engines.md](engines.md#add-your-own).
 

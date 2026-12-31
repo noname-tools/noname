@@ -49,6 +49,7 @@ impl Ctl {
 const WRITTEN: std::time::Duration = std::time::Duration::from_secs(5);
 /// How many times one turn may ask the model again after a tool call.
 const STEPS: usize = 200;
+const CUTS: usize = 3;
 
 /// The native engine.
 pub(crate) struct Native {
@@ -478,6 +479,7 @@ impl Turn {
 
     fn run(self) {
         let mut tok = 0u64;
+        let mut cuts = 0;
         for n in 0.. {
             if self.stopped() {
                 break;
@@ -522,7 +524,13 @@ impl Turn {
             if let Ok(h) = self.ctl.hist.lock() {
                 msgs.extend(h.iter().cloned());
             }
-            let body = api::body(p.api, &model, &msgs, &self.tools);
+            let body = match api::request(&p, &model, &msgs, &self.tools) {
+                Ok(b) => b,
+                Err(m) => {
+                    self.ev(Ev::Err(format!("native did not answer: {m}")));
+                    break;
+                }
+            };
             let mut st = api::Step::default();
             let (tk, hk) = (format!("t{n}"), format!("h{n}"));
             let r = http::stream(
@@ -572,6 +580,7 @@ impl Turn {
                 break;
             }
             tok = tok.saturating_add(st.tok);
+            let cut = st.drop_cut_calls();
             self.finish(&st);
             if st.calls.is_empty() {
                 if let Some(l) = st.cut {
@@ -587,17 +596,42 @@ impl Turn {
                 }
                 break;
             }
-            for (i, c) in st.calls.iter().enumerate() {
-                let out = self.call(&format!("c{n}.{i}"), c);
+            for (i, (c, cut)) in st.calls.iter().zip(&cut).enumerate() {
+                let out = match cut {
+                    Some(limit) => self.refuse_cut(&p.name, c, limit),
+                    None => self.call(&format!("c{n}.{i}"), c),
+                };
                 self.push(
                     json!({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out}),
                 );
+            }
+            cuts = if cut.iter().any(Option::is_some) {
+                cuts + 1
+            } else {
+                0
+            };
+            if cuts == CUTS {
+                self.ev(Ev::Reply(format!(
+                    "**{}:** stopped early, {CUTS} steps in a row had a tool call cut short  ·  ask for smaller steps, or set a higher `max_tokens` in the engine file",
+                    p.name
+                )));
+                break;
             }
         }
         if tok > 0 {
             self.ev(Ev::Recap { tok, secs: None });
         }
         self.ev(Ev::Done);
+    }
+
+    fn refuse_cut(&self, provider: &str, c: &api::Ask, limit: &str) -> String {
+        self.ev(Ev::Reply(format!(
+            "**{provider}:** a {} call was cut at {limit} and did not run",
+            c.name
+        )));
+        format!(
+            "error: the call was cut at {limit} before it was complete, so it did not run  ·  split it into smaller steps, for example write the start of a long file and add the rest with edit"
+        )
     }
 
     /// Runs one tool call, shown as the chat block `key`, and returns the text for the model. The
@@ -2049,6 +2083,7 @@ mod tests {
             key: "env:X_API_KEY".into(),
             api: prov::Api::Openai,
             model: String::new(),
+            max_tokens: Ok(None),
         };
         let m = advice(&p, 401, "HTTP 401 without a message");
         assert!(m.ends_with("check the variable X_API_KEY"), "{m}");
@@ -2073,6 +2108,145 @@ mod tests {
         );
         assert_eq!(n.hist.len(), 2);
         assert_eq!(n.hist[1]["content"], "The first");
+    }
+
+    fn calling(calls: &[(&str, &str)], fin: &str) -> (String, bool) {
+        let c: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({"index": i, "id": format!("c{i}"), "function": {"name": name, "arguments": args}})
+            })
+            .collect();
+        (data(json!({"tool_calls": c}), fin), false)
+    }
+
+    fn done() -> (String, bool) {
+        (data(json!({"content": "done"}), "stop"), false)
+    }
+
+    fn lines(v: &[Ev]) -> String {
+        v.iter()
+            .filter_map(|e| match e {
+                Ev::Reply(t) | Ev::Err(t) => Some(format!("{t}\n")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn half_write(p: &Path) -> String {
+        format!("{{\"path\":{},\"content\":\"half", json!(p))
+    }
+
+    #[test]
+    fn a_call_cut_at_the_token_limit_does_not_run_and_the_model_hears_why() {
+        let d = crate::scratch::Scratch::new("cutcall");
+        let (a, b) = (d.join("a"), d.join("b"));
+        let whole = json!({"path": a, "content": "x"}).to_string();
+        let cut = calling(&[("write", &whole), ("write", &half_write(&b))], "length");
+        let (mut n, got) = talk(&d, vec![cut, done()]);
+        let v = until(&mut n, |e| matches!(e, Ev::Done));
+        assert!(a.exists() && !b.exists());
+        let said = lines(&v);
+        assert!(
+            said.contains("a write call was cut at the token limit and did not run"),
+            "{said}"
+        );
+        let second: Value = serde_json::from_str(&got.iter().nth(1).unwrap()).unwrap();
+        let msgs = second["messages"].as_array().unwrap();
+        let result = msgs.iter().find(|m| m["tool_call_id"] == "c1").unwrap();
+        let result = result["content"].as_str().unwrap();
+        assert!(
+            result.contains("cut at the token limit") && result.contains("smaller steps"),
+            "{result}"
+        );
+        let sent = msgs.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(sent["tool_calls"][0]["function"]["arguments"], whole);
+        assert_eq!(sent["tool_calls"][1]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn calls_cut_again_and_again_end_the_turn() {
+        let d = crate::scratch::Scratch::new("cutloop");
+        let cut = || calling(&[("write", &half_write(&d.join("b")))], "length");
+        let (mut n, got) = talk(&d, std::iter::repeat_with(cut).take(8).collect());
+        let said = lines(&until(&mut n, |e| matches!(e, Ev::Done)));
+        assert_eq!(got.try_iter().count(), 3, "{said}");
+        assert!(said.contains("3 steps in a row"), "{said}");
+    }
+
+    #[test]
+    fn a_step_without_a_cut_call_starts_the_count_again() {
+        let d = crate::scratch::Scratch::new("cutagain");
+        let cut = || calling(&[("write", &half_write(&d.join("b")))], "length");
+        let fine = calling(&[("glob", "{\"pattern\":\"zz\"}")], "tool_calls");
+        let (mut n, got) = talk(&d, vec![cut(), cut(), fine, cut(), cut(), done()]);
+        let said = lines(&until(&mut n, |e| matches!(e, Ev::Done)));
+        assert_eq!(got.try_iter().count(), 6, "{said}");
+        assert!(!said.contains("in a row"), "{said}");
+    }
+
+    fn with_engine_file(
+        name: &str,
+        keys: &str,
+        answers: Vec<(String, bool)>,
+    ) -> (Vec<String>, String) {
+        let (port, got) = http::serve(answers);
+        let dir = crate::engine::reg::dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = Path::new(&dir).join(name);
+        std::fs::write(&f, format!("url = http://127.0.0.1:{port}/v1\n{keys}")).unwrap();
+        let d = crate::scratch::Scratch::new("enginefile");
+        let mut n = engine();
+        n.dir = d.path().to_path_buf();
+        n.spec = format!("{name}/m");
+        n.send(&Prompt {
+            text: "go",
+            imgs: &[],
+            mode: 4,
+            t: 0,
+            effort: "",
+        })
+        .unwrap();
+        let v = until(&mut n, |e| matches!(e, Ev::Done));
+        std::fs::remove_file(f).unwrap();
+        (got.try_iter().collect(), lines(&v))
+    }
+
+    #[test]
+    fn an_anthropic_call_cut_before_its_arguments_does_not_run() {
+        let start = json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "bash"}});
+        let cut = json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}});
+        let text = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "ok"}});
+        let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+        let (sent, said) = with_engine_file(
+            ".cut-anthropic",
+            "api = anthropic",
+            vec![
+                (format!("data: {start}\n\ndata: {cut}\n\n"), false),
+                (format!("data: {text}\n\ndata: {end}\n\n"), false),
+            ],
+        );
+        assert!(said.contains("a bash call was cut"), "{said}");
+        assert!(sent[1].contains("smaller steps"), "{}", sent[1]);
+    }
+
+    #[test]
+    fn an_engine_file_sets_the_token_limit() {
+        let (sent, said) = with_engine_file(".limit", "max_tokens = 1234 # mine", vec![done()]);
+        let body: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(body["max_tokens"], 1234, "{said}");
+        for bad in ["lots", "0", "-5", "1.5", "16k", ""] {
+            let (sent, said) =
+                with_engine_file(".badlimit", &format!("max_tokens = {bad}"), vec![done()]);
+            assert!(sent.is_empty(), "{bad}: {sent:?}");
+            assert!(
+                said.contains(".badlimit: max_tokens must be a positive whole number"),
+                "{bad}: {said}"
+            );
+        }
     }
 
     #[test]
