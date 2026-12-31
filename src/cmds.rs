@@ -656,15 +656,43 @@ mod tests {
 
     #[test]
     fn resume_without_a_session_list_is_not_available() {
-        let mut a = engine("native");
+        let mut a = engine("agy");
         assert!(!names(&a).contains(&"resume".to_string()));
         for c in ["resume", "continue"] {
             a.toast = None;
             a.cmd(c);
             assert!(
-                toast(&a).contains("/resume is not available with native"),
+                toast(&a).contains("/resume is not available with agy"),
                 "{c}"
             );
+        }
+    }
+
+    #[test]
+    fn a_command_an_engine_cannot_do_is_not_listed_and_is_left_to_it() {
+        let (mut a, calls) = fake(&[]);
+        for c in ["compact", "context", "btw", "effort", "rename", "branch"] {
+            assert!(!names(&a).iter().any(|x| x == c), "/{c} is listed");
+            a.cmd(c);
+        }
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "command compact ",
+                "command context ",
+                "command btw ",
+                "command effort ",
+                "command rename ",
+                "command branch ",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_native_engine_has_every_session_command() {
+        let v = names(&engine("native"));
+        for c in ["compact", "context", "btw", "effort", "rename", "branch"] {
+            assert!(v.iter().any(|x| x == c), "native lacks /{c}");
         }
     }
 

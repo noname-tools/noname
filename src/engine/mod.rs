@@ -1405,7 +1405,7 @@ mod tests {
         let v = names(&a);
         assert!(v.contains(&"model".to_string()) && v.contains(&"resume".to_string()));
         assert!(v.contains(&"effort".to_string()) && !v.contains(&"tasks".to_string()));
-        let a = App::with_engine(by_name("native", vec![]).unwrap()).unwrap();
+        let a = App::with_engine(by_name("agy", vec![]).unwrap()).unwrap();
         assert!(!names(&a).contains(&"resume".to_string()));
     }
 

@@ -185,3 +185,150 @@ impl App {
         self.btw = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Ev;
+    use crate::engine::by_name;
+
+    fn native() -> App {
+        App::with_engine(by_name("native", vec![]).expect("the native engine"))
+            .expect("the folder is read")
+    }
+
+    fn toast(a: &App) -> &str {
+        a.toast.as_ref().map_or("", |t| t.0.as_str())
+    }
+
+    #[test]
+    fn the_context_is_a_share_of_a_known_window_and_else_tokens() {
+        let mut a = native();
+        a.apply(Ev::Context {
+            used: Some(2_000),
+            window: Some(8_000),
+        });
+        assert_eq!((a.ctx, a.ctx_tok), (25.0, 2_000));
+        a.apply(Ev::Context {
+            used: Some(9_000),
+            window: Some(8_000),
+        });
+        assert_eq!(a.ctx, 100.0);
+        for window in [None, Some(0)] {
+            a.apply(Ev::Context {
+                used: Some(5),
+                window,
+            });
+            assert_eq!((a.ctx, a.ctx_tok), (-1.0, 5), "{window:?}");
+        }
+        a.apply(Ev::Context {
+            used: None,
+            window: Some(8_000),
+        });
+        assert_eq!((a.ctx, a.ctx_tok), (-1.0, 0));
+    }
+
+    #[test]
+    fn a_new_session_starts_without_the_old_counts_and_name() {
+        let mut a = native();
+        a.apply(Ev::Recap {
+            tok: 40,
+            secs: None,
+        });
+        a.apply(Ev::Recap { tok: 2, secs: None });
+        a.apply(Ev::Title("old".into()));
+        a.apply(Ev::Context {
+            used: Some(10),
+            window: Some(100),
+        });
+        assert_eq!(a.stok, 42);
+        a.cmd("clear");
+        assert_eq!((a.stok, a.ctx_tok, a.ctx), (0, 0, -1.0));
+        assert!(a.stitle.is_empty());
+    }
+
+    #[test]
+    fn effort_takes_the_levels_of_the_model_and_auto() {
+        let mut a = native();
+        a.cmd("effort HIGH");
+        assert_eq!(a.effs, "high");
+        a.cmd("effort extreme");
+        assert_eq!(a.effs, "high");
+        assert!(
+            matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("low, medium, high, xhigh, max or auto"))
+        );
+        a.cmd("clear");
+        assert_eq!(a.effs, "high", "the effort stays over /clear");
+        a.cmd("effort");
+        assert!(a.pk.as_ref().is_some_and(|p| p.kind == 1 && p.sel == 2));
+        a.pk = None;
+        a.cmd("effort auto");
+        assert_eq!(a.effs, "");
+    }
+
+    #[test]
+    fn a_side_question_grows_and_says_why_it_failed() {
+        let mut a = native();
+        a.btw = Some(Btw {
+            q: "why".into(),
+            a: String::new(),
+            full: String::new(),
+            fin: false,
+        });
+        a.apply(Ev::Side("Be".into()));
+        a.apply(Ev::Side("cause".into()));
+        a.apply(Ev::SideEnd(Some("no connection".into())));
+        a.apply(Ev::Side("late".into()));
+        let b = a.btw.as_ref().expect("open");
+        assert_eq!(
+            b.full,
+            "Because\n\nno answer: no connection  ·  try /btw again"
+        );
+        assert!(b.fin);
+        a.close_btw();
+        a.apply(Ev::SideEnd(None));
+        assert!(a.btw.is_none());
+    }
+
+    #[test]
+    fn an_empty_side_question_or_answer_says_so() {
+        let mut a = native();
+        a.cmd("btw");
+        assert!(a.btw.is_none());
+        assert!(toast(&a).contains("/btw needs a question"));
+        a.btw = Some(Btw {
+            q: "q".into(),
+            a: String::new(),
+            full: String::new(),
+            fin: false,
+        });
+        a.apply(Ev::SideEnd(None));
+        assert!(
+            a.btw
+                .as_ref()
+                .is_some_and(|b| b.full.contains("the answer was empty"))
+        );
+    }
+
+    #[test]
+    fn compact_and_branch_wait_for_the_turn_and_need_a_session() {
+        let mut a = native();
+        a.cmd("compact");
+        assert!(toast(&a).contains("nothing to compact"), "{}", toast(&a));
+        assert!(!a.busy);
+        a.cmd("branch");
+        assert!(toast(&a).contains("nothing to branch"), "{}", toast(&a));
+        a.busy = true;
+        for c in ["compact", "branch"] {
+            a.cmd(c);
+            assert!(toast(&a).contains("when the turn is done"), "{c}");
+        }
+    }
+
+    #[test]
+    fn help_shows_the_keys() {
+        let mut a = native();
+        a.cmd("help");
+        assert!(matches!(a.bs.last(), Some(B::Sys(t)) if t.contains("esc stop")));
+    }
+}
