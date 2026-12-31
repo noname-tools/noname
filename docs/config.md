@@ -54,7 +54,7 @@ The `permission` file also takes the short names `ask`, `edits` and `yolo`.
 
 ### MCP servers
 
-The [MCP servers](engines.md#mcp-servers) of noname's own agent and of ACP agents come from two files in the usual format:
+The [MCP servers](engines.md#mcp-servers) of noname's own agent, of opencode and of ACP agents come from two files in the usual format:
 
 - `<config>/mcp.json`: for all projects
 - `.mcp.json` in the working folder: for that project. When both have a server of the same name, this one counts.
