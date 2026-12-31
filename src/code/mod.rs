@@ -2957,7 +2957,7 @@ mod tests {
         let s = crate::scratch::Scratch::new("code-slow-git");
         std::fs::write(s.join("engine.rs"), "x").unwrap();
         let run = |c: &str, a: &[&str]| {
-            let o = std::process::Command::new(c)
+            let o = crate::snap::clean(Path::new(c))
                 .args(a)
                 .current_dir(s.path())
                 .output();
