@@ -40,7 +40,7 @@ impl App {
         let Some(e) = &mut self.en else { return };
         let mut levels = e.effort_levels();
         let word = typed.trim().to_lowercase();
-        if matches!(word.as_str(), "auto" | "unset") {
+        if matches!(word.as_str(), "auto" | "unset" | "default") {
             e.effort_changed();
             self.effs.clear();
             self.toast("effort  auto");

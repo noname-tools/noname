@@ -1152,3 +1152,216 @@ fn a_broken_rules_file_is_said_once_and_only_denies() {
             .count();
     assert_eq!(said, 1);
 }
+
+fn finished(a: &mut App) {
+    event(
+        a,
+        "turn/completed",
+        json!({"turn": {"id": "u1", "status": "completed"}}),
+    );
+}
+
+#[test]
+fn compact_runs_as_a_turn_of_the_thread() {
+    let (mut a, s) = running(0);
+    finished(&mut a);
+    a.cmd("compact the plan");
+    assert!(a.busy);
+    assert_eq!(s.params("thread/compact/start")[0]["threadId"], "t1");
+    a.epump();
+    assert!(notes(&a).iter().any(|n| n.contains("what to keep")));
+    a.feed(json!({"id": 6, "result": {}}));
+    a.feed(json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u2"}}}));
+    a.feed(json!({"method": "turn/completed",
+        "params": {"threadId": "t1", "turn": {"id": "u2", "status": "completed"}}}));
+    assert!(!a.busy);
+}
+
+#[test]
+fn a_refused_compaction_ends_with_why() {
+    let (mut a, _) = running(0);
+    finished(&mut a);
+    a.cmd("compact");
+    a.feed(json!({"id": 6, "error": {"message": "too short"}}));
+    assert!(!a.busy);
+    assert!(
+        notes(&a)
+            .iter()
+            .any(|n| n == "codex did not compact: too short  ·  try /compact again")
+    );
+}
+
+#[test]
+fn esc_interrupts_a_compaction() {
+    let (mut a, s) = running(0);
+    finished(&mut a);
+    a.cmd("compact");
+    a.stop();
+    a.feed(json!({"id": 6, "result": {}}));
+    a.feed(json!({"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u2"}}}));
+    assert_eq!(s.params("turn/interrupt")[0]["turnId"], "u2");
+}
+
+#[test]
+fn a_new_session_has_nothing_to_compact_name_or_copy() {
+    let (mut a, s) = wired(0, &[], &cwd());
+    for c in ["compact", "rename x", "branch"] {
+        a.toast = None;
+        a.cmd(c);
+        assert!(
+            a.toast
+                .as_ref()
+                .is_some_and(|t| t.0.starts_with("nothing to")),
+            "{c}: {:?}",
+            a.toast.as_ref().map(|t| &t.0)
+        );
+    }
+    assert!(!a.busy);
+    assert_eq!(s.sent().len(), 1);
+}
+
+#[test]
+fn rename_sets_the_name_of_the_thread() {
+    let (mut a, s) = running(0);
+    a.cmd("rename The Plan");
+    let p = &s.params("thread/name/set")[0];
+    assert_eq!(
+        (&p["threadId"], &p["name"]),
+        (&json!("t1"), &json!("The Plan"))
+    );
+    a.feed(json!({"method": "thread/name/updated",
+        "params": {"threadId": "t1", "threadName": "The Plan"}}));
+    assert_eq!(a.stitle, "The Plan");
+    a.cmd("rename again");
+    a.feed(json!({"id": 7, "error": {"message": "no"}}));
+    assert!(
+        notes(&a)
+            .iter()
+            .any(|n| n.contains("did not name the session"))
+    );
+}
+
+#[test]
+fn branch_goes_on_in_a_fork_and_names_it() {
+    let (mut a, s) = running(0);
+    finished(&mut a);
+    a.cmd("branch side");
+    let p = &s.params("thread/fork")[0];
+    assert_eq!(p["threadId"], "t1");
+    assert!(p.get("ephemeral").is_none());
+    say(&mut a, "waits for the fork");
+    assert_eq!(s.params("turn/start").len(), 1);
+    a.feed(json!({"id": 6, "result": {"thread": {"id": "t2"}, "model": "m1"}}));
+    assert_eq!(a.psid, "t2");
+    assert_eq!(s.params("thread/name/set")[0]["threadId"], "t2");
+    assert_eq!(s.params("turn/start")[1]["threadId"], "t2");
+    assert!(notes(&a).iter().any(|n| n.contains("/resume t1")));
+}
+
+#[test]
+fn a_refused_fork_stays_in_the_old_thread() {
+    let (mut a, s) = running(0);
+    finished(&mut a);
+    a.cmd("branch");
+    a.feed(json!({"id": 6, "error": {"message": "no"}}));
+    say(&mut a, "two");
+    assert_eq!(s.params("turn/start")[1]["threadId"], "t1");
+    assert!(
+        notes(&a)
+            .iter()
+            .any(|n| n.contains("did not copy the session"))
+    );
+}
+
+#[test]
+fn a_side_question_runs_on_a_thrown_away_fork_that_cannot_write() {
+    let (mut a, s) = running(3);
+    a.cmd("btw what now");
+    let p = &s.params("thread/fork")[0];
+    assert_eq!(
+        (&p["sandbox"], &p["approvalPolicy"], &p["ephemeral"]),
+        (&json!("read-only"), &json!("never"), &json!(true))
+    );
+    a.feed(json!({"id": 6, "result": {"thread": {"id": "side"}}}));
+    let turn = s.params("turn/start")[1].clone();
+    assert_eq!(turn["threadId"], "side");
+    assert_eq!(turn["sandboxPolicy"], json!({"type": "readOnly"}));
+    a.feed(json!({"id": 7, "result": {"turn": {"id": "s1"}}}));
+    let side = |a: &mut App, method: &str, mut p: Value| {
+        p["threadId"] = json!("side");
+        a.feed(json!({"method": method, "params": p}));
+    };
+    side(
+        &mut a,
+        "item/agentMessage/delta",
+        json!({"delta": "Because."}),
+    );
+    side(
+        &mut a,
+        "turn/completed",
+        json!({"turn": {"id": "s1", "status": "completed"}}),
+    );
+    let b = a.btw.as_ref().expect("the window");
+    assert!(b.fin && b.full == "Because.", "{:?}", b.full);
+    assert_eq!(s.params("thread/unsubscribe")[0]["threadId"], "side");
+    assert!(
+        !a.bs.iter().any(|x| matches!(x, B::T(..))),
+        "nothing goes back into the chat"
+    );
+}
+
+#[test]
+fn a_side_question_that_asks_or_uses_a_tool_is_turned_down() {
+    let (mut a, s) = running(3);
+    a.cmd("btw q");
+    a.feed(json!({"id": 6, "result": {"thread": {"id": "side"}}}));
+    a.feed(json!({"id": 7, "result": {"turn": {"id": "s1"}}}));
+    a.feed(
+        json!({"id": 70, "method": "item/commandExecution/requestApproval", "params": {
+        "threadId": "side", "turnId": "s1", "itemId": "c", "command": "rm x", "cwd": cwd()}}),
+    );
+    assert!(questions(&a).is_empty());
+    assert_ne!(s.answered(70)["decision"], "accept");
+    a.feed(json!({"method": "item/started", "params": {
+        "threadId": "side", "item": {"type": "mcpToolCall", "id": "m"}}}));
+    assert_eq!(s.params("turn/interrupt")[0]["threadId"], "side");
+    let b = a.btw.as_ref().expect("the window");
+    assert!(b.fin && b.full.contains("may not"), "{:?}", b.full);
+}
+
+#[test]
+fn closing_a_side_question_before_its_thread_opened_lets_the_thread_go() {
+    let (mut a, s) = running(0);
+    a.cmd("btw q");
+    a.close_btw();
+    a.feed(json!({"id": 6, "result": {"thread": {"id": "side"}}}));
+    assert_eq!(s.params("turn/start").len(), 1);
+    assert_eq!(s.params("thread/unsubscribe")[0]["threadId"], "side");
+}
+
+#[test]
+fn an_effort_picked_before_is_undone_by_auto() {
+    let (mut a, s) = running(0);
+    finished(&mut a);
+    a.cmd("effort low");
+    say(&mut a, "two");
+    a.feed(json!({"id": 6, "result": {"turn": {"id": "u1"}}}));
+    finished(&mut a);
+    a.cmd("effort auto");
+    say(&mut a, "three");
+    let turns = s.params("turn/start");
+    assert_eq!(turns[1]["effort"], "low");
+    assert_eq!(turns[2]["effort"], "medium");
+}
+
+#[test]
+fn the_token_count_fills_the_context_bar() {
+    let (mut a, _) = running(0);
+    event(
+        &mut a,
+        "thread/tokenUsage/updated",
+        json!({"tokenUsage": {"total": {"totalTokens": 900}, "last": {"totalTokens": 500},
+            "modelContextWindow": 2000}}),
+    );
+    assert_eq!((a.ctx, a.ctx_tok), (25.0, 500));
+}

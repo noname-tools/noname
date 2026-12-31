@@ -17,6 +17,10 @@ use super::rpc::{Conn, Launch, hello};
 use crate::St;
 use crate::rules::{self, Places, Rules, Ruling};
 
+mod actions;
+
+use self::actions::{Action, Side};
+
 /// How long the handshake may take before noname gives up on an app-server.
 const HANDSHAKE: Duration = Duration::from_secs(30);
 /// How long a stopped turn may take to end before the app-server is started anew.
@@ -33,6 +37,11 @@ enum Want {
     Last,
     Open,
     Turn,
+    Compact,
+    Name,
+    Fork,
+    SideOpen,
+    SideTurn,
     Other,
 }
 
@@ -188,8 +197,17 @@ pub(super) struct Server {
     pub(super) model: Option<String>,
     /// The model the open thread runs on.
     thread_model: String,
-    /// The effort picked with `/effort`.
+    /// The effort that goes with a message without one, to undo an effort picked before.
     effort: Option<String>,
+    /// Whether the thread got an effort, which codex keeps for its next turns.
+    sent_effort: bool,
+    /// The model and effort last said not to fit.
+    unfit: String,
+    /// What waits until the thread is open.
+    todo: Vec<Action>,
+    /// The name the copy asked for gets.
+    fork: String,
+    side: Option<Side>,
     pub(super) env: Vec<PathBuf>,
     /// Whether the thread knows the environment's skills.
     primed: bool,
@@ -268,6 +286,11 @@ impl Server {
             model,
             thread_model: String::new(),
             effort: None,
+            sent_effort: false,
+            unfit: String::new(),
+            todo: vec![],
+            fork: String::new(),
+            side: None,
             env: vec![],
             carry: None,
             config: Value::Null,
@@ -381,12 +404,15 @@ impl Server {
 
     /// Whether the user waits for something.
     fn busy(&self) -> bool {
-        self.queued.is_some() || self.turn.as_ref().is_some_and(|t| t.stopped.is_none())
+        self.queued.is_some()
+            || self.compacting()
+            || self.turn.as_ref().is_some_and(|t| t.stopped.is_none())
     }
 
     /// Ends the message the user waits for with the line `m`.
     fn fail(&mut self, m: String) -> Vec<Ev> {
         self.queued = None;
+        self.todo.clear();
         self.turn = None;
         self.asks.clear();
         self.shown = false;
@@ -406,6 +432,10 @@ impl Server {
         self.asks.clear();
         self.shown = false;
         self.total = 0;
+        if self.side.take().is_some() {
+            self.notes
+                .push(Ev::SideEnd(Some("codex was restarted".into())));
+        }
     }
 
     fn ask_for(&mut self, w: Want, method: &str, params: Value) -> u64 {
@@ -468,10 +498,11 @@ impl Server {
 
     /// Starts the turn of the waiting message once the thread is open and no turn runs.
     fn flush(&mut self) {
+        self.run_todo();
         let settling = self
             .wait
             .values()
-            .any(|w| matches!(w, Want::Config | Want::Open));
+            .any(|w| matches!(w, Want::Config | Want::Open | Want::Fork));
         if !self.loaded || settling || self.turn.is_some() {
             return;
         }
@@ -493,7 +524,17 @@ impl Server {
             .filter(|e| !e.is_empty())
             .or_else(|| self.effort.clone());
         if let Some(e) = effort {
-            p["effort"] = json!(e);
+            if self.takes(&e) {
+                p["effort"] = json!(e);
+                self.sent_effort = true;
+            } else {
+                let said = format!("{} does not take effort {e}", self.model());
+                if self.unfit != said {
+                    self.notes
+                        .push(Ev::Sys(format!("codex: {said}, asked without it")));
+                    self.unfit = said;
+                }
+            }
         }
         self.turns += 1;
         self.tok = 0;
@@ -512,6 +553,12 @@ impl Server {
         let Some(w) = self.wait.remove(&id) else {
             return vec![];
         };
+        if matches!(
+            w,
+            Want::Compact | Want::Name | Want::Fork | Want::SideOpen | Want::SideTurn
+        ) {
+            return self.done(w, id, v);
+        }
         if let Some(e) = v.get("error") {
             let m = one(&sv(e, "message"), 200);
             return match w {
@@ -550,7 +597,7 @@ impl Server {
                     self.open();
                     vec![]
                 }
-                Want::Turn | Want::Models | Want::Other => vec![],
+                _ => vec![],
             };
         }
         let r = &v["result"];
@@ -603,7 +650,7 @@ impl Server {
                 }
                 vec![]
             }
-            Want::Other => vec![],
+            _ => vec![],
         }
     }
 
@@ -651,6 +698,9 @@ impl Server {
     }
 
     fn notify(&mut self, method: &str, p: &Value) -> Vec<Ev> {
+        if self.of_side(p) {
+            return self.side_event(method, p);
+        }
         let thread = p["threadId"].as_str();
         let of_a_subagent = thread.is_some_and(|t| Some(t) != self.tid.as_deref());
         if of_a_subagent {
@@ -671,10 +721,7 @@ impl Server {
                 vec![Ev::Sys(format!("codex: {}", one(&sv(p, "summary"), 200)))]
             }
             "model/rerouted" => vec![Ev::Model(sv(p, "toModel"))],
-            "thread/tokenUsage/updated" => {
-                self.count(&p["tokenUsage"]);
-                vec![]
-            }
+            "thread/tokenUsage/updated" => self.count(&p["tokenUsage"]),
             "turn/started" => {
                 let id = p["turn"]["id"].as_str().map(String::from);
                 if let Some(t) = self.turn.as_mut().filter(|t| t.id.is_none()) {
@@ -834,13 +881,20 @@ impl Server {
         v
     }
 
-    fn count(&mut self, usage: &Value) {
+    /// Counts the tokens of the turn and reports how full the context is.
+    fn count(&mut self, usage: &Value) -> Vec<Ev> {
         let total = usage["total"]["totalTokens"].as_u64().unwrap_or(0);
+        let last = usage["last"]["totalTokens"].as_u64();
         if total > self.total && self.turn.is_some() {
-            let last = usage["last"]["totalTokens"].as_u64().unwrap_or(0);
-            self.tok = self.tok.saturating_add(last);
+            self.tok = self.tok.saturating_add(last.unwrap_or(0));
         }
         self.total = total;
+        last.map(|used| Ev::Context {
+            used: Some(used),
+            window: usage["modelContextWindow"].as_u64(),
+        })
+        .into_iter()
+        .collect()
     }
 
     fn completed(&mut self, turn: &Value) -> Vec<Ev> {
@@ -879,6 +933,10 @@ impl Server {
     }
 
     fn request(&mut self, id: Value, method: &str, p: &Value) -> Vec<Ev> {
+        if self.of_side(p) {
+            self.refuse_side(id, method, p);
+            return vec![];
+        }
         let files = self
             .items
             .get(&sv(p, "itemId"))
@@ -1015,6 +1073,7 @@ impl Server {
     /// Ends the running turn; what still comes of it is not shown.
     pub(super) fn stop(&mut self) {
         self.queued = None;
+        self.todo.retain(|a| !matches!(a, Action::Compact));
         while let Some(q) = self.asks.pop_front() {
             self.reply(&q.id, q.cancel());
         }
@@ -1033,6 +1092,9 @@ impl Server {
         self.primed = false;
         self.carry = None;
         self.queued = None;
+        self.todo.clear();
+        self.sent_effort = false;
+        self.effort = None;
     }
 
     /// Continues with thread `id`.
@@ -1048,6 +1110,7 @@ impl Server {
         self.primed = tid.is_some();
         self.tid = tid;
         self.last = false;
+        self.todo.clear();
     }
 
     pub(super) fn model(&self) -> String {
@@ -1072,43 +1135,38 @@ impl Server {
         })
     }
 
-    /// Picks the effort for the coming turns. Codex keeps the last one of a thread, so going back
-    /// to the default sends that default.
-    fn set_effort(&mut self, arg: &str) -> Reply {
-        let levels: Vec<String> = self
-            .listed()
-            .and_then(|m| m["supportedReasoningEfforts"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e["reasoningEffort"].as_str().map(String::from))
-            .collect();
-        let known = if levels.is_empty() {
-            "low, medium or high".to_string()
+    /// The efforts the model list names for the running model, `None` when it does not list it.
+    fn efforts(&self) -> Option<Vec<String>> {
+        let l = self.listed()?["supportedReasoningEfforts"].as_array()?;
+        Some(
+            l.iter()
+                .filter_map(|e| e["reasoningEffort"].as_str().map(String::from))
+                .collect(),
+        )
+    }
+
+    /// Whether the running model takes the effort `e`, as far as codex says.
+    fn takes(&self, e: &str) -> bool {
+        self.efforts().is_none_or(|l| l.iter().any(|x| x == e))
+    }
+
+    /// The levels to pick from; codex's usual ones until it listed its models.
+    pub(super) fn effort_levels(&self) -> Vec<String> {
+        self.efforts()
+            .unwrap_or_else(|| ["low", "medium", "high"].map(String::from).to_vec())
+    }
+
+    /// Codex keeps the last effort of a thread, so a message without one goes with the default
+    /// again.
+    pub(super) fn effort_changed(&mut self) {
+        self.effort = if std::mem::take(&mut self.sent_effort) {
+            self.config["model_reasoning_effort"]
+                .as_str()
+                .or_else(|| self.listed()?["defaultReasoningEffort"].as_str())
+                .map(String::from)
         } else {
-            levels.join(", ")
+            None
         };
-        if arg.is_empty() {
-            let now = self.effort.as_deref().unwrap_or("codex's own");
-            return Reply::Toast(format!("effort {now}  ·  /effort {known} or default"));
-        }
-        let arg = arg.to_lowercase();
-        if arg == "default" {
-            self.effort = self.effort.take().and_then(|_| {
-                self.config["model_reasoning_effort"]
-                    .as_str()
-                    .or_else(|| self.listed()?["defaultReasoningEffort"].as_str())
-                    .map(String::from)
-            });
-            return Reply::Toast("effort back to codex's own".into());
-        }
-        if !levels.is_empty() && !levels.contains(&arg) {
-            return Reply::Toast(format!(
-                "{} has no effort {arg}  ·  use {known}",
-                self.model()
-            ));
-        }
-        self.effort = Some(arg.clone());
-        Reply::Toast(format!("effort {arg} from the next message on"))
     }
 
     pub(super) fn command(&mut self, c: &str, arg: &str) -> Reply {
@@ -1121,7 +1179,6 @@ impl Server {
                 self.model = pick.clone();
                 Reply::Model(pick.unwrap_or_else(|| self.model()))
             }
-            "effort" => self.set_effort(arg),
             _ => Reply::Unknown,
         }
     }
