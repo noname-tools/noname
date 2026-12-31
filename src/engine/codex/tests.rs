@@ -1365,3 +1365,29 @@ fn the_token_count_fills_the_context_bar() {
     );
     assert_eq!((a.ctx, a.ctx_tok), (25.0, 500));
 }
+
+#[test]
+fn a_compaction_right_after_esc_waits_for_the_stopped_turn() {
+    let (mut a, s) = running(0);
+    a.stop();
+    a.cmd("compact");
+    assert!(s.params("thread/compact/start").is_empty());
+    event(
+        &mut a,
+        "turn/completed",
+        json!({"turn": {"id": "u1", "status": "interrupted"}}),
+    );
+    assert!(a.busy);
+    assert_eq!(s.params("thread/compact/start").len(), 1);
+}
+
+#[test]
+fn a_side_question_ends_when_the_session_cannot_be_opened() {
+    let (mut a, _) = wired(0, &["-r", "gone"], &cwd());
+    a.cmd("btw q");
+    a.feed(json!({"id": 1, "result": {}}));
+    a.feed(json!({"id": 2, "result": {"config": {}}}));
+    a.feed(json!({"id": 4, "error": {"message": "no such thread"}}));
+    let b = a.btw.as_ref().expect("the window");
+    assert!(b.fin && b.full.contains("no such thread"), "{:?}", b.full);
+}
