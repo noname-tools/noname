@@ -6,7 +6,7 @@ pub(crate) mod api;
 pub(crate) mod http;
 mod mcp;
 pub(crate) mod prov;
-pub(super) mod tools;
+pub(crate) mod tools;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

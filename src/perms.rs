@@ -1,5 +1,6 @@
-//! The `/permissions` window: Claude Code's permission rules, read from its settings files and written
-//! back to them. A running claude notices a change by itself.
+//! The `/permissions` window: permission rules, read from their files and written back to them. With
+//! Claude these are Claude Code's settings files, which a running claude notices by itself; with the
+//! other engines they are noname's own, see `src/rules.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,11 @@ use serde_json::value::RawValue;
 
 use crate::sys;
 
-/// The lists as (title, key in a settings file, what it does).
-pub const LISTS: [(&str, &str, &str); 4] = [
+/// The lists of a window as (title, key in a file, what it does).
+pub type Lists = [(&'static str, &'static str, &'static str); 4];
+
+/// The lists for Claude Code's rules.
+pub const LISTS: Lists = [
     ("Allow", "allow", "Claude does this without asking"),
     (
         "Ask",
@@ -34,7 +38,19 @@ pub const FOLDERS: usize = 3;
 
 type Obj<'a> = BTreeMap<String, &'a RawValue>;
 
-/// A settings file of Claude Code.
+/// What a window shows and where its rules are.
+pub struct Book {
+    /// The files, the one a new rule goes to first.
+    pub files: Vec<Source>,
+    /// The titles and texts.
+    pub lists: &'static Lists,
+    /// The working folder.
+    pub cwd: PathBuf,
+    /// Says what is wrong with a file and its content, when the window's own reading would not.
+    pub check: Option<fn(&Path, &str) -> Option<String>>,
+}
+
+/// A file with permission rules.
 #[derive(Clone)]
 pub struct Source {
     /// Where it is.
@@ -56,13 +72,16 @@ pub struct New {
 
 /// The open window.
 pub struct Panel {
+    /// The titles and texts.
+    pub lists: &'static Lists,
+    check: Option<fn(&Path, &str) -> Option<String>>,
     /// The open list, a place in [`LISTS`].
     pub tab: usize,
     /// Selected row; the first one adds a rule.
     pub sel: usize,
     /// The rules of each list, with the place of their file in `files`.
     pub rules: [Vec<(String, usize)>; 4],
-    /// The settings files there are.
+    /// The files there are.
     pub files: Vec<Source>,
     /// The new rule, while one is typed in.
     pub new: Option<New>,
@@ -140,7 +159,7 @@ fn line(text: &str, part: &str) -> impl Fn(serde_json::Error) -> usize {
     move |e| before + e.line().max(1)
 }
 
-/// The rules in list `key` of the settings file with the content `text`, or the line it is broken in.
+/// The rules in list `key` of the file with the content `text`, or the line it is broken in.
 fn rules(text: &str, key: &str) -> Result<Vec<String>, usize> {
     if text.trim().is_empty() {
         return Ok(vec![]);
@@ -156,7 +175,7 @@ fn rules(text: &str, key: &str) -> Result<Vec<String>, usize> {
 
 /// `text`, the content of a settings file, with `rule` added to the list `key` or taken out of it.
 /// Everything else stays as it is, down to the spaces. The error is the line the file is broken in.
-fn change(text: &str, key: &str, rule: &str, add: bool) -> Result<String, usize> {
+pub(crate) fn change(text: &str, key: &str, rule: &str, add: bool) -> Result<String, usize> {
     if text.trim().is_empty() && !add {
         return Ok(text.into());
     }
@@ -252,16 +271,29 @@ fn valid(tab: usize, text: &str) -> Result<String, String> {
 impl Panel {
     /// Opens the window on list `tab` for a claude in the folder `cwd` with the config folder `user`.
     pub fn open(tab: usize, cwd: &Path, user: &Path) -> Panel {
+        let book = Book {
+            files: files(cwd, user),
+            lists: &LISTS,
+            cwd: cwd.to_path_buf(),
+            check: None,
+        };
+        Panel::of(tab, book)
+    }
+
+    /// Opens the window on list `tab` of the rules in `book`.
+    pub(crate) fn of(tab: usize, book: Book) -> Panel {
         let mut p = Panel {
+            lists: book.lists,
+            check: book.check,
             tab,
             sel: 0,
             rules: Default::default(),
-            files: files(cwd, user),
+            files: book.files,
             new: None,
             del: false,
             note: None,
             bad: vec![],
-            cwd: cwd.to_path_buf(),
+            cwd: book.cwd,
         };
         p.load();
         p
@@ -278,11 +310,16 @@ impl Panel {
                     continue;
                 }
             };
-            for (list, l) in self.rules.iter_mut().zip(LISTS) {
+            let wrong = self.check.and_then(|check| check(&f.path, &text));
+            let said = wrong.is_some();
+            self.bad.extend(wrong);
+            for (list, l) in self.rules.iter_mut().zip(self.lists) {
                 match rules(&text, l.1) {
                     Ok(v) => list.extend(v.into_iter().map(|r| (r, i))),
                     Err(e) => {
-                        self.bad.push(broken(&f.path, e));
+                        if !said {
+                            self.bad.push(broken(&f.path, e));
+                        }
                         break;
                     }
                 }
@@ -319,7 +356,7 @@ impl Panel {
             return true;
         }
         let del = std::mem::take(&mut self.del);
-        let n = LISTS.len();
+        let n = self.lists.len();
         match k.code {
             KeyCode::Char(_) if k.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Esc => return del,
@@ -407,7 +444,10 @@ impl Panel {
         let f = &self.files[i].path;
         // read again: claude itself writes to these files too
         let text = read(f)?;
-        let new = change(&text, LISTS[self.tab].1, rule, add).map_err(|e| broken(f, e))?;
+        let new = change(&text, self.lists[self.tab].1, rule, add).map_err(|e| {
+            let own = self.check.and_then(|check| check(f, &text));
+            own.unwrap_or_else(|| broken(f, e))
+        })?;
         if new == text {
             return Ok(());
         }
@@ -458,7 +498,7 @@ pub(crate) fn read(f: &Path) -> Result<String, String> {
 }
 
 /// Replaces the content of `f` in one step. Others can read it as before.
-fn put(f: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn put(f: &Path, text: &str) -> std::io::Result<()> {
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
     }

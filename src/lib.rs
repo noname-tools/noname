@@ -18,6 +18,7 @@ mod own;
 pub mod perms;
 mod phone;
 mod proc;
+mod rules;
 mod proj;
 #[cfg(test)]
 pub(crate) mod scratch;
