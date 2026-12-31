@@ -392,10 +392,11 @@ fn folder_key(d: &Path) -> String {
     format!("read:{}", d.display())
 }
 
-/// What is remembered for a rules file that leads to `p`, and whether it may be read.
-fn rules_key(p: &Peek, may: bool) -> String {
+/// The entries of the session's allow list that remember the answer about the rules file at `p`:
+/// the one for yes and the one for no.
+fn rules_keys(p: &Peek) -> [String; 2] {
     let (Peek::Secret(f) | Peek::Outside(f)) = p;
-    format!("{}rules:{}", if may { "" } else { "no-" }, f.display())
+    ["rules", "no-rules"].map(|k| format!("{k}:{}", f.display()))
 }
 
 fn holds_home(d: &Path) -> bool {
@@ -523,42 +524,64 @@ impl Turn {
         let mode = rules.mode(self.ctl.mode.load(Ordering::Relaxed));
         let req = tools::request("read", &json!({"path": f}));
         let ruling = rules.judge(&req, mode);
-        let keep = |may| {
-            if let Ok(mut s) = self.always.lock() {
-                s.insert(rules_key(p, may));
-            }
-            may
-        };
+        let [yes, no] = rules_keys(p);
         match rules::settle(
             &ruling,
             mode,
             req.kind == Kind::Reads,
             allowed(mode, Need::Peek),
         ) {
-            Gate::Denied(_) | Gate::Refused(_) => return false,
-            Gate::Run => return keep(true),
+            Gate::Denied(rule) => {
+                if self.keep_answer(no, &yes) {
+                    let file = format!("{file} is left out, your rule {rule} denies reading it");
+                    self.ev(Ev::Sys(file));
+                }
+                return false;
+            }
+            Gate::Refused(_) => return false,
+            Gate::Run => {
+                self.keep_answer(yes, &no);
+                return true;
+            }
             Gate::Ask => {}
         }
-        let known = |may| {
-            self.always
-                .lock()
-                .is_ok_and(|s| s.contains(&rules_key(p, may)))
-        };
-        if ruling == Ruling::Open && (known(true) || known(false)) {
-            return known(true);
+        let known = self.always.lock().ok().and_then(|s| {
+            let said = s.contains(&yes);
+            (said || s.contains(&no)).then_some(said)
+        });
+        if ruling == Ruling::Open
+            && let Some(may) = known
+        {
+            return may;
         }
         let what = format!(
             "read {} as project rules, {file} links there",
             tools::shown(f)
         );
         let save = rules.offer(&req, mode);
-        match self.ask(what, save.clone()) {
-            Some('p') if !save.is_empty() => self.remember(&save),
-            Some('n') => return keep(false),
-            Some(_) => {}
+        let may = match self.ask(what, save.clone()) {
+            Some('p') if !save.is_empty() => {
+                self.remember(&save);
+                true
+            }
+            Some(c) => c != 'n',
             None => return false,
+        };
+        if may {
+            self.keep_answer(yes, &no);
+        } else {
+            self.keep_answer(no, &yes);
         }
-        keep(true)
+        may
+    }
+
+    /// Keeps the answer `key` for the session in place of its opposite `other`; says whether it
+    /// is new.
+    fn keep_answer(&self, key: String, other: &str) -> bool {
+        self.always.lock().is_ok_and(|mut s| {
+            s.remove(other);
+            s.insert(key)
+        })
     }
 
     /// The provider, the model and the key the turn talks to.
@@ -1066,7 +1089,7 @@ impl Native {
                 && self
                     .always
                     .lock()
-                    .is_ok_and(|s| s.contains(&rules_key(p, true)))
+                    .is_ok_and(|s| s.contains(&rules_keys(p)[0]))
         })
     }
 
