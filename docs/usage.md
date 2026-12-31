@@ -69,7 +69,7 @@ On the other engines the panel has two tabs and shows no costs:
 
 | Tab | What it shows |
 |---|---|
-| Status | engine and its version, model, effort, session id, folder, permission mode, instruction files, skills, and the [MCP servers](engines.md#mcp-servers) with their state on noname's own agent, ACP agents and Codex |
+| Status | engine and its version, model, effort, session id, folder, permission mode, noname's [rules files](chat.md#permission-rules) and whether one is broken, instruction files, skills, and the [MCP servers](engines.md#mcp-servers) with their state on noname's own agent, ACP agents and Codex |
 | Usage | the tokens used since noname took up the session, how full the context is, and the limits the engine reports |
 
 ### Stats

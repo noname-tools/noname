@@ -9,10 +9,14 @@ use crate::engine::{Version, opencode};
 use crate::instructions::{self, Places};
 use crate::mcp::{Row, visible};
 use crate::own::{Did, file_row};
+use crate::rules;
 use crate::{App, MODES, Pk, usage};
 
 /// The tab names of the settings panel of these engines.
 pub(crate) const TABS: [&str; 2] = ["Status", "Usage"];
+
+/// The columns the labels of the panel take.
+const LABEL: usize = 18;
 
 /// The kind of [`Pk`] that is this panel.
 pub(crate) const PANEL: u8 = 10;
@@ -30,10 +34,16 @@ impl Pk {
 
 type Lines = Vec<(char, String)>;
 
+/// Adds `k` with its value; a long value goes on under itself, see [`LABEL`].
 fn kv(v: &mut Lines, k: &str, val: &str) {
     if !val.is_empty() {
-        v.push(('w', format!("{:<18}{val}", format!("{k}:"))));
+        v.push(('k', format!("{:<LABEL$}{val}", format!("{k}:"))));
     }
+}
+
+/// Adds a further line of the value above.
+fn more(v: &mut Lines, val: &str) {
+    v.push(('k', format!("{:LABEL$}{val}", "")));
 }
 
 /// What the Status page is made of.
@@ -50,6 +60,8 @@ struct Status {
     /// The skills the engine itself reports, as commands.
     reported: Vec<String>,
     servers: Result<Vec<Row>, String>,
+    /// Where noname's rules are, when they decide for the engine.
+    rules: Option<rules::Places>,
 }
 
 /// The first line `program --version` prints, or why there is none.
@@ -92,6 +104,7 @@ fn status_page(s: &Status, at: &Places) -> Lines {
     kv(&mut v, "Session ID", &s.session);
     kv(&mut v, "cwd", &s.cwd);
     kv(&mut v, "Permission mode", &s.mode);
+    rules_lines(&mut v, s);
     v.push((' ', String::new()));
     let files: Vec<String> = instructions::docs(&s.id, at)
         .into_iter()
@@ -103,6 +116,37 @@ fn status_page(s: &Status, at: &Places) -> Lines {
     kv(&mut v, "Skills", &skill_names(s, at).join(", "));
     server_lines(&mut v, &s.servers);
     v
+}
+
+/// The rules files that are there, and what is wrong when one is broken.
+fn rules_lines(v: &mut Lines, s: &Status) {
+    let Some(places) = &s.rules else {
+        kv(v, "Rules", &format!("not applied by {}", s.engine));
+        return;
+    };
+    let files: Vec<String> = places
+        .book()
+        .files
+        .iter()
+        .filter(|f| f.path.is_file())
+        .map(|f| {
+            let path = crate::shown_path(&f.path.to_string_lossy());
+            format!("{}  {path}", f.who)
+        })
+        .collect();
+    if files.is_empty() {
+        kv(v, "Rules", "none");
+    }
+    for (i, f) in files.iter().enumerate() {
+        if i == 0 {
+            kv(v, "Rules", f);
+        } else {
+            more(v, f);
+        }
+    }
+    if let Some(why) = rules::Rules::load(places).broken() {
+        more(v, why);
+    }
 }
 
 /// One line for each MCP server, with its state.
@@ -121,7 +165,7 @@ fn server_lines(v: &mut Lines, servers: &Result<Vec<Row>, String>) {
         if i == 0 {
             kv(v, "MCP servers", line);
         } else {
-            v.push(('w', format!("{:18}{line}", "")));
+            more(v, line);
         }
     }
 }
@@ -187,6 +231,7 @@ impl App {
             mode: MODES.get(self.mode).copied().unwrap_or("").to_string(),
             env: crate::env_dir(),
             servers: Ok(vec![]),
+            rules: e.follows_rules().then(rules::Places::here),
             // an ACP agent reports its skills as commands
             reported: if e.id().starts_with("acp:") {
                 e.commands().into_iter().map(|c| c.0).collect()
@@ -383,6 +428,7 @@ mod tests {
                     log: vec![],
                 },
             ]),
+            rules: None,
         };
         let t = text(&status_page(&s, &at));
         assert!(t.contains("Instructions:     AGENTS.md"), "{t}");
@@ -396,6 +442,48 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("Version:          unknown") && !t.contains("Effort:"));
+    }
+
+    #[test]
+    fn the_status_page_lists_the_rules_files_and_says_when_one_is_broken() {
+        let d = Scratch::new("about-rules");
+        let places = rules::Places {
+            cfg: d.join("config"),
+            cwd: d.join("p"),
+        };
+        std::fs::create_dir_all(d.join("config")).expect("folders");
+        std::fs::create_dir_all(d.join("p")).expect("folders");
+        let mut s = Status {
+            engine: "native".into(),
+            id: "native".into(),
+            version: Version::Unknown,
+            model: String::new(),
+            effort: String::new(),
+            session: String::new(),
+            cwd: String::new(),
+            mode: String::new(),
+            env: None,
+            reported: vec![],
+            servers: Ok(vec![]),
+            rules: Some(places.clone()),
+        };
+        let page = |s: &Status| {
+            let mut v = vec![];
+            rules_lines(&mut v, s);
+            text(&v)
+        };
+        assert_eq!(page(&s), "Rules:            none\n");
+        let global = d.join("config/permissions.json");
+        std::fs::write(&global, "{\"permissions\": {}}").expect("a file");
+        let t = page(&s);
+        assert!(t.starts_with("Rules:            all projects  "), "{t}");
+        assert!(t.contains("permissions.json") && !t.contains("broken"));
+        std::fs::write(&global, "{ not json").expect("a file");
+        let t = page(&s);
+        assert!(t.contains("is broken in line"), "{t}");
+        s.rules = None;
+        s.engine = "opencode".into();
+        assert_eq!(page(&s), "Rules:            not applied by opencode\n");
     }
 
     #[test]

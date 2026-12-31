@@ -1160,6 +1160,10 @@ impl Engine for Acp {
         }))
     }
 
+    fn follows_rules(&self) -> bool {
+        true
+    }
+
     fn lists_mcp(&self) -> bool {
         true
     }

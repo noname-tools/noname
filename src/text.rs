@@ -91,6 +91,17 @@ pub fn wrap(s: &str, w: usize) -> Vec<String> {
     o
 }
 
+/// The line `l` in rows of at most `w` columns, where the rows after the first start in column
+/// `indent`, under the value that follows a label.
+pub fn hanging(l: &str, indent: usize, w: usize) -> Vec<String> {
+    let cut = l.char_indices().nth(indent).map_or(l.len(), |x| x.0);
+    let (label, value) = l.split_at(cut);
+    let mut rows = wrap(value, w.saturating_sub(indent).max(4)).into_iter();
+    let mut out = vec![format!("{label}{}", rows.next().unwrap_or_default())];
+    out.extend(rows.map(|r| format!("{:indent$}{r}", "")));
+    out
+}
+
 fn words(s: &str) -> Vec<String> {
     let mut v: Vec<String> = vec![];
     let mut sp = None;
@@ -521,6 +532,18 @@ mod tests {
             askline("echo ok\nrm -rf ~\x1b[2J"),
             "echo ok\u{23ce}rm -rf ~\u{241b}[2J"
         );
+    }
+
+    #[test]
+    fn a_long_value_goes_on_under_itself() {
+        assert_eq!(
+            hanging("Name:   one two three", 8, 16),
+            ["Name:   one two", "        three"]
+        );
+        assert_eq!(hanging("Name:   ab", 8, 40), ["Name:   ab"]);
+        let long = hanging("Path:   /aaaaaaaaaaaaaaaaaaaa", 8, 16);
+        assert_eq!(long.len(), 3, "{long:?}");
+        assert!(long.iter().all(|r| r.len() <= 16), "{long:?}");
     }
 
     #[test]

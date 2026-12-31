@@ -280,6 +280,10 @@ impl Engine for Codex {
         })
     }
 
+    fn follows_rules(&self) -> bool {
+        self.exec.is_none()
+    }
+
     fn lists_mcp(&self) -> bool {
         self.exec.is_none()
     }

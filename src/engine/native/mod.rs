@@ -1369,6 +1369,10 @@ impl Engine for Native {
         }))
     }
 
+    fn follows_rules(&self) -> bool {
+        true
+    }
+
     fn lists_mcp(&self) -> bool {
         true
     }

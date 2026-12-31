@@ -997,6 +997,9 @@ pub struct Pk {
     pub tab: usize,
     /// Settings panel (kind 5): the lines of each tab as (colour code, text).
     pub pages: Vec<Vec<(char, String)>>,
+    /// Settings panel: the rows the open tab took when it was last drawn, more than its lines
+    /// where long ones went on in further rows.
+    pub drawn: std::cell::Cell<usize>,
     /// Settings panel, Stats tab: Claude Code's stats plus the days after its last count (null until read).
     pub st: serde_json::Value,
     /// Settings panel, Stats tab: the date range, an index into `usage::RANGES`.
@@ -2939,7 +2942,7 @@ impl App {
         let n = p.items.len();
         if p.kind == 5 || p.kind == about::PANEL {
             let mut redo = false;
-            let h = p.pages.get(p.tab).map_or(0, |x| x.len());
+            let h = p.pages.get(p.tab).map_or(0, |x| x.len()).max(p.drawn.get());
             let n = p.tabs().len();
             match k.code {
                 KeyCode::Esc => self.pk = None,
