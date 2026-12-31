@@ -19,10 +19,14 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use super::{Call, Engine, Ev, Prompt, Reply, one, spawn_err, sv, tail};
+use super::{Call, Can, Engine, Ev, Prompt, Reply, Version, one, spawn_err, sv, tail};
 use crate::proc;
 use crate::rules::{self, Decision, Places, Rules};
 use crate::{Ln, St, Tk};
+
+mod session;
+
+use self::session::{Abilities, Side};
 
 /// What a request noname sent is waiting for.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -31,6 +35,11 @@ enum Want {
     New,
     Load,
     Prompt,
+    Title,
+    Fork,
+    SideFork,
+    SideMode,
+    SidePrompt,
     Other,
 }
 
@@ -54,6 +63,16 @@ impl Waiting {
         } else {
             Ev::AskRule(what, self.save.clone())
         }
+    }
+}
+
+impl Want {
+    /// Whether a message has to wait for the answer to this.
+    fn holds_messages(self) -> bool {
+        !matches!(
+            self,
+            Want::Title | Want::SideFork | Want::SideMode | Want::SidePrompt | Want::Other
+        )
     }
 }
 
@@ -104,6 +123,14 @@ pub(crate) struct Acp {
     /// Events for the chat that came up while a message was sent.
     notes: Vec<Ev>,
     servers: mcp::Servers,
+    able: Abilities,
+    /// The name asked for with `/rename`, until the agent confirms it.
+    title: String,
+    /// The name the copy asked for gets.
+    fork_name: String,
+    side: Option<Side>,
+    /// The sessions of side questions, whose updates stay out of the chat.
+    side_ids: Vec<String>,
 }
 
 impl Acp {
@@ -149,6 +176,11 @@ impl Acp {
             carry: None,
             notes: vec![],
             servers: mcp::Servers::new(),
+            able: Abilities::default(),
+            title: String::new(),
+            fork_name: String::new(),
+            side: None,
+            side_ids: vec![],
         }
     }
 
@@ -227,6 +259,11 @@ impl Acp {
         self.asks.clear();
         self.servers.clear();
         self.loading = false;
+        self.able = Abilities::default();
+        if self.side.take().is_some() {
+            self.notes
+                .push(Ev::SideEnd(Some(format!("{} stopped", self.name))));
+        }
     }
 
     fn write(&mut self, v: &Value) {
@@ -286,7 +323,7 @@ impl Acp {
     /// Sends the queued prompt once the session is ready. A stopped prompt has to answer first:
     /// agents refuse a new prompt while the old one still runs.
     fn flush(&mut self) {
-        if self.servers.holding() || self.wait.values().any(|w| *w != Want::Other) {
+        if self.servers.holding() || self.wait.values().any(|w| w.holds_messages()) {
             return;
         }
         let Some(sid) = self.sid.clone() else {
@@ -372,6 +409,12 @@ impl Acp {
             self.flush();
             return vec![];
         }
+        if matches!(
+            w,
+            Want::Title | Want::Fork | Want::SideFork | Want::SideMode | Want::SidePrompt
+        ) {
+            return self.session_response(w, id, v);
+        }
         if let Some(e) = v.get("error") {
             if w == Want::Other {
                 return vec![];
@@ -401,10 +444,12 @@ impl Acp {
                 self.can_load = r["agentCapabilities"]["loadSession"] == true;
                 self.can_img = r["agentCapabilities"]["promptCapabilities"]["image"] == true;
                 self.servers.http = Some(r["agentCapabilities"]["mcpCapabilities"]["http"] == true);
+                self.able.greeted(r);
                 self.open()
             }
             Want::New => {
                 self.sid = r["sessionId"].as_str().map(String::from);
+                self.able.opened(r);
                 let m = r["models"]["currentModelId"]
                     .as_str()
                     .map(String::from)
@@ -426,6 +471,7 @@ impl Acp {
             }
             Want::Load => {
                 self.loading = false;
+                self.able.opened(r);
                 self.flush();
                 vec![]
             }
@@ -462,13 +508,19 @@ impl Acp {
                 v.push(Ev::Done);
                 v
             }
-            Want::Other => vec![],
+            _ => vec![],
         }
     }
 
     fn request(&mut self, id: Value, m: &str, p: &Value) -> Vec<Ev> {
         if m != "session/request_permission" {
             self.write(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("noname does not offer {m}")}}));
+            return vec![];
+        }
+        if self.of_side(p) {
+            // a side question gets no permission for anything
+            let opts = p["options"].as_array().cloned().unwrap_or_default();
+            self.choose(&id, &opts, 'n');
             return vec![];
         }
         let tc = &p["toolCall"];
@@ -583,10 +635,18 @@ impl Acp {
     }
 
     fn update(&mut self, u: &Value) -> Vec<Ev> {
+        let kind = sv(u, "sessionUpdate");
+        if kind == "session_info_update" {
+            return u["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(|t| Ev::Title(t.to_string()))
+                .into_iter()
+                .collect();
+        }
         if self.loading {
             return vec![];
         }
-        let kind = sv(u, "sessionUpdate");
         if self.prompt.is_none() && kind != "available_commands_update" {
             // the rest of a stopped turn: its blocks are already marked interrupted
             return vec![];
@@ -965,10 +1025,10 @@ impl Engine for Acp {
             // a stopped prompt that has not answered yet is no reason to report the exit
             let busy = self.prompt.is_some()
                 || self.queued.is_some()
-                || self
-                    .wait
-                    .iter()
-                    .any(|(id, w)| *w != Want::Prompt || self.prompt == Some(*id));
+                || self.wait.iter().any(|(id, w)| match w {
+                    Want::Prompt => self.prompt == Some(*id),
+                    w => w.holds_messages(),
+                });
             self.kill();
             return if busy {
                 self.fail(&format!("{} exited", self.name))
@@ -983,6 +1043,9 @@ impl Engine for Acp {
                 None => vec![],
             },
             (Some(id), false) => self.request(id, &m, &e["params"]),
+            (None, false) if m == "session/update" && self.of_side(&e["params"]) => {
+                self.side_update(&e["params"])
+            }
             (None, false) if m == "session/update" => self.update(&e["params"]["update"]),
             _ => vec![],
         }
@@ -1004,6 +1067,39 @@ impl Engine for Acp {
         }
         self.queued = None;
         true
+    }
+
+    fn can(&self, c: Can) -> bool {
+        // until the agent said what it can, the command is offered and asks for a message
+        let has = |able: bool| !self.able.known || able;
+        match c {
+            Can::Rename => has(self.able.title),
+            Can::Branch | Can::Btw => has(self.able.fork),
+            Can::Compact | Can::Context | Can::Effort => false,
+        }
+    }
+
+    fn rename(&mut self, title: &str) -> Result<(), String> {
+        self.name_session(title)
+    }
+
+    fn branch(&mut self, name: &str) -> Result<(), String> {
+        self.fork_session(name)
+    }
+
+    fn btw(&mut self, q: &str, _effort: &str) -> Result<(), String> {
+        self.ask_aside(q)
+    }
+
+    fn btw_close(&mut self) {
+        self.drop_side();
+    }
+
+    fn version(&self) -> Version {
+        self.able
+            .version
+            .clone()
+            .map_or(Version::Unknown, Version::Known)
     }
 
     fn reset(&mut self) {
@@ -1908,6 +2004,235 @@ mod tests {
         assert!(
             said.iter()
                 .any(|v| matches!(v, Ev::Sys(t) if t.contains("no images"))),
+        );
+    }
+
+    /// An agent that can name and fork sessions and offers a plan mode, with a finished turn in
+    /// session s1; the next request noname sends is 4.
+    fn able() -> (App, Sink) {
+        let (mut a, s) = agent(0);
+        a.feed(json!({"id": 1, "result": {"protocolVersion": 1,
+            "agentInfo": {"name": "x", "version": "1.2.3"},
+            "agentCapabilities": {"sessionCapabilities": {"fork": {}, "title": {}, "close": {}}}}}));
+        a.feed(
+            json!({"id": 2, "result": {"sessionId": "s1", "modes": {"currentModeId": "build",
+            "availableModes": [{"id": "build"}, {"id": "plan"}]}}}),
+        );
+        a.feed(json!({"id": 3, "result": {"stopReason": "end_turn"}}));
+        (a, s)
+    }
+
+    fn requests(s: &Sink, method: &str) -> Vec<Value> {
+        s.sent()
+            .into_iter()
+            .filter(|v| v["method"] == method)
+            .collect()
+    }
+
+    fn said(a: &App) -> Vec<String> {
+        a.bs.iter()
+            .filter_map(|b| match b {
+                B::Sys(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn listed(a: &App, name: &str) -> bool {
+        a.cmds().iter().any(|c| c.0 == name)
+    }
+
+    #[test]
+    fn an_agent_without_session_capabilities_has_no_session_commands() {
+        let (mut a, _) = agent(0);
+        assert!(listed(&a, "rename") && listed(&a, "branch") && listed(&a, "btw"));
+        ready(&mut a);
+        for c in ["rename", "branch", "btw", "compact", "context", "effort"] {
+            assert!(!listed(&a, c), "/{c}");
+        }
+    }
+
+    #[test]
+    fn session_commands_wait_for_the_agent() {
+        let (mut a, _) = agent(0);
+        a.busy = false;
+        for c in ["rename x", "branch", "btw q"] {
+            a.toast = None;
+            a.cmd(c);
+            assert!(
+                a.toast
+                    .as_ref()
+                    .is_some_and(|t| t.0.starts_with("send a message first")),
+                "{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_and_the_agents_own_titles_name_the_window() {
+        let (mut a, s) = able();
+        a.cmd("rename The Plan");
+        let p = &requests(&s, "session/set_title")[0]["params"];
+        assert_eq!(
+            (&p["sessionId"], &p["title"]),
+            (&json!("s1"), &json!("The Plan"))
+        );
+        a.feed(json!({"id": 4, "result": {}}));
+        assert_eq!(a.stitle, "The Plan");
+        a.feed(
+            json!({"method": "session/update", "params": {"sessionId": "s1",
+            "update": {"sessionUpdate": "session_info_update", "title": "Better"}}}),
+        );
+        assert_eq!(a.stitle, "Better");
+        a.cmd("rename x");
+        a.feed(json!({"id": 5, "error": {"message": "no"}}));
+        assert!(
+            said(&a)
+                .iter()
+                .any(|t| t.contains("did not name the session: no"))
+        );
+    }
+
+    #[test]
+    fn branch_forks_the_session_and_a_message_waits_for_it() {
+        let (mut a, s) = able();
+        a.cmd("branch side");
+        assert_eq!(requests(&s, "session/fork")[0]["params"]["sessionId"], "s1");
+        say(&mut a, "waits");
+        assert_eq!(requests(&s, "session/prompt").len(), 1);
+        a.feed(json!({"id": 4, "result": {"sessionId": "s2"}}));
+        assert_eq!(a.psid, "s2");
+        assert_eq!(
+            requests(&s, "session/set_title")[0]["params"]["sessionId"],
+            "s2"
+        );
+        assert_eq!(
+            requests(&s, "session/prompt")[1]["params"]["sessionId"],
+            "s2"
+        );
+        assert!(said(&a).iter().any(|t| t.contains("/resume s1")));
+    }
+
+    #[test]
+    fn a_refused_fork_keeps_the_session() {
+        let (mut a, s) = able();
+        a.cmd("branch");
+        a.feed(json!({"id": 4, "error": {"message": "no"}}));
+        assert!(
+            said(&a)
+                .iter()
+                .any(|t| t.contains("did not copy the session: no"))
+        );
+        say(&mut a, "two");
+        assert_eq!(
+            requests(&s, "session/prompt")[1]["params"]["sessionId"],
+            "s1"
+        );
+    }
+
+    fn aside(a: &mut App, update: Value) {
+        a.feed(json!({"method": "session/update",
+            "params": {"sessionId": "side", "update": update}}));
+    }
+
+    #[test]
+    fn a_side_question_runs_read_only_on_a_fork_and_stays_out_of_the_chat() {
+        let (mut a, s) = able();
+        let before = a.bs.len();
+        a.cmd("btw why");
+        a.feed(json!({"id": 4, "result": {"sessionId": "side"}}));
+        let mode = &requests(&s, "session/set_mode")[0]["params"];
+        assert_eq!(
+            (&mode["sessionId"], &mode["modeId"]),
+            (&json!("side"), &json!("plan"))
+        );
+        assert_eq!(
+            requests(&s, "session/prompt").len(),
+            1,
+            "not before it is read-only"
+        );
+        a.feed(json!({"id": 5, "result": {}}));
+        assert_eq!(
+            requests(&s, "session/prompt")[1]["params"]["sessionId"],
+            "side"
+        );
+        aside(
+            &mut a,
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "So."}}),
+        );
+        a.feed(json!({"id": 6, "result": {"stopReason": "end_turn"}}));
+        let b = a.btw.as_ref().expect("the window");
+        assert!(b.fin && b.full == "So.", "{:?}", b.full);
+        assert_eq!(
+            requests(&s, "session/close")[0]["params"]["sessionId"],
+            "side"
+        );
+        aside(
+            &mut a,
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "late"}}),
+        );
+        assert_eq!(a.bs.len(), before);
+    }
+
+    #[test]
+    fn a_side_question_gets_no_permission_and_ends_when_it_writes() {
+        let (mut a, s) = able();
+        a.cmd("btw why");
+        a.feed(json!({"id": 4, "result": {"sessionId": "side"}}));
+        a.feed(json!({"id": 5, "result": {}}));
+        a.feed(
+            json!({"id": 90, "method": "session/request_permission", "params": {
+            "sessionId": "side", "toolCall": {"toolCallId": "t", "kind": "edit"},
+            "options": [{"optionId": "yes", "kind": "allow_once"},
+                        {"optionId": "no", "kind": "reject_once"}]}}),
+        );
+        assert!(a.ask.is_none());
+        assert_eq!(outcome(&s, 90)["optionId"], "no");
+        aside(
+            &mut a,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "t", "kind": "execute"}),
+        );
+        assert_eq!(
+            requests(&s, "session/cancel")[0]["params"]["sessionId"],
+            "side"
+        );
+        let b = a.btw.as_ref().expect("the window");
+        assert!(b.fin && b.full.contains("tried to write"), "{:?}", b.full);
+    }
+
+    #[test]
+    fn without_a_read_only_mode_there_is_no_side_question() {
+        let (mut a, s) = agent(0);
+        a.feed(json!({"id": 1, "result": {"agentCapabilities":
+            {"sessionCapabilities": {"fork": {}}}}}));
+        a.feed(json!({"id": 2, "result": {"sessionId": "s1"}}));
+        a.cmd("btw why");
+        assert!(a.btw.is_none());
+        assert!(
+            a.toast
+                .as_ref()
+                .is_some_and(|t| t.0.contains("no read-only copy"))
+        );
+        assert!(requests(&s, "session/fork").is_empty());
+    }
+
+    #[test]
+    fn a_mode_given_as_a_config_option_makes_the_side_question_read_only() {
+        let (mut a, s) = agent(0);
+        a.feed(json!({"id": 1, "result": {"agentCapabilities":
+            {"sessionCapabilities": {"fork": {}}}}}));
+        a.feed(
+            json!({"id": 2, "result": {"sessionId": "s1", "configOptions": [
+            {"id": "m", "category": "mode", "options": [{"group": "g",
+                "options": [{"value": "read-only"}]}]}]}}),
+        );
+        a.feed(json!({"id": 3, "result": {"stopReason": "end_turn"}}));
+        a.cmd("btw why");
+        a.feed(json!({"id": 4, "result": {"sessionId": "side"}}));
+        let p = &requests(&s, "session/set_config_option")[0]["params"];
+        assert_eq!(
+            (&p["configId"], &p["value"]),
+            (&json!("m"), &json!("read-only"))
         );
     }
 }
