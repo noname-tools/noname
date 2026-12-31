@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod perm;
+
 use super::cli::{Proto, Req};
 use super::{Call, Ev, Reply, base, one, sv, tail};
 use crate::{Ln, St, Tk};
