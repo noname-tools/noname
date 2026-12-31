@@ -215,6 +215,7 @@ impl Turn {
         key: &str,
         facts: &facts::Facts,
         keep: &str,
+        tools: &Value,
     ) -> Outcome {
         let Ok(hist) = self.ctl.hist.lock().map(|h| h.clone()) else {
             return Outcome::Stopped;
@@ -246,7 +247,7 @@ impl Turn {
         if is.saturating_mul(10) > was.saturating_mul(9) {
             return Outcome::NoGain;
         }
-        let around = text_tokens(&self.sys) + text_tokens(&self.tools.to_string());
+        let around = text_tokens(&self.sys) + text_tokens(&tools.to_string());
         let counted = self.meter.lock().ok().and_then(|m| m.size(&hist));
         {
             let Ok(mut h) = self.ctl.hist.lock() else {
@@ -277,7 +278,7 @@ impl Turn {
         let outcome = match self.reach() {
             Ok((p, model, key)) => {
                 let facts = facts::of(&self.facts, &p, &key, &model);
-                self.compact(&p, &model, &key, &facts, keep)
+                self.compact(&p, &model, &key, &facts, keep, &self.offered())
             }
             Err(m) => Outcome::Failed(m),
         };
@@ -319,10 +320,11 @@ impl Turn {
         model: &str,
         key: &str,
         facts: &facts::Facts,
+        tools: &Value,
     ) -> Option<u64> {
         let window = facts.window?;
         let hist = self.ctl.hist.lock().map(|h| h.clone()).ok()?;
-        let around = text_tokens(&self.sys) + text_tokens(&self.tools.to_string());
+        let around = text_tokens(&self.sys) + text_tokens(&tools.to_string());
         let size = match self.meter.lock() {
             Ok(m) if !m.stuck => m.size(&hist).unwrap_or(estimate(&hist) + around),
             _ => return None,
@@ -331,7 +333,7 @@ impl Turn {
             return None;
         }
         self.ev(Ev::Sys("the context is almost full, compacting…".into()));
-        let failed = match self.compact(p, model, key, facts, "") {
+        let failed = match self.compact(p, model, key, facts, "", tools) {
             Outcome::Done {
                 before,
                 after,
@@ -474,6 +476,23 @@ mod tests {
         let m = json!({"role": "user", "content": [{"type": "text", "text": "abcd"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAAAAAA"}}]});
         assert_eq!(estimate(&[m]), 1 + IMAGE);
+    }
+
+    #[test]
+    fn a_result_of_text_and_images_is_sized_kept_and_summarized() {
+        let shot = json!({"role": "tool", "tool_call_id": "a", "name": "mcp__s__shot", "content": [
+            {"type": "text", "text": "abcd"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]});
+        assert_eq!(estimate(std::slice::from_ref(&shot)), 1 + IMAGE);
+        let h = [user("go"), called("a"), shot, called("b"), out("b", 40)];
+        let p = plan(&h, 100).expect("something older");
+        assert_eq!(p.kept, [h[0].clone(), h[3].clone(), h[4].clone()]);
+        let ask = p.request("", usize::MAX);
+        let ask = ask[1]["content"].as_str().expect("text");
+        assert!(
+            ask.contains("abcd\n[image]") && !ask.contains("base64"),
+            "{ask}"
+        );
     }
 
     #[test]

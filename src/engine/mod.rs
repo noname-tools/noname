@@ -190,6 +190,9 @@ pub(crate) type Sess = (String, String, String);
 /// Work that waits for the engine's CLI, so it runs on a thread: a session list.
 pub(crate) type List = Box<dyn FnOnce() -> Result<Vec<Sess>, String> + Send>;
 
+/// Lists MCP servers with their state, which may take a while.
+pub(crate) type McpList = Box<dyn FnOnce() -> Result<Vec<crate::mcp::Row>, String> + Send>;
+
 /// The same for a rewind: returns the id of the cut session, or `None` when nothing is left of it.
 pub(crate) type Cut = Box<dyn FnOnce() -> Result<Option<String>, String> + Send>;
 
@@ -309,9 +312,10 @@ pub(crate) trait Engine {
     fn branch(&mut self, _name: &str) -> Result<(), String> {
         Err(format!("{} cannot copy its session", self.name()))
     }
-    /// The names of the MCP servers the engine's session uses, for `/status`.
-    fn mcp_servers(&self) -> Vec<String> {
-        vec![]
+    /// Lists the MCP servers of the engine's session with their state, for `/status`; `None`
+    /// when the engine does not say.
+    fn mcp_servers(&self) -> Option<McpList> {
+        None
     }
     /// The engine's version.
     fn version(&self) -> Version {

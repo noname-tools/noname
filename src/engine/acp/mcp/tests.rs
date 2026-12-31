@@ -197,3 +197,31 @@ fn a_question_of_the_panel_is_taken_back_by_the_next_message() {
     assert_eq!(e.servers.hub.unasked(), ["p"]);
     assert_eq!(s.methods(), ["initialize"]);
 }
+
+#[test]
+fn a_branch_keeps_the_servers_and_a_side_question_gets_none() {
+    let (mut e, s, _dir) = agent();
+    say(&mut e);
+    e.ingest(
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1,
+        "agentCapabilities": {"mcpCapabilities": {"http": true},
+            "sessionCapabilities": {"fork": {}}}}}),
+    );
+    e.answer('n');
+    e.ingest(
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1",
+        "modes": {"availableModes": [{"id": "plan"}]}}}),
+    );
+    e.branch("").expect("the session can be copied");
+    e.btw("why", "").expect("asked");
+    let forks: Vec<Value> = s
+        .sent()
+        .into_iter()
+        .filter(|v| v["method"] == "session/fork")
+        .collect();
+    assert_eq!(forks.len(), 2);
+    assert_eq!(names(&forks[0]), ["a", "h"]);
+    assert!(names(&forks[1]).is_empty());
+    let rows = e.mcp_servers().expect("acp lists them");
+    assert!(rows().is_ok());
+}

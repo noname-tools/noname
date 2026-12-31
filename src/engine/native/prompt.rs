@@ -46,6 +46,8 @@ pub(super) struct Parts<'a> {
     pub(super) agent: Option<&'a Agent>,
     pub(super) rules: Option<(&'static str, String)>,
     pub(super) tools: &'a Value,
+    /// The definitions of the MCP servers' tools.
+    pub(super) mcp: &'a [Value],
     pub(super) hist: &'a [Value],
 }
 
@@ -65,6 +67,10 @@ pub(super) fn report(p: &Parts, window: Option<u64>, used: Option<u64>) -> Strin
     }
     if p.tools.as_array().is_some_and(|a| !a.is_empty()) {
         rows.push(("tools".into(), t(&p.tools.to_string())));
+    }
+    if !p.mcp.is_empty() {
+        let size = p.mcp.iter().map(|d| t(&d.to_string())).sum();
+        rows.push(("MCP tools".into(), size));
     }
     rows.push(("messages".into(), compact::estimate(p.hist)));
     let total: u64 = rows.iter().map(|r| r.1).sum();
@@ -116,6 +122,7 @@ mod tests {
             agent: Some(&agent),
             rules: Some(("AGENTS.md", "z".repeat(800))),
             tools: &tools,
+            mcp: &[json!({"name": "mcp__files__read"})],
             hist: &hist,
         };
         let r = report(&p, Some(10_000), Some(1234));
@@ -126,6 +133,7 @@ mod tests {
             "skills",
             "agent rev          ~10",
             "tools",
+            "MCP tools          ~",
             "messages           ~1.0k",
             "of 10.0k (",
             "counted 1.2k tokens",
@@ -142,6 +150,7 @@ mod tests {
             agent: None,
             rules: None,
             tools: &tools,
+            mcp: &[],
             hist: &[],
         };
         let r = report(&p, None, None);

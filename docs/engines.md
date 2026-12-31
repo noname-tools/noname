@@ -237,12 +237,12 @@ What the rules can do depends on what the agent tells:
 
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
 - **Images:** an agent that takes none gets the message without them, and the chat says so.
-- **MCP servers:** noname passes its [MCP servers](#mcp-servers) on to the agent.
+- **MCP servers:** noname passes its [MCP servers](#mcp-servers) on to the agent, also when `/branch` copies the session. `/status` says which are passed on.
 - **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** noname restores the files from its snapshot. ACP cannot cut a session, so noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
 - **Name and branch:** `/rename` and `/branch` work when the agent can name or fork its sessions. A title the agent gives its session shows as well.
-- **Side questions:** `/btw` needs an agent that forks sessions and has a `plan` or `read-only` mode. The copy goes into that mode, gets no permission for anything, ends when it tries to write, and is dropped after.
+- **Side questions:** `/btw` needs an agent that forks sessions and has a `plan` or `read-only` mode. The copy goes into that mode, gets no MCP servers and no permission for anything, ends when it uses a tool that may write, and is dropped after.
 
 ### APIs (noname's own agent)
 
@@ -302,7 +302,7 @@ The **Folders** of the rules count as part of the project, and the agent is told
 
 #### Context and /compact
 
-The footer shows how full the context is when the model's window is known: from the provider's model list, or from `context` in the [engine file](#add-your-own). Otherwise it shows the tokens only. `/context` says what takes how much, as estimates of about four characters a token.
+The footer shows how full the context is when the model's window is known: from the provider's model list, or from `context` in the [engine file](#add-your-own). Otherwise it shows the tokens only. `/context` says what takes how much, with the tools of [MCP servers](#mcp-servers) on a line of their own, as estimates of about four characters a token.
 
 `/compact` has the model summarize the older part of the conversation. The history becomes that summary plus the last messages, tool calls stay together with their results, and the chat says how large it was before and after. `/compact WHAT TO KEEP` tells the summary what matters. `esc` stops it and keeps the history as it was.
 

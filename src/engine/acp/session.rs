@@ -8,6 +8,9 @@ use super::{Acp, Ev, Want, one, sv};
 /// The mode ids under which agents offer a session that writes nothing.
 const READ_ONLY: [&str; 5] = ["plan", "read-only", "readonly", "read_only", "readOnly"];
 
+/// The kinds of tool calls that change nothing.
+const READS: [&str; 4] = ["read", "search", "think", "fetch"];
+
 /// What the agent said it can do, and how to make a session of it read-only.
 #[derive(Default)]
 pub(super) struct Abilities {
@@ -119,7 +122,7 @@ impl Acp {
         self.call(
             Want::Fork,
             "session/fork",
-            json!({"sessionId": sid, "cwd": Self::cwd(), "mcpServers": []}),
+            json!({"sessionId": sid, "cwd": Self::cwd(), "mcpServers": self.servers.list()}),
         );
         Ok(())
     }
@@ -305,21 +308,21 @@ impl Acp {
             return vec![];
         };
         let u = &p["update"];
-        match sv(u, "sessionUpdate").as_str() {
+        let update = sv(u, "sessionUpdate");
+        // a tool call without a kind is of the kind "other", as MCP tools are
+        let kind = u["kind"]
+            .as_str()
+            .or((update == "tool_call").then_some("other"));
+        match update.as_str() {
             "agent_message_chunk" => {
                 s.said = true;
                 vec![Ev::Side(sv(&u["content"], "text"))]
             }
             // in case the read-only mode of the agent does not hold
-            "tool_call" | "tool_call_update"
-                if matches!(
-                    u["kind"].as_str(),
-                    Some("edit" | "delete" | "move" | "execute")
-                ) =>
-            {
+            "tool_call" | "tool_call_update" if kind.is_some_and(|k| !READS.contains(&k)) => {
                 self.drop_side();
                 vec![Ev::SideEnd(Some(format!(
-                    "{} tried to write, which a side question may not",
+                    "{} used a tool that may write, which a side question may not",
                     self.name
                 )))]
             }
