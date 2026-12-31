@@ -1,6 +1,7 @@
 //! The `mcpServers` files, as everybody writes them, and what noname keeps about their servers:
 //! whether a server of a project may start, and which servers are turned off.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -161,8 +162,16 @@ fn server(name: &str, e: &Value, scope: Scope, var: &dyn Fn(&str) -> Option<Stri
     }
 }
 
-/// The command line or address of the entry `e` as written, with the names of its variables
-/// and headers but none of their values.
+/// The environment variables that `s` names with `${VAR}`.
+fn variables(s: &str) -> impl Iterator<Item = &str> {
+    s.split("${")
+        .skip(1)
+        .filter_map(|r| r.split_once('}'))
+        .map(|(inner, _)| inner.split_once(":-").map_or(inner, |(name, _)| name))
+}
+
+/// The command line or address of the entry `e` as written, with the names of its environment
+/// variables and headers and of what their values take from the environment, but no value.
 fn written(e: &Value) -> String {
     let word = |w: &str| {
         if w.is_empty() || w.contains([' ', '"', '\'']) {
@@ -191,6 +200,16 @@ fn written(e: &Value) -> String {
     }
     if let Some(n) = names("headers") {
         line.push_str(&format!("  ·  sends the headers {n}"));
+    }
+    let taken: BTreeSet<&str> = ["env", "headers"]
+        .iter()
+        .filter_map(|k| e[*k].as_object())
+        .flat_map(|m| m.values().filter_map(Value::as_str))
+        .flat_map(variables)
+        .collect();
+    if !taken.is_empty() {
+        let taken: Vec<String> = taken.iter().map(|n| format!("${{{n}}}")).collect();
+        line.push_str(&format!("  ·  takes {}", taken.join(", ")));
     }
     visible(&line)
 }
@@ -487,7 +506,10 @@ mod tests {
                 ("MODE".into(), "slow mode".into())
             ]
         );
-        assert_eq!(s.written, "npx -y pkg --key=${TOKEN}  ·  sets API, MODE");
+        assert_eq!(
+            s.written,
+            "npx -y pkg --key=${TOKEN}  ·  sets API, MODE  ·  takes ${MISSING}, ${TOKEN}"
+        );
         assert!(s.secrets.contains(&"sk-very-secret".to_string()));
     }
 
@@ -505,7 +527,7 @@ mod tests {
         );
         assert_eq!(
             s.written,
-            "https://${HOST}/mcp  ·  sends the headers Authorization"
+            "https://${HOST}/mcp  ·  sends the headers Authorization  ·  takes ${TOKEN}"
         );
         assert!(!s.written.contains("secret"));
         assert!(s.secrets.contains(&"sk-very-secret".to_string()));

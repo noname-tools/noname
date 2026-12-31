@@ -76,7 +76,7 @@ The [MCP servers](engines.md#mcp-servers) of noname's own agent and of ACP agent
 
 `${VAR}` stands for the environment variable `VAR`, and `${VAR:-default}` for `default` when `VAR` is not set or empty. A server that names an unset variable without a default does not start and says which one.
 
-A server from `.mcp.json` never starts on its own. The first time, noname shows its whole command or address and asks. The answer is kept per project in `<config>/mcp-state.json`, together with a fingerprint of the entry, so a changed entry asks again. That file also keeps which servers you turned off.
+A server from `.mcp.json` never starts on its own. The first time, noname shows its whole command or address, the names of its `env` values and headers and of the environment variables those take, and asks. The answer is kept per project in `<config>/mcp-state.json`, together with a fingerprint of the entry, so a changed entry asks again. That file also keeps which servers you turned off.
 
 noname never shows or logs env and header values. In the stderr lines of a server, and in the results its tools give noname's own agent, they are replaced by `***`.
 
