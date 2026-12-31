@@ -3,6 +3,7 @@
 //! The binary in `main.rs` draws the interface; this library holds the application state ([`App`]),
 //! the engines that talk to the CLIs, and the platform helpers.
 
+mod about;
 mod at;
 pub mod bg;
 mod cm;
@@ -12,6 +13,7 @@ mod diff;
 mod engine;
 pub mod free;
 pub mod img;
+mod instructions;
 mod mcp;
 mod md;
 mod own;
@@ -515,11 +517,6 @@ Everything else goes to the engine: `claude --help` lists what Claude Code takes
 /// noname's keys, the answer to `/help`.
 pub(crate) const HELP: &str = "enter send  shift+enter, ctrl+j or \\+enter newline  esc stop  ctrl+o details or unfold paste  ctrl+z undo  ctrl+y redo  ctrl+f find  alt+up/down jump between prompts  ctrl+t todos  shift+tab mode  /copy [code]";
 
-/// The tab names of the settings panel (`/status`, `/config`, `/usage`, `/stats`).
-pub fn usage_tabs() -> &'static [&'static str] {
-    &usage::TABS
-}
-
 /// Kind of a tool call, which decides its symbol and colour.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tk {
@@ -984,7 +981,7 @@ pub struct App {
 /// State of a list picker.
 #[derive(Clone, Default)]
 pub struct Pk {
-    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider), 8 the same picker saving the engine to start with, 9 a list of a command in `own`.
+    /// Picker kind: 0 model, 1 effort, 2 MCP servers, 3 diff file list, 4 diff text of one file, 5 settings panel (Status, Config, Usage, Stats tabs), 6 profile, 7 model across engines (a tab per engine or provider), 8 the same picker saving the engine to start with, 9 a list of a command in `own`, 10 the settings panel of the other engines (Status and Usage).
     pub kind: u8,
     /// Title of the picker.
     pub title: String,
@@ -2940,10 +2937,10 @@ impl App {
     fn pkkey(&mut self, k: KeyEvent) {
         let Some(p) = &mut self.pk else { return };
         let n = p.items.len();
-        if p.kind == 5 {
+        if p.kind == 5 || p.kind == about::PANEL {
             let mut redo = false;
             let h = p.pages.get(p.tab).map_or(0, |x| x.len());
-            let n = usage::TABS.len();
+            let n = p.tabs().len();
             match k.code {
                 KeyCode::Esc => self.pk = None,
                 // on the Stats tab Overview and Models come before the next tab, like the tabs in Claude Code

@@ -66,7 +66,7 @@ fn col(p: f64) -> char {
     }
 }
 
-fn row(v: &mut Vec<(char, String)>, name: &str, p: f64, at: Option<&str>, now: i64) {
+pub(crate) fn row(v: &mut Vec<(char, String)>, name: &str, p: f64, at: Option<&str>, now: i64) {
     v.push(('w', name.to_string()));
     let r = at
         .and_then(epoch)

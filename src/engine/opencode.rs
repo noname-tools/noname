@@ -671,13 +671,18 @@ fn cut_at(ids: &[String], back: usize) -> Result<Option<&str>, String> {
 /// Runs `cmd` (called `what` in messages) and returns whether it ended well, its stdout and
 /// its stderr. Both are read at once, so a full stderr pipe cannot block the command; one that
 /// runs longer than `wait` is stopped.
-fn output(mut cmd: Command, what: &str, wait: Duration) -> Result<(bool, String, String), String> {
+pub(crate) fn output(
+    mut cmd: Command,
+    what: &str,
+    wait: Duration,
+) -> Result<(bool, String, String), String> {
     use std::io::Read;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::proc::guard(&mut cmd);
-    let mut ch = cmd.spawn().map_err(|e| super::spawn_err("opencode", &e))?;
+    let program = what.split(' ').next().unwrap_or(what);
+    let mut ch = cmd.spawn().map_err(|e| super::spawn_err(program, &e))?;
     crate::proc::track_child(&ch);
     let (Some(mut out), Some(mut err)) = (ch.stdout.take(), ch.stderr.take()) else {
         crate::proc::reap(&mut ch);

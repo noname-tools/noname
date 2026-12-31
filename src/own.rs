@@ -42,6 +42,8 @@ pub(crate) enum Did {
     Say(String),
     /// The user is signed out.
     Out,
+    /// The lines of the Status page of the open settings panel.
+    Status(Vec<(char, String)>),
     /// A copy was made of session `from`: its id, and the name it gets.
     Branch {
         from: String,
@@ -155,7 +157,7 @@ impl App {
             .map(|n| format!("{n} stop{}", if n.starts_with("1 ") { "s" } else { "" }))
     }
 
-    fn ownlist(&mut self, title: &str, items: Vec<Row>) {
+    pub(crate) fn ownlist(&mut self, title: &str, items: Vec<Row>) {
         self.pk = Some(Pk {
             kind: 9,
             title: title.into(),
@@ -173,6 +175,9 @@ impl App {
             "go" => self.ext = Some(x.to_string()),
             "open" => {
                 self.openfile(Path::new(x), &seed(Path::new(x)));
+            }
+            "blank" => {
+                self.openfile(Path::new(x), "");
             }
             "type" => self.setinp(x.to_string()),
             "copy" => {
@@ -228,6 +233,13 @@ impl App {
                     }
                 }
                 Ok(Did::Say(m)) => self.bs.push(B::Sys(m)),
+                Ok(Did::Status(lines)) => {
+                    if let Some(p) = &mut self.pk
+                        && p.kind == crate::about::PANEL
+                    {
+                        p.pages[0] = lines;
+                    }
+                }
                 Ok(Did::Out) => {
                     if self.claude() {
                         // the running claude still has the old account
@@ -628,24 +640,27 @@ fn memories(cwd: &Path, user: &Path, auto: &Path) -> Vec<Row> {
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| seen.insert(x.0.clone()));
     v.into_iter()
-        .map(|(f, who)| {
-            let who = if f.exists() {
-                who.to_string()
-            } else {
-                format!("{who}, not there yet")
-            };
-            let l = match f.strip_prefix(cwd) {
-                Ok(r) => r.to_string_lossy().into_owned(),
-                Err(_) => crate::shown_path(&f.to_string_lossy()),
-            };
-            // the end of a long path tells more than its start
-            let l = match l.chars().count().checked_sub(45) {
-                Some(n) if n > 0 => format!("…{}", l.chars().skip(n).collect::<String>()),
-                _ => l,
-            };
-            row(&l, &who, &format!("open\t{}", f.display()))
-        })
+        .map(|(f, who)| file_row(&f, who, cwd, "open"))
         .collect()
+}
+
+/// The row of the instruction file `f` for a claude or an agent in `cwd`: picking it does `verb`.
+pub(crate) fn file_row(f: &Path, who: &str, cwd: &Path, verb: &str) -> Row {
+    let who = if f.exists() {
+        who.to_string()
+    } else {
+        format!("{who}, not there yet")
+    };
+    let l = match f.strip_prefix(cwd) {
+        Ok(r) => r.to_string_lossy().into_owned(),
+        Err(_) => crate::shown_path(&f.to_string_lossy()),
+    };
+    // the end of a long path tells more than its start
+    let l = match l.chars().count().checked_sub(45) {
+        Some(n) if n > 0 => format!("…{}", l.chars().skip(n).collect::<String>()),
+        _ => l,
+    };
+    row(&l, &who, &format!("{verb}\t{}", f.display()))
 }
 
 /// The hooks in the settings files `fs`, and what is wrong with files that cannot be read.

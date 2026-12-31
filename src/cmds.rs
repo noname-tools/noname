@@ -126,10 +126,49 @@ const TABLE: &[Cmd] = &[
         Has::Everywhere,
         Run::Noname(|a, arg| a.voice(arg.trim())),
     ),
-    Cmd::claude("status", STATUS).yielding_to_engine(),
+    Cmd::new(
+        "status",
+        STATUS,
+        Has::Where(|a| a.claude() || a.is_engine()),
+        Run::NonameBesidesClaude(|a, _| a.epanel("status")),
+    )
+    .yielding_to_engine(),
     Cmd::claude("config", CONFIG).yielding_to_engine(),
-    Cmd::claude("usage", USAGE).yielding_to_engine(),
-    Cmd::claude("stats", STATS).yielding_to_engine(),
+    Cmd::new(
+        "usage",
+        USAGE,
+        Has::Where(|a| a.claude() || a.is_engine()),
+        Run::NonameBesidesClaude(|a, _| a.epanel("usage")),
+    )
+    .now(|a| {
+        if a.claude() {
+            USAGE.into()
+        } else {
+            "tokens of this session and limits".into()
+        }
+    })
+    .yielding_to_engine(),
+    Cmd::new(
+        "stats",
+        STATS,
+        Has::Where(|a| a.claude() || a.is_engine()),
+        Run::NonameBesidesClaude(|a, _| a.epanel("stats")),
+    )
+    .now(|a| {
+        if a.claude() {
+            STATS.into()
+        } else {
+            "tokens of this session and limits".into()
+        }
+    })
+    .yielding_to_engine(),
+    Cmd::others(
+        "cost",
+        "tokens of this session and limits",
+        App::is_engine,
+        |a, _| a.epanel("cost"),
+    )
+    .yielding_to_engine(),
     Cmd::others(
         "compact",
         "summarize the conversation to free context  ·  /compact WHAT TO KEEP",
@@ -185,10 +224,29 @@ const TABLE: &[Cmd] = &[
     Cmd::claude("hooks", "the hooks in your settings files").yielding_to_engine(),
     Cmd::claude("keybindings", "edit the keys of Claude Code's own screen").yielding_to_engine(),
     Cmd::claude("logout", "sign out from your Anthropic account").yielding_to_engine(),
-    Cmd::claude("memory", "edit CLAUDE.md and what else Claude remembers").yielding_to_engine(),
+    Cmd::new(
+        "memory",
+        "",
+        Has::Where(|a| a.claude() || a.knows_instructions()),
+        Run::NonameBesidesClaude(|a, _| a.ememory()),
+    )
+    .now(|a| {
+        if a.claude() {
+            "edit CLAUDE.md and what else Claude remembers".into()
+        } else {
+            format!("edit the instruction files {} reads", a.eng())
+        }
+    })
+    .yielding_to_engine(),
     Cmd::claude("plugin", "turn plugins on or off, install them").yielding_to_engine(),
     Cmd::claude("release-notes", "what is new in Claude Code").yielding_to_engine(),
-    Cmd::claude("skills", "your skills and commands").yielding_to_engine(),
+    Cmd::new(
+        "skills",
+        "your skills and commands",
+        Has::Where(|a| a.claude() || a.is_engine()),
+        Run::NonameBesidesClaude(|a, _| a.eskills()),
+    )
+    .yielding_to_engine(),
     Cmd::new(
         "phone",
         "talk on the phone, the text lands in this input (off to stop)",
@@ -665,6 +723,18 @@ mod tests {
                 toast(&a).contains("/resume is not available with agy"),
                 "{c}"
             );
+        }
+    }
+
+    #[test]
+    fn an_engine_has_noname_status_memory_skills_and_help() {
+        for e in ["native", "codex", "agy"] {
+            let a = engine(e);
+            let v = names(&a);
+            for c in ["status", "usage", "stats", "cost", "skills", "help"] {
+                assert!(v.iter().any(|x| x == c), "{e} lacks /{c}");
+            }
+            assert_eq!(v.iter().any(|x| x == "memory"), e != "agy", "{e}");
         }
     }
 
