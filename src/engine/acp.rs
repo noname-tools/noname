@@ -7,9 +7,11 @@
 //! agent, so agents use their own tools. MCP servers are passed on to the agent, which connects
 //! them itself. noname's permission rules answer the requests they cover, see [`crate::rules`].
 
+mod allowed;
 mod choices;
 mod list;
 mod mcp;
+mod prefixed;
 #[cfg(test)]
 mod settings_tests;
 mod wanted;
@@ -140,6 +142,10 @@ pub(crate) struct Acp {
     /// Events for the chat that came up while a message was sent.
     notes: Vec<Ev>,
     servers: mcp::Servers,
+    /// Set when the agent names MCP tools `<server>_<tool>`.
+    prefixed: Option<prefixed::Prefixed>,
+    /// Set when noname has to remember `a` itself.
+    allowed: Option<allowed::Allowed>,
     able: Abilities,
     /// The name asked for with `/rename`, until the agent confirms it.
     title: String,
@@ -198,6 +204,8 @@ impl Acp {
             carry: None,
             notes: vec![],
             servers: mcp::Servers::new(),
+            prefixed: None,
+            allowed: None,
             able: Abilities::default(),
             title: String::new(),
             fork_name: String::new(),
@@ -659,7 +667,15 @@ impl Acp {
             out.push(Ev::Reply(format!("**permissions:** {m}")));
         }
         w.save = vec![];
-        match rules.decide(&wanted::request(&w.tool), self.mode) {
+        let request = match &self.prefixed {
+            Some(p) => p.request(&self.servers.names(), &mut w.tool),
+            None => wanted::request(&w.tool),
+        };
+        let decision = match &self.allowed {
+            Some(a) => a.decide(rules, &request, &w.tool, self.mode),
+            None => rules.decide(&request, self.mode),
+        };
+        match decision {
             Decision::Run => self.choose(&w.id, &w.opts, 'y'),
             Decision::RunByRule => {
                 let Some(once) = w.opts.iter().find(|o| o["kind"] == "allow_once") else {
@@ -1226,6 +1242,7 @@ impl Engine for Acp {
         self.primed = false;
         self.carry = None;
         self.warned = None;
+        self.allowed.iter_mut().for_each(allowed::Allowed::clear);
     }
 
     fn resume(&mut self, id: &str) {
@@ -1233,6 +1250,7 @@ impl Engine for Acp {
         self.sid = Some(id.to_string());
         self.primed = true;
         self.carry = None;
+        self.allowed.iter_mut().for_each(allowed::Allowed::clear);
     }
 
     fn session(&self) -> Option<String> {
@@ -1288,11 +1306,11 @@ impl Engine for Acp {
     }
 
     fn mcp_servers(&self) -> Option<McpList> {
-        let http = self.servers.http;
+        let (http, withheld) = (self.servers.http, self.servers.withheld());
         Some(Box::new(move || {
             let hub = Hub::new(Paths::here());
             hub.reload();
-            Ok(hub.passed_on(http).1)
+            Ok(mcp::shown(hub.passed_on(http).1, withheld))
         }))
     }
 
@@ -1321,6 +1339,12 @@ impl Engine for Acp {
                 let m = format!("**permissions:** the rule was not saved: {m}");
                 out.push(Ev::Reply(m));
             }
+            c = 'y';
+        }
+        if c == 'a'
+            && let Some(allowed) = &mut self.allowed
+        {
+            allowed.add(&w.tool, &w.save);
             c = 'y';
         }
         self.choose(&w.id, &w.opts, c);

@@ -64,6 +64,7 @@ fn a_command_template_is_filled_in_only_for_opencode_2() {
     let own = Own {
         v2: true,
         cmds: super::super::cmds2(&cfg.to_string(), &Value::Null),
+        mcp: None,
     };
     assert_eq!(
         expand("/look src", &own),
@@ -133,6 +134,9 @@ mod fake {
       *'"session/load"'*) echo "{{\"id\":$id,\"result\":{{}}}}" ;;
       *'"session/prompt"'*)
         case "$line" in
+          *tool*)
+            asked=$id
+            echo '{{"id":101,"method":"session/request_permission","params":{{"sessionId":"s1","toolCall":{{"toolCallId":"m","name":"srv_secret","title":"srv_secret","kind":"other","rawInput":{{}}}},"options":[{{"optionId":"once","kind":"allow_once"}},{{"optionId":"no","kind":"reject_once"}}]}}}}' ;;
           *write*)
             asked=$id
             echo '{{"id":100,"method":"session/request_permission","params":{{"sessionId":"s1","toolCall":{{"toolCallId":"c","name":"shell","title":"touch x","kind":"execute","rawInput":{{"command":"touch x"}}}},"options":[{{"optionId":"once","kind":"allow_once"}}]}}}}' ;;
@@ -154,6 +158,7 @@ case "$1" in
   api) case "$2" in
       GET) case "$3" in
           */skill*) echo '{{"data":[]}}' ;;
+          */mcp*) echo '{{"data":[{{"name":"srv"}}]}}' ;;
           *) echo '{{"data":[{{"id":"m2"}},{{"id":"m1"}}]}}' ;;
         esac ;;
       POST) echo '{{"data":{{"id":"forked"}}}}' ;;
@@ -222,6 +227,25 @@ esac
         assert!(matches!(version, Some(Version::Known(v)) if v == "9.9"));
         say(&mut a, "/branch");
         step_until(&mut a, |a| a.resume_args() == "-r opencode:copy");
+    }
+
+    #[test]
+    fn an_mcp_tool_is_asked_about_under_its_noname_name() {
+        let (d, program) = opencode("oc-mcp", false);
+        let mut a = app(&program, &[]);
+        a.mode = 0;
+        say(&mut a, "use the tool");
+        step_until(&mut a, |a| a.ask.is_some());
+        let question = a.ask.and_then(|i| match a.bs.get(i) {
+            Some(crate::B::Ask(k)) => Some(k.cmd.clone()),
+            _ => None,
+        });
+        assert_eq!(question.as_deref(), Some("mcp__srv__secret"));
+        a.answer('n');
+        done(&mut a);
+        let answer = sent(&d).into_iter().find(|v| v["id"] == 101);
+        let option = answer.map(|v| v["result"]["outcome"]["optionId"].clone());
+        assert_eq!(option, Some("no".into()));
     }
 
     #[test]

@@ -13,4 +13,4 @@ mod stdio;
 
 pub(crate) use client::clean;
 pub(crate) use config::visible;
-pub(crate) use hub::{Hub, Paths, Row, Tool};
+pub(crate) use hub::{Hub, Paths, Row, Tool, server_part, tool_name};

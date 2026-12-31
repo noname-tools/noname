@@ -342,6 +342,8 @@ struct Own {
     /// Whether it is opencode 2 or newer.
     v2: bool,
     cmds: Vec<Cmd>,
+    /// The names of its own MCP servers, `None` when it did not say.
+    mcp: Option<Vec<String>>,
 }
 
 static OWN: std::sync::Mutex<BTreeMap<String, Own>> = std::sync::Mutex::new(BTreeMap::new());
@@ -363,22 +365,40 @@ fn learn(program: &str) -> Own {
     };
     let v2 = major(&run(&["--version"])).is_some_and(|m| m >= 2);
     let config = run(&["debug", "config"]);
-    let cmds = if v2 {
+    let (cmds, mcp) = if v2 {
         let here = std::env::current_dir().unwrap_or_default();
-        let at = format!(
-            "/api/skill?location%5Bdirectory%5D={}",
-            escape(&here.to_string_lossy())
-        );
+        let at = |what: &str| {
+            let here = escape(&here.to_string_lossy());
+            format!("/api/{what}?location%5Bdirectory%5D={here}")
+        };
         // lint-allow(result-to-default): without the skill list the menu still has the commands
-        let skills = api(program, &["GET", &at]).unwrap_or_default();
-        cmds2(&config, &skills)
+        let skills = api(program, &["GET", &at("skill")]).unwrap_or_default();
+        // lint-allow(swallowed-error): unknown servers leave every MCP tool name unclear, which is safe
+        let servers = api(program, &["GET", &at("mcp")]).ok();
+        (cmds2(&config, &skills), servers.and_then(mcp2))
     } else {
-        parse_cmds(&config, &run(&["debug", "skill"]))
+        (
+            parse_cmds(&config, &run(&["debug", "skill"])),
+            mcp1(&config),
+        )
     };
-    let own = Own { v2, cmds };
+    let own = Own { v2, cmds, mcp };
     let mut learned = OWN.lock().unwrap_or_else(|e| e.into_inner());
     learned.insert(program.to_string(), own.clone());
     own
+}
+
+/// The names of the MCP servers in the answer of `/api/mcp`, which includes those of plugins.
+fn mcp2(answer: Value) -> Option<Vec<String>> {
+    let servers = answer["data"].as_array()?;
+    Some(servers.iter().map(|s| sv(s, "name")).collect())
+}
+
+/// The names of the MCP servers in the `opencode debug config` of opencode 1.
+fn mcp1(config: &str) -> Option<Vec<String>> {
+    let config = json_at(config, '{')?;
+    let servers = config["mcp"].as_object().into_iter().flatten();
+    Some(servers.map(|(name, _)| name.clone()).collect())
 }
 
 /// The major version in the output of `opencode --version`, `1.2.3` or `opencode v2.4.2`.
@@ -1027,6 +1047,7 @@ mod tests {
         let own = Own {
             v2: true,
             cmds: cmds2(&format!("{cfg:#}"), &sk),
+            mcp: None,
         };
         let menu: Vec<_> = own.cmds.iter().map(|c| (&*c.name, &*c.desc)).collect();
         assert_eq!(
@@ -1051,6 +1072,17 @@ mod tests {
     }
 
     #[test]
+    fn the_names_of_mcp_servers_are_read_for_both_versions() {
+        let answer = serde_json::json!({"data": [{"name": "a"}, {"name": "b.c"}]});
+        assert_eq!(mcp2(answer), Some(vec!["a".into(), "b.c".into()]));
+        assert_eq!(mcp2(serde_json::json!({"error": "no"})), None);
+        let config = "x\n{\"mcp\": {\"a\": {}, \"b\": {}}}";
+        assert_eq!(mcp1(config), Some(vec!["a".into(), "b".into()]));
+        assert_eq!(mcp1("{}"), Some(vec![]));
+        assert_eq!(mcp1("no config"), None);
+    }
+
+    #[test]
     fn a_command_runs_with_its_agent_and_model_and_not_with_raw_shell_output() {
         let cfg = serde_json::json!([{"type": "document", "info": {"commands": {
             "look": {"template": "Look at $1", "agent": "reader", "model": "a/b"},
@@ -1059,6 +1091,7 @@ mod tests {
         let own = Own {
             v2: true,
             cmds: cmds2(&cfg.to_string(), &Value::Null),
+            mcp: None,
         };
         let c = Cli::new(Opencode::at("opencode"), vec!["-m".into(), "x/y".into()]);
         let args = |mode| {
