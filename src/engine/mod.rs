@@ -379,6 +379,10 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
             reg::Kind::Cli(c) if c != n => return by_name(&c, cli_args(args)),
             reg::Kind::Acp(_) => Box::new(acp::Acp::new(n, args)),
             reg::Kind::Api(_) => Box::new(native::Native::new(args)),
+            reg::Kind::Broken(_) => {
+                let named = args.into_iter().chain(["-m".into(), n.into()]);
+                Box::new(native::Native::new(named.collect()))
+            }
             reg::Kind::Cli(_) => return None,
         },
     })
@@ -1187,6 +1191,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_engine_with_an_unreadable_file_keeps_its_name_to_say_why() {
+        let f = std::path::Path::new(&reg::dir()).join(".broken-alias");
+        std::fs::create_dir_all(&f).unwrap();
+        let e = by_name(".broken-alias", vec![]);
+        std::fs::remove_dir(&f).unwrap();
+        assert_eq!(e.map(|e| e.model()).as_deref(), Some(".broken-alias"));
+    }
 
     #[test]
     fn spawn_errors_say_what_happened() {

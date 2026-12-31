@@ -312,4 +312,6 @@ The same works for the CLIs. A file named `codex`, `opencode` or `agy` with `mod
 
 The older `~/.config/noname/providers/` folder still works for APIs. When both folders have a file of the same name, the one in `engines/` wins.
 
+noname only falls back to the older file or the built-in engine when a file does not exist. A file that is there but cannot be read, for example one without read permission or a link to a missing file, stops an API: the first message, `/models` and `/providers` show the file's path and the reason, `/model` shows them in that tab, and nothing is sent to the built-in address. The other engines keep working. A CLI or a built-in ACP agent still starts without the file, and noname reports that it could not read it.
+
 More about noname's config files in [config.md](config.md).

@@ -143,22 +143,58 @@ pub(crate) fn builtin(name: &str) -> Option<Prov> {
         })
 }
 
+/// The text of the engine or provider file `name` in the folder `d`, `None` when there is none.
+///
+/// # Errors
+///
+/// Returns a message with the path and the reason when the file is there but cannot be read.
+pub(crate) fn read_file(d: &str, name: &str) -> Result<Option<String>, String> {
+    let path = std::path::Path::new(name);
+    if path.file_name() != Some(path.as_os_str()) {
+        return Ok(None);
+    }
+    let f = std::path::Path::new(d).join(name);
+    match std::fs::read(&f) {
+        // a letter that is not UTF-8 is replaced: the built-in provider must not take the file's place
+        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !f.is_symlink() => Ok(None),
+        Err(e) => {
+            let why = if e.kind() == std::io::ErrorKind::NotFound {
+                "it is a link to a file that is not there".into()
+            } else {
+                crate::sys::why(&e)
+            };
+            Err(format!(
+                "{} cannot be read: {why}",
+                crate::shown_path(&f.to_string_lossy())
+            ))
+        }
+    }
+}
+
 /// Provider `name`: the user's file wins over the built-in one, which it extends. Engine files
 /// come first, the older `providers/` folder still counts.
-pub(crate) fn get(name: &str) -> Option<Prov> {
+///
+/// # Errors
+///
+/// Returns the message of [`read_file`] for a file that is there but cannot be read.
+pub(crate) fn get(name: &str) -> Result<Option<Prov>, String> {
     // tests talk to a server of their own, on a port they get to know at run time
     #[cfg(test)]
     if let Some(port) = name.strip_prefix("test-port-") {
         let src = format!("url = http://127.0.0.1:{port}/v1");
-        return Some(parse(name, &src, None));
+        return Ok(Some(parse(name, &src, None)));
     }
-    for d in [crate::engine::reg::dir(), dir()] {
-        // a letter that is not UTF-8 is replaced: the built-in provider must not take the file's place
-        if let Ok(b) = std::fs::read(std::path::Path::new(&d).join(name)) {
-            return Some(parse(name, &String::from_utf8_lossy(&b), builtin(name)));
+    get_in(&crate::engine::reg::dir(), &dir(), name)
+}
+
+fn get_in(engines: &str, old: &str, name: &str) -> Result<Option<Prov>, String> {
+    for d in [engines, old] {
+        if let Some(src) = read_file(d, name)? {
+            return Ok(Some(parse(name, &src, builtin(name))));
         }
     }
-    builtin(name)
+    Ok(builtin(name))
 }
 
 /// Every provider name, built-in, from the engine files that describe an API and from the older
@@ -178,18 +214,22 @@ pub(crate) fn names_in(engines: &str, old: &str) -> Vec<String> {
             .filter(|(n, _)| !n.starts_with('.'))
             .collect()
     };
+    use crate::engine::reg::{self, Kind};
     let api = |(n, p): &(String, std::path::PathBuf)| {
         // read like `get` reads it, a letter that is not UTF-8 replaced
-        std::fs::read(p).is_ok_and(|b| {
-            matches!(
-                crate::engine::reg::parse(n, &String::from_utf8_lossy(&b)),
-                Some(crate::engine::reg::Kind::Api(_))
-            )
-        })
+        match read_file(engines, n) {
+            Ok(src) => src.is_some_and(|s| matches!(reg::parse(n, &s), Some(Kind::Api(_)))),
+            Err(_) => !p.is_dir() && matches!(reg::builtin(n), None | Some(Kind::Api(_))),
+        }
     };
     let mut v: Vec<String> = BUILTIN.iter().map(|b| b.0.to_string()).collect();
     v.extend(files(engines).into_iter().filter(api).map(|(n, _)| n));
-    v.extend(files(old).into_iter().map(|(n, _)| n));
+    v.extend(
+        files(old)
+            .into_iter()
+            .filter(|(_, p)| !p.is_dir())
+            .map(|(n, _)| n),
+    );
     v.sort();
     v.dedup();
     v
@@ -197,10 +237,13 @@ pub(crate) fn names_in(engines: &str, old: &str) -> Vec<String> {
 
 /// `provider/model` -> (provider, model); a model id may hold more slashes
 /// (`openrouter/anthropic/claude`). A bare name is a provider with its default model.
-pub(crate) fn split(spec: &str) -> (Prov, String) {
+///
+/// # Errors
+///
+/// Returns the message of [`get`] when the provider's file cannot be read.
+pub(crate) fn split(spec: &str) -> Result<(Prov, String), String> {
     let (p, m) = spec.split_once('/').unwrap_or((spec, ""));
-    // lint-allow(result-to-default): an unknown provider keeps its name and an empty URL, which the turn reports
-    let prov = get(p).unwrap_or_else(|| Prov {
+    let prov = get(p)?.unwrap_or_else(|| Prov {
         name: p.to_string(),
         url: String::new(),
         key: String::new(),
@@ -212,7 +255,7 @@ pub(crate) fn split(spec: &str) -> (Prov, String) {
     } else {
         m.to_string()
     };
-    (prov, m)
+    Ok((prov, m))
 }
 
 /// What is known about a `cmd:` key: whether the command last gave one, when it ended, and
@@ -390,12 +433,12 @@ mod tests {
 
     #[test]
     fn model_ids_keep_their_slashes() {
-        let (p, m) = split("openrouter/anthropic/claude-x");
+        let (p, m) = split("openrouter/anthropic/claude-x").unwrap();
         assert_eq!(
             (p.name.as_str(), m.as_str()),
             ("openrouter", "anthropic/claude-x")
         );
-        let (p, m) = split("deepseek");
+        let (p, m) = split("deepseek").unwrap();
         assert_eq!((p.name.as_str(), m.as_str()), ("deepseek", "deepseek-chat"));
     }
 
@@ -406,9 +449,61 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let f = std::path::Path::new(&d).join(".latin1");
         std::fs::write(&f, b"# caf\xe9\nurl = http://127.0.0.1:9/v1\n").unwrap();
-        let p = get(".latin1");
+        let p = get(".latin1").unwrap();
         std::fs::remove_file(&f).unwrap();
         assert_eq!(p.map(|p| p.url).as_deref(), Some("http://127.0.0.1:9/v1"));
+    }
+
+    #[test]
+    fn only_a_missing_file_lets_the_older_file_or_the_built_in_one_count() {
+        let s = crate::scratch::Scratch::new("prov-missing");
+        let d = |n: &str| s.join(n).to_string_lossy().into_owned();
+        let (new, old) = (d("new"), d("old"));
+        let url = || get_in(&new, &old, "anthropic").map(|p| p.unwrap().url);
+        let builtin_url = "https://api.anthropic.com/v1";
+        assert_eq!(url().unwrap(), builtin_url);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(s.join("old/anthropic"), "url = https://old.test/v1").unwrap();
+        assert_eq!(url().unwrap(), "https://old.test/v1");
+        std::fs::create_dir_all(s.join("new/anthropic")).unwrap();
+        let e = url().unwrap_err();
+        assert!(e.contains("anthropic cannot be read: "), "{e}");
+        std::fs::remove_dir(s.join("new/anthropic")).unwrap();
+        std::fs::remove_file(s.join("old/anthropic")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            for dir in ["new", "old"] {
+                let f = s.join(dir).join("anthropic");
+                symlink(s.join("nowhere"), &f).unwrap();
+                let e = url().unwrap_err();
+                assert!(e.contains("link to a file that is not there"), "{dir}: {e}");
+                std::fs::remove_file(&f).unwrap();
+            }
+        }
+        for name in ["", ".", "..", "a/b"] {
+            assert_eq!(read_file(&old, name), Ok(None), "{name}");
+        }
+        assert_eq!(url().unwrap(), builtin_url);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unreadable_api_file_is_listed_as_a_provider() {
+        use std::os::unix::fs::symlink;
+        let s = crate::scratch::Scratch::new("prov-listed");
+        for d in ["engines/folder", "providers/folder2"] {
+            std::fs::create_dir_all(s.join(d)).unwrap();
+        }
+        for f in ["engines/mine", "engines/codex", "engines/qwen"] {
+            symlink(s.join("nowhere"), s.join(f)).unwrap();
+        }
+        let d = |n: &str| s.join(n).to_string_lossy().into_owned();
+        let v = names_in(&d("engines"), &d("providers"));
+        assert!(v.iter().any(|n| n == "mine"), "{v:?}");
+        for n in ["codex", "qwen", "folder", "folder2"] {
+            assert!(!v.iter().any(|x| x == n), "{n}: {v:?}");
+        }
     }
 
     #[test]
