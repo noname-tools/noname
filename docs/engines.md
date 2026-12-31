@@ -33,7 +33,7 @@ When you pick another engine, the chat stays on screen and goes along with your 
 
 Wait until the current answer is done before you switch. noname tells you to wait if a turn is still running.
 
-When you pick another model on the same engine, only the model changes. This works on Claude, on the API tabs and on opencode. Codex, Antigravity and ACP agents show one row, "default", which uses the model from the engine's own settings.
+When you pick another model on the same engine, only the model changes. This works on Claude, on Codex, on the API tabs and on opencode. Antigravity and ACP agents show one row, "default", which uses the model from the engine's own settings. The Codex tab starts with "default" too, followed by the models Codex lists.
 
 ### Default engine
 
@@ -81,17 +81,17 @@ Every engine shows its answers, tool calls and diffs in the same chat, and every
 | Engine | Runs | Asks before actions | Rewind | Usage bars and cost |
 |---|---|---|---|---|
 | Claude Code | one long running `claude` | yes | code and conversation | yes |
-| Codex | `codex exec` per message | no | code and conversation | no |
+| Codex | `codex app-server`, kept running | yes | code and conversation | 5-hour and weekly limits |
 | opencode | `opencode run` per message | no | code and conversation | no |
 | Antigravity | `agy -p` per message | no | code and conversation, as a new session | no |
 | ACP agents | the agent, kept running | yes | code and conversation, as a new session | no |
 | APIs | noname's own agent | yes | code and conversation | no |
 
-Only Claude reports context, the 5-hour and weekly limits, and what an answer cost. On other engines the footer leaves the usage bars out, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
+Only Claude reports context and what an answer cost. Codex reports the 5-hour and weekly limits of a ChatGPT plan, so those two bars show once it has sent them. On other engines the footer leaves the usage bars out, and after each answer noname shows the time it took and the tokens used, when the engine reports them. See [usage.md](usage.md).
 
 Rewind brings back files on every engine. Claude Code does that itself, for the others noname keeps [file snapshots](chat.md#file-snapshots). The sections below say how each engine takes the conversation back. `/diff` also works everywhere.
 
-Codex, opencode and Antigravity run once per message with no one to answer, so they cannot ask you. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
+opencode and Antigravity run once per message with no one to answer, so they cannot ask you. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
 
 The slash commands each engine adds are listed in [commands.md](commands.md#commands-from-other-engines).
 
@@ -108,20 +108,40 @@ noname starts `claude` once and keeps talking to it for the whole session. Every
 
 ### Codex
 
-noname runs `codex exec --json` for every message and continues the same Codex session with `codex exec resume`.
+noname starts `codex app-server` with your first message and keeps it running for the session. It ends together with noname. When it stops on its own, your next message starts it again and continues the same Codex session.
 
-Codex cannot ask, so the mode picks its sandbox:
+Codex asks before it acts, and you answer in the chat with `y`, `n` or `a`, where `a` allows it for the rest of the session. The box shows the whole command, or every file a change touches. Several questions wait in line and show one at a time. MCP tools from your Codex config ask too, with the server, the tool and its arguments.
+
+The mode picks Codex's sandbox and what noname answers:
+
+| Mode | Codex's sandbox | What happens |
+|---|---|---|
+| default | read-only | commands that only read run on their own. You are asked for file changes and for commands that need to write or use the network |
+| accept edits | read-only | file changes in the project are accepted without a question, the rest asks. Outside the working folder, in a `.git` folder and in noname's config folder they ask too |
+| plan | read-only | nothing gets written and you are not asked |
+| auto | workspace-write, with your `[sandbox_workspace_write]` settings | what needs more than the sandbox is allowed without a question |
+| bypass | none | nothing is asked |
+
+A mode you switch to during a turn counts from the next question on. The sandbox of a running turn stays as it is until your next message.
+
+noname cannot show questions with a form or free text, whether an MCP server or Codex itself asks them. It refuses them and says so in the chat.
+
+- **Models:** the tab lists "default" and the models Codex offers. Picking one, or `/model NAME`, counts from your next message on. "default" or `/model default` goes back to the model from Codex's config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model` to pick one right away.
+- **Effort:** `/effort LEVEL` sets the reasoning effort from your next message on, see [commands.md](commands.md#commands-from-other-engines).
+- **Images:** pasted images go along.
+- **Resume:** `noname -r codex:ID`, or `/resume` to pick from the Codex sessions of this folder.
+- **Rewind:** noname restores the files from its snapshot and forks the session without the dropped turns.
+- **Arguments:** `--config`, `--enable`, `--disable` and `--strict-config` go to `codex app-server`. It takes no other Codex options, so noname leaves them out and says so.
+
+#### Without app-server
+
+When your `codex` has no `app-server`, or it does not start, noname runs `codex exec --json` for every message instead, continues the session with `codex exec resume`, and says so once. Codex cannot ask there, so the mode only picks its sandbox, and `/effort` is not available:
 
 | Mode | Codex runs with |
 |---|---|
 | default, accept edits, auto | `-s workspace-write` |
 | plan | `-s read-only` |
 | bypass | `--dangerously-bypass-approvals-and-sandbox` |
-
-- **Models:** Codex uses the model from its own config (`~/.codex/config.toml`, or `CODEX_HOME`). Start noname with `--model`, or type `/model NAME` to run the next messages on another one.
-- **Resume:** `noname -r codex:ID`, or `/resume` to pick from the Codex sessions of this folder.
-- **Rewind:** noname restores the files from its snapshot, and asks `codex app-server` to fork the session without the dropped turns.
-- **Commands:** none of its own.
 
 ### opencode
 

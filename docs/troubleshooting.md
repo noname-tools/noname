@@ -22,6 +22,7 @@ When something does not work, noname writes a red line starting with `!` into th
 | What you see | What to do |
 |---|---|
 | `codex stopped in the middle of the answer: …` (also opencode, agy) | The half answer is not complete. Read the reason and send the message again. |
+| `codex app-server does not work here (…)` | Codex runs without questions. Update codex. |
 | `setting not saved: …` | The setting could not be written. Check that you may write the file that is named. |
 | `pasting did not work: wl-paste or xclip is not installed` | Install wl-clipboard (Wayland) or xclip. |
 | `could not search: …` in the code view | Install ripgrep (`rg`), or open a folder that uses git. |
