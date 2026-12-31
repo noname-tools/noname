@@ -29,7 +29,8 @@ fn listed(tab: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Fetches the list for `tab` once per run, with `get` on a background thread.
+/// Fetches the list for `tab` once per run, with `get` on a background thread; the rows keep the
+/// order `get` gives.
 fn fetch(tab: &str, get: impl FnOnce() -> Result<Vec<String>, String> + Send + 'static) {
     let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !a.get_or_insert_with(HashSet::new).insert(tab.to_string()) {
@@ -38,15 +39,19 @@ fn fetch(tab: &str, get: impl FnOnce() -> Result<Vec<String>, String> + Send + '
     let tab = tab.to_string();
     std::thread::spawn(move || {
         // a provider that does not list its models keeps its default model in the tab
-        if let Ok(mut v) = get()
+        if let Ok(v) = get()
             && let Ok(mut l) = LISTS.lock()
         {
-            v.sort();
-            v.dedup();
             l.insert(tab, v);
             VERSION.fetch_add(1, Ordering::Relaxed);
         }
     });
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v.dedup();
+    v
 }
 
 fn row(engine: &str, model: &str, label: &str, note: &str) -> (String, String, String) {
@@ -77,6 +82,7 @@ fn tabs_of(engines: Vec<super::reg::Eng>, claude: &[(String, String)]) -> Vec<Ta
         let rows = match &e.kind {
             Kind::Cli(c) if c == "claude" => claude_rows(claude),
             Kind::Cli(c) if c == "opencode" => opencode_rows(),
+            Kind::Cli(c) if c == "codex" => codex_rows(&e.name),
             Kind::Cli(_) => vec![row(&e.name, "", "default", "its own setting")],
             Kind::Acp(_) => vec![row(&format!("acp:{}", e.name), "", "default", "over ACP")],
             Kind::Api(p) => api_rows(&e.name, p, ok.is_some()),
@@ -106,6 +112,14 @@ fn claude_rows(claude: &[(String, String)]) -> Vec<(String, String, String)> {
     }
 }
 
+/// Codex's models under the engine `name`, "default" first.
+fn codex_rows(name: &str) -> Vec<(String, String, String)> {
+    fetch("codex", super::codex::models);
+    let mut rows = vec![row(name, "", "default", "its own setting")];
+    rows.extend(listed("codex").iter().map(|m| row(name, m, m, "")));
+    rows
+}
+
 fn opencode_rows() -> Vec<(String, String, String)> {
     fetch("opencode", || {
         let o = match std::process::Command::new(crate::sys::bin("opencode"))
@@ -116,12 +130,14 @@ fn opencode_rows() -> Vec<(String, String, String)> {
             Ok(o) => o,
             Err(e) => return Err(format!("opencode models: {e}")),
         };
-        Ok(String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains('/') && !l.contains(' '))
-            .map(String::from)
-            .collect())
+        Ok(sorted(
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains('/') && !l.contains(' '))
+                .map(String::from)
+                .collect(),
+        ))
     });
     let mut rows = vec![row("opencode", "", "default", "its own setting")];
     rows.extend(listed("opencode").iter().map(|m| row("opencode", m, m, "")));
@@ -133,7 +149,7 @@ fn api_rows(name: &str, p: &prov::Prov, known: bool) -> Vec<(String, String, Str
     let q = p.clone();
     let tab = name.to_string();
     if known {
-        fetch(name, move || list(&q));
+        fetch(name, move || list(&q).map(sorted));
     }
     let mut ms = listed(&tab);
     if !p.model.is_empty() {
@@ -205,6 +221,29 @@ mod tests {
             [
                 ("anthropic".to_string(), vec![error("anthropic")]),
                 ("mine".to_string(), vec![error("mine")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_codex_tab_has_default_first_and_keeps_the_order_of_codex() {
+        LISTS
+            .lock()
+            .unwrap()
+            .insert("codex".into(), vec!["gpt-9".into(), "gpt-1".into()]);
+        ASKED
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashSet::new)
+            .insert("codex".into());
+        let v = codex_rows("mine");
+        let v: Vec<(&str, &str)> = v.iter().map(|r| (&*r.0, &*r.2)).collect();
+        assert_eq!(
+            v,
+            [
+                ("default", "mine\t"),
+                ("gpt-9", "mine\tgpt-9"),
+                ("gpt-1", "mine\tgpt-1")
             ]
         );
     }
