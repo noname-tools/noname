@@ -125,6 +125,11 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                     }
                 }
                 extra.push(Line::from(sp));
+                if o != 1
+                    && let Some(n) = a.rewind_count(bi)
+                {
+                    extra.push(Line::from(vec![pad(6), Span::styled(n, st(FA()))]));
+                }
             }
         }
         extra.push(Line::default());

@@ -805,6 +805,8 @@ pub struct App {
     pub rw: Option<(usize, Option<usize>)>,
     /// A rewind the engine works on in the background: the user message, the option, the session it cuts and its result.
     rwq: Option<Rwq>,
+    /// File snapshots of the working folder, and the rewinds that use them.
+    pub(crate) snaps: snap::Snaps,
     /// Pasted images being scaled down in the background.
     imq: Vec<std::sync::mpsc::Receiver<Shrunk>>,
     /// Image files still being read, with the content or the reason why there is none for each.
@@ -1214,6 +1216,7 @@ impl App {
             rsq: None,
             brq: None,
             rwq: None,
+            snaps: Default::default(),
             imq: vec![],
             iq: vec![],
             opw: None,
@@ -1323,6 +1326,7 @@ impl App {
         );
         keep!(open, stodo, code, cv, bgw, ph, swr, own, upr, ups, upf);
         keep!(frr, frv, frat, clr, clv, clat);
+        keep!(snaps);
         #[cfg(feature = "voice")]
         keep!(vrec, vjob);
         if n.brq.is_some() {
@@ -1516,6 +1520,7 @@ impl App {
         }
         self.lpoll();
         self.rwpoll();
+        self.snappoll();
         self.impoll();
         self.oppoll();
         if let Some(r) = &self.swr
@@ -1760,7 +1765,10 @@ impl App {
         if self.inp.trim().is_empty() {
             return;
         }
-        if self.rwq.is_some() || claude::clr(&self.en).is_some_and(|l| l.rewinding()) {
+        if self.rwq.is_some()
+            || self.snaps.restoring()
+            || claude::clr(&self.en).is_some_and(|l| l.rewinding())
+        {
             self.toast("still rewinding, one moment");
             return;
         }
@@ -3546,6 +3554,15 @@ impl App {
             self.lrewind(i, mode);
             return;
         }
+        if self.en.is_some() && mode != 1 {
+            self.rewind_files(i, mode);
+            return;
+        }
+        self.rewind_chat(i, mode);
+    }
+
+    /// Cuts the conversation before user message `i`, for every engine but Claude.
+    fn rewind_chat(&mut self, i: usize, mode: usize) {
         let back = self.bs[i.min(self.bs.len())..]
             .iter()
             .filter(|b| matches!(b, B::U(..)))
@@ -3553,14 +3570,16 @@ impl App {
         let kept = kept_text(&self.bs[..i.min(self.bs.len())]);
         let was = self.en.as_ref().and_then(|e| e.session());
         let r = match &mut self.en {
-            Some(e) if mode == 2 => Err(format!("{} cannot rewind files", e.name())),
             Some(e) => e.rewind(back, &kept),
             None => Ok(None),
         };
         match r {
-            Err(m) => self.fail(format!(
-                "rewind did not work: {m}  ·  the chat is as it was"
-            )),
+            Err(m) => {
+                self.unrestore();
+                self.fail(format!(
+                    "rewind did not work: {m}  ·  the chat is as it was"
+                ));
+            }
             Ok(None) => self.rwcut(i, mode),
             Ok(Some(cut)) => {
                 // the engine stopped its turn, and nothing is sent until the session is cut
@@ -3586,7 +3605,7 @@ impl App {
         let same = self.en.as_ref().and_then(|e| e.session()) == *was;
         self.rwq = None;
         match got {
-            _ if !same => {}
+            _ if !same => self.unrestore(),
             Ok(sid) => {
                 self.keepinp();
                 if self.claude() {
@@ -3598,9 +3617,12 @@ impl App {
                 }
                 self.rwcut(i, mode);
             }
-            Err(m) => self.fail(format!(
-                "rewind did not work: {m}  ·  the chat is as it was"
-            )),
+            Err(m) => {
+                self.unrestore();
+                self.fail(format!(
+                    "rewind did not work: {m}  ·  the chat is as it was"
+                ));
+            }
         }
     }
 
@@ -3611,6 +3633,7 @@ impl App {
                 self.inp = t.clone();
                 self.cur = self.inp.chars().count();
             }
+            self.forget_snapshots(i);
             self.bs.truncate(i);
             self.q.clear();
             self.busy = false;
@@ -3618,11 +3641,9 @@ impl App {
                 self.carry = engine::carry_text(&kept_text(&self.bs));
             }
         }
-        self.toast(if self.en.is_some() && mode == 0 {
-            "rewound the conversation, files stay as they are"
-        } else {
-            "rewound"
-        });
+        let note = self.rewound_note(mode);
+        self.toast(note);
+        self.say_stayed();
     }
 
     /// Handles one key press, and records an undo step when the input text changes.

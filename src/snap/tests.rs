@@ -1,17 +1,22 @@
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use super::*;
+use crate::engine::{Engine, Ev, Prompt, Reply};
 use crate::scratch::Scratch;
 
 /// A working folder with its own home and snapshot folder.
-struct Folder {
-    scratch: Scratch,
-    work: PathBuf,
+pub(crate) struct Folder {
+    pub(crate) scratch: Scratch,
+    pub(crate) work: PathBuf,
 }
 
 impl Folder {
-    fn new(tag: &str) -> Folder {
+    pub(crate) fn new(tag: &str) -> Folder {
         let scratch = Scratch::new(tag);
         for d in ["work", "home", "cache"] {
             std::fs::create_dir_all(scratch.join(d)).expect("the temp folder is writable");
@@ -20,7 +25,7 @@ impl Folder {
         Folder { scratch, work }
     }
 
-    fn place(&self) -> Place {
+    pub(crate) fn place(&self) -> Place {
         let mut p = Place::new(self.work.clone());
         p.base = self.scratch.join("cache").join("snapshots");
         p.home = self.scratch.join("home");
@@ -31,26 +36,26 @@ impl Folder {
         p
     }
 
-    fn path(&self, f: &str) -> PathBuf {
+    pub(crate) fn path(&self, f: &str) -> PathBuf {
         self.work.join(f)
     }
 
-    fn write(&self, f: &str, text: &str) {
+    pub(crate) fn write(&self, f: &str, text: &str) {
         let p = self.path(f);
         std::fs::create_dir_all(p.parent().expect("a file is in a folder")).expect("folder");
         std::fs::write(p, text).expect("file");
     }
 
-    fn read(&self, f: &str) -> Option<String> {
+    pub(crate) fn read(&self, f: &str) -> Option<String> {
         std::fs::read_to_string(self.path(f)).ok()
     }
 
-    fn remove(&self, f: &str) {
+    pub(crate) fn remove(&self, f: &str) {
         std::fs::remove_file(self.path(f)).expect("the file is there");
     }
 
     /// Runs the user's git in the folder, without the config of whoever runs the tests.
-    fn git(&self, args: &[&str]) -> String {
+    pub(crate) fn git(&self, args: &[&str]) -> String {
         let mut c = clean(Path::new("git"));
         c.current_dir(&self.work)
             .env("HOME", self.scratch.join("home"))
@@ -494,4 +499,387 @@ fn a_missing_index_object_does_not_stop_later_snapshots() {
     let id = f.take();
     f.write("a", "2");
     assert_eq!(f.back(&id).changed, 1);
+}
+
+#[derive(Clone, Default)]
+struct Log {
+    sent: Rc<RefCell<Vec<String>>>,
+    cut: Rc<RefCell<Vec<usize>>>,
+    stuck: Rc<Cell<bool>>,
+}
+
+struct Fake(Log);
+
+impl Engine for Fake {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn model(&self) -> String {
+        "fake".into()
+    }
+    fn send(&mut self, p: &Prompt) -> Result<(), String> {
+        self.0.sent.borrow_mut().push(p.text.to_string());
+        Ok(())
+    }
+    fn poll(&mut self) -> Vec<Ev> {
+        vec![]
+    }
+    fn ingest(&mut self, _e: Value) -> Vec<Ev> {
+        vec![]
+    }
+    fn stop(&mut self) -> bool {
+        true
+    }
+    fn reset(&mut self) {}
+    fn resume(&mut self, _id: &str) {}
+    fn session(&self) -> Option<String> {
+        Some("s1".into())
+    }
+    fn command(&mut self, _c: &str, _arg: &str) -> Reply {
+        Reply::Unknown
+    }
+    fn commands(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    fn limits(&self) -> bool {
+        false
+    }
+    fn set_env(&mut self, _dirs: Vec<PathBuf>) {}
+    fn rewind(&mut self, back: usize, _kept: &str) -> Result<Option<crate::engine::Cut>, String> {
+        if self.0.stuck.get() {
+            return Err("fake cannot cut".into());
+        }
+        self.0.cut.borrow_mut().push(back);
+        Ok(None)
+    }
+}
+
+fn app(place: Place) -> (App, Log) {
+    let log = Log::default();
+    let mut a = App::with_engine(Box::new(Fake(log.clone()))).expect("app");
+    a.snaps.place = Some(place);
+    (a, log)
+}
+
+fn until(a: &mut App, done: impl Fn(&App) -> bool) {
+    let t = Instant::now();
+    while !done(a) {
+        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", a.bs);
+        a.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Sends `text` and waits until the engine has it; then its turn ends.
+fn turn(a: &mut App, text: &str) {
+    a.inp = text.into();
+    a.submit();
+    until(a, |a| !a.snaps.held());
+    a.apply(Ev::Done);
+}
+
+fn restored(a: &mut App, i: usize, mode: usize) {
+    a.rewind(i, mode);
+    until(a, |a| !a.snaps.restoring());
+}
+
+fn errors(a: &App) -> Vec<String> {
+    a.bs.iter()
+        .filter_map(|b| match b {
+            B::Err(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn toast(a: &App) -> &str {
+    a.toast.as_ref().map_or("", |t| t.0.as_str())
+}
+
+#[test]
+fn a_prompt_waits_for_the_snapshot_and_a_rewind_brings_the_files_back() {
+    let f = Folder::new("snap-app");
+    f.write("a", "start");
+    let (mut a, log) = app(f.place());
+    a.inp = "one".into();
+    a.submit();
+    assert!(a.busy && a.snaps.held());
+    assert!(
+        log.sent.borrow().is_empty(),
+        "not before the files are kept"
+    );
+    a.inp = "too soon".into();
+    a.submit();
+    assert_eq!(toast(&a), "fake is busy");
+    a.inp.clear();
+    until(&mut a, |a| !a.snaps.held());
+    assert_eq!(*log.sent.borrow(), ["one"]);
+    a.apply(Ev::Done);
+    f.write("a", "after one");
+    turn(&mut a, "two");
+    f.write("a", "after two");
+    f.write("b", "made by two");
+    let users = a.users();
+
+    restored(&mut a, users[1], 2);
+    assert_eq!(f.read("a").as_deref(), Some("after one"));
+    assert_eq!(f.read("b"), None);
+    assert_eq!(a.users().len(), 2, "only the code");
+    assert_eq!(toast(&a), "2 files restored");
+    assert!(log.cut.borrow().is_empty());
+
+    restored(&mut a, users[1], 0);
+    assert_eq!(a.users().len(), 1);
+    assert_eq!(a.inp, "two");
+    assert_eq!(toast(&a), "rewound, 0 files restored");
+    assert_eq!(*log.cut.borrow(), [1]);
+
+    restored(&mut a, users[0], 0);
+    assert_eq!(f.read("a").as_deref(), Some("start"));
+    assert!(a.users().is_empty() && errors(&a).is_empty());
+    assert_eq!(toast(&a), "rewound, 1 file restored");
+}
+
+#[test]
+fn rewinding_only_the_conversation_leaves_the_files() {
+    let f = Folder::new("snap-conv");
+    f.write("a", "start");
+    let (mut a, _log) = app(f.place());
+    turn(&mut a, "one");
+    f.write("a", "after");
+    let i = a.users()[0];
+    a.rewind(i, 1);
+    assert!(!a.snaps.restoring() && a.users().is_empty());
+    assert_eq!(f.read("a").as_deref(), Some("after"));
+    assert_eq!(toast(&a), "rewound");
+}
+
+#[test]
+fn a_new_message_in_a_rewound_place_has_its_own_snapshot() {
+    let f = Folder::new("snap-again");
+    f.write("a", "start");
+    let (mut a, _log) = app(f.place());
+    turn(&mut a, "one");
+    let i = a.users()[0];
+    a.rewind(i, 1);
+    f.write("a", "later");
+    turn(&mut a, "one");
+    f.write("a", "last");
+    let i = a.users()[0];
+    restored(&mut a, i, 2);
+    assert_eq!(f.read("a").as_deref(), Some("later"));
+}
+
+#[test]
+fn a_change_of_engine_keeps_the_snapshots() {
+    let f = Folder::new("snap-switch");
+    f.write("a", "start");
+    let (mut a, _log) = app(f.place());
+    turn(&mut a, "one");
+    f.write("a", "after");
+    let other = Log::default();
+    a.en = Some(Box::new(Fake(other.clone())));
+    let i = a.users()[0];
+    restored(&mut a, i, 0);
+    assert_eq!(f.read("a").as_deref(), Some("start"));
+    assert!(a.users().is_empty());
+    assert_eq!(*other.cut.borrow(), [1]);
+}
+
+#[test]
+fn a_resumed_chat_finds_its_snapshots_again() {
+    let f = Folder::new("snap-resume");
+    f.write("a", "start");
+    {
+        let (mut a, _log) = app(f.place());
+        turn(&mut a, "again");
+        f.write("a", "after one");
+        turn(&mut a, "again");
+    }
+    f.write("a", "after two");
+    let (mut a, _log) = app(f.place());
+    a.apply(Ev::User("again".into()));
+    a.apply(Ev::User("again".into()));
+    let i = a.users()[1];
+    restored(&mut a, i, 2);
+    assert_eq!(f.read("a").as_deref(), Some("after one"));
+    let i = a.users()[0];
+    restored(&mut a, i, 0);
+    assert_eq!(f.read("a").as_deref(), Some("start"));
+    assert!(a.users().is_empty() && errors(&a).is_empty());
+    let saved = saved(&f.place(), "fake:s1");
+    assert!(
+        saved.is_empty(),
+        "rewound messages are forgotten: {saved:?}"
+    );
+}
+
+#[test]
+fn a_snapshot_that_takes_too_long_lets_the_prompt_go_and_is_not_tried_again() {
+    let f = Folder::new("snap-slow");
+    f.write("a", "start");
+    let mut p = f.place();
+    p.limit = Duration::ZERO;
+    let (mut a, log) = app(p);
+    turn(&mut a, "one");
+    turn(&mut a, "two");
+    assert_eq!(*log.sent.borrow(), ["one", "two"]);
+    assert_eq!(errors(&a).len(), 1, "{:?}", a.bs);
+    assert!(errors(&a)[0].starts_with("files cannot be rewound in this folder: "));
+    let i = a.users()[1];
+    a.rewind(i, 2);
+    assert_eq!(errors(&a).len(), 1);
+    assert_eq!(toast(&a), "files cannot be rewound in this folder");
+    assert_eq!(a.users().len(), 2);
+}
+
+#[test]
+fn a_folder_without_snapshots_is_only_mentioned_when_the_files_are_wanted_back() {
+    let f = Folder::new("snap-home");
+    let mut p = f.place();
+    p.home = f.work.clone();
+    let (mut a, log) = app(p);
+    turn(&mut a, "one");
+    turn(&mut a, "two");
+    assert_eq!(*log.sent.borrow(), ["one", "two"]);
+    assert!(errors(&a).is_empty());
+    assert!(
+        !f.place().dir().exists(),
+        "nothing is kept for such a folder"
+    );
+    let i = a.users()[1];
+    a.rewind(i, 2);
+    assert_eq!(
+        errors(&a),
+        [
+            "files cannot be rewound in this folder: this is your home folder or above it  ·  start noname in a project folder"
+        ]
+    );
+    let i = a.users()[1];
+    a.rewind(i, 0);
+    assert_eq!(a.users().len(), 1, "the conversation still goes back");
+    assert_eq!(errors(&a).len(), 0, "said once, and the line was cut off");
+    assert_eq!(
+        toast(&a),
+        "rewound the conversation, files stay as they are"
+    );
+}
+
+#[test]
+fn a_message_without_a_snapshot_says_so() {
+    let f = Folder::new("snap-none");
+    let (mut a, _log) = app(f.place());
+    a.apply(Ev::User("from before".into()));
+    a.rewind(0, 2);
+    assert!(errors(&a)[0].starts_with("files cannot be rewound to before this message"));
+    a.rewind(0, 0);
+    assert!(a.users().is_empty());
+    assert!(errors(&a)[0].starts_with("files cannot be rewound to before this message"));
+}
+
+#[test]
+fn esc_while_the_snapshot_runs_gives_the_message_back() {
+    let f = Folder::new("snap-esc");
+    let (mut a, log) = app(f.place());
+    a.carry = Some("User: before".into());
+    a.inp = "one".into();
+    a.submit();
+    a.stop();
+    assert!(!a.busy && !a.snaps.held() && a.users().is_empty());
+    assert_eq!(a.inp, "one");
+    assert_eq!(a.carry.as_deref(), Some("User: before"));
+    a.step();
+    assert!(log.sent.borrow().is_empty());
+    turn(&mut a, "one");
+    assert_eq!(*log.sent.borrow(), ["User: before\n\n---\n\none"]);
+}
+
+#[test]
+fn clear_drops_the_prompt_that_waits() {
+    let f = Folder::new("snap-clear");
+    let (mut a, log) = app(f.place());
+    a.inp = "one".into();
+    a.submit();
+    a.cmd("clear");
+    assert!(!a.snaps.held() && !a.busy);
+    a.step();
+    assert!(log.sent.borrow().is_empty());
+}
+
+#[test]
+fn files_that_cannot_be_restored_keep_the_conversation() {
+    let f = Folder::new("snap-gone");
+    f.write("a", "start");
+    let (mut a, log) = app(f.place());
+    turn(&mut a, "one");
+    f.write("a", "after");
+    std::fs::remove_dir_all(f.place().dir().join("snaps")).expect("the notes go");
+    let i = a.users()[0];
+    restored(&mut a, i, 0);
+    assert_eq!(a.users().len(), 1);
+    assert!(log.cut.borrow().is_empty());
+    assert!(errors(&a)[0].starts_with("files not restored, so the conversation stays too: "));
+    let i = a.users()[0];
+    restored(&mut a, i, 2);
+    assert!(errors(&a)[1].starts_with("files not restored: the snapshot is gone"));
+    assert_eq!(f.read("a").as_deref(), Some("after"));
+}
+
+#[test]
+fn files_return_when_the_conversation_cannot_be_cut() {
+    let f = Folder::new("snap-stuck");
+    f.write("a", "start");
+    let (mut a, log) = app(f.place());
+    turn(&mut a, "one");
+    f.write("a", "after");
+    log.stuck.set(true);
+    let i = a.users()[0];
+    restored(&mut a, i, 0);
+    until(&mut a, |a| !a.snaps.restoring());
+    assert_eq!(f.read("a").as_deref(), Some("after"));
+    assert_eq!(a.users().len(), 1);
+    assert_eq!(
+        errors(&a),
+        ["rewind did not work: fake cannot cut  ·  the chat is as it was"]
+    );
+}
+
+#[test]
+fn nothing_is_sent_while_files_are_restored() {
+    let f = Folder::new("snap-busy");
+    f.write("a", "start");
+    let (mut a, _log) = app(f.place());
+    turn(&mut a, "one");
+    let i = a.users()[0];
+    a.rewind(i, 2);
+    a.inp = "two".into();
+    a.submit();
+    assert_eq!(
+        (a.inp.as_str(), toast(&a)),
+        ("two", "still rewinding, one moment")
+    );
+    a.rwopen();
+    assert!(a.rw.is_none());
+    until(&mut a, |a| !a.snaps.restoring());
+}
+
+#[test]
+fn the_rewind_question_counts_the_files() {
+    let f = Folder::new("snap-count");
+    f.write("a", "start");
+    let (mut a, _log) = app(f.place());
+    turn(&mut a, "one");
+    f.write("a", "after");
+    f.write("b", "new");
+    let i = a.users()[0];
+    a.rw = Some((0, Some(0)));
+    until(&mut a, |a| {
+        a.rewind_count(i).as_deref() == Some("2 files will change")
+    });
+    a.rw = Some((0, Some(1)));
+    a.step();
+    assert!(a.rewind_count(i).is_some(), "kept for the other options");
+    a.rw = None;
+    a.step();
+    assert_eq!(a.rewind_count(i), None);
 }

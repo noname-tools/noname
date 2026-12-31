@@ -153,6 +153,11 @@ pub fn live() {
     LIVE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether [`live`] was called, so this process works on the user's own folders.
+pub(crate) fn is_live() -> bool {
+    LIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The environment variable `k`, which names a folder of the user. Unset until [`live`].
 pub(crate) fn uservar(k: &str) -> Option<String> {
     let live = LIVE.load(std::sync::atomic::Ordering::SeqCst);

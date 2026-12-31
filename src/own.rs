@@ -289,7 +289,9 @@ impl App {
     /// Opens the list of messages to go back to.
     pub(crate) fn rwopen(&mut self) {
         let n = self.users().len();
-        if self.busy {
+        if self.snaps.restoring() {
+            self.toast("still rewinding, one moment");
+        } else if self.busy {
             self.toast("rewind when the turn is done, esc stops it");
         } else if n == 0 {
             self.toast("nothing to rewind yet");

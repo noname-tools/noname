@@ -17,6 +17,7 @@ use std::io;
 
 use serde_json::Value;
 
+use crate::snap::Outgoing;
 use crate::{App, B, Ln, St, Tk, Tool};
 
 /// A change to a tool call block, applied at the given tick.
@@ -543,7 +544,7 @@ impl App {
             return;
         }
         let queues = e.queues();
-        if self.busy && !queues {
+        if (self.busy || self.snaps.held()) && !queues {
             self.toast(format!("{} is busy", self.eng()));
             return;
         }
@@ -581,29 +582,44 @@ impl App {
         if let Some(c) = &carry {
             text = format!("{c}\n\n---\n\n{text}");
         }
+        self.dispatch(Outgoing {
+            at,
+            typed: s,
+            text,
+            imgs,
+            carry,
+            was,
+        });
+    }
+
+    /// Hands a prompt to the engine; returns whether it took it.
+    pub(crate) fn deliver(&mut self, o: Outgoing) -> bool {
         let effort = self.effs.clone();
         let p = Prompt {
-            text: &text,
-            imgs: &imgs,
+            text: &o.text,
+            imgs: &o.imgs,
             mode: self.mode,
             t: self.t,
             effort: &effort,
         };
         let Some(e) = &mut self.en else {
-            self.carry = carry;
-            return;
+            self.carry = o.carry;
+            return false;
         };
-        if !queues {
+        if !e.queues() {
             self.keys.clear();
         }
         if let Err(m) = e.send(&p) {
             // the chat that goes along was not delivered, so the next message takes it
-            self.carry = carry;
-            self.busy = was;
+            self.carry = o.carry;
+            self.busy = o.was;
             self.fail(format!("the message was not sent: {m}"));
-        } else if let Some(l) = claude::cl(&mut self.en) {
-            l.sent(at, &text);
+            return false;
         }
+        if let Some(l) = claude::cl(&mut self.en) {
+            l.sent(o.at, &o.text);
+        }
+        true
     }
 
     /// Opens the model picker with a tab per engine or provider, on the one that runs now.
@@ -783,6 +799,9 @@ impl App {
     }
 
     pub(crate) fn estop(&mut self) {
+        if self.unhold() {
+            return;
+        }
         let over = self.en.as_mut().is_none_or(|e| e.stop());
         if let Some(i) = self.ask.take()
             && let Some(B::Ask(a)) = self.bs.get_mut(i)
@@ -865,6 +884,7 @@ impl App {
         self.bs.clear();
         self.todo.clear();
         self.carry = None;
+        self.snaps.clear();
         self.noproj = false;
         self.tc = self.t;
     }
