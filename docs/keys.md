@@ -170,7 +170,7 @@ In `/theme` and `/background`, moving the highlight shows the choice right away.
 
 ### Status, config, usage and stats
 
-`/status`, `/config`, `/usage`, `/stats` and `/settings` open one panel with four tabs: Status, Config, Usage and Stats.
+On Claude Code, `/status`, `/config`, `/usage`, `/stats` and `/settings` open one panel with four tabs: Status, Config, Usage and Stats. On the other engines the panel has two, Status and Usage.
 
 | Key | What it does |
 |---|---|

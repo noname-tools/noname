@@ -11,12 +11,14 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/noname` | Opens the noname settings. See [settings.md](settings.md). | All |
 | `/model` | Opens the model picker, with a tab for each engine or provider. Picking a model on another engine switches to it, and the chat comes along. | All |
 | `/model NAME` | Switches the Claude model right away. `NAME` can be the model id, its display name, or the start of it, such as `opus` or `sonnet`. A name noname does not know goes to Claude Code as it is. | Claude Code, Codex, native (see below) |
-| `/effort` | Opens the effort picker. | Claude Code |
-| `/effort LEVEL` | Sets the effort, in any case: one of the levels of the current model (`low`, `medium`, `high`, `xhigh` or `max` when they are not known). `auto` (or `unset`) goes back to Claude's own level, `ultracode` or `ultracode on` turns ultracode on where Claude offers it, and `ultracode off` turns it off. Any other text changes nothing and lists the valid ones. When Claude refuses a change, the level before it stays. | Claude Code |
+| `/effort` | Opens the effort picker. | Claude Code, Codex, native |
+| `/effort LEVEL` | Sets the effort, in any case: one of the levels of the current model. `auto` (or `unset`) goes back to the engine's own level. Any other text changes nothing and lists the valid ones. The level stays over `/clear`. On Claude Code, `ultracode` or `ultracode on` turns ultracode on where Claude offers it, `ultracode off` turns it off, and a change Claude refuses leaves the level before it. | Claude Code, Codex, native |
 | `/clear`, `/new` | Starts a new session with an empty context. With Claude Code, what happens to the old session's files is up to **session files on /clear** in [settings](settings.md#sessions). | All |
-| `/resume`, `/continue` | Opens a list of up to 50 older sessions in this folder, newest first. | Claude Code, Codex, opencode |
+| `/resume`, `/continue` | Opens a list of older sessions in this folder, newest first. | Claude Code, Codex, opencode, native |
 | `/resume ID` | Continues session `ID`. With Claude Code it loads right away. With other engines the next message continues that session. | All |
-| `/btw QUESTION` | Asks a quick side question. Claude answers briefly and without tools, apart from the chat, and the main chat keeps going. | Claude Code |
+| `/btw QUESTION` | Asks a quick side question. The answer is brief and apart from the chat, on a copy of the session that cannot write, and the main chat keeps going. See [extras.md](extras.md#side-questions-with-btw). | Claude Code, Codex, native, some ACP agents |
+| `/compact`, `/compact WHAT TO KEEP` | Summarizes the conversation to free context. `esc` stops it. See [engines.md](engines.md#context-and-compact). | Claude Code, Codex, native |
+| `/context` | Shows what takes how much of the context. | Claude Code, native |
 | `/tasks`, `/bashes` | Shows background shells, monitors, agents and workflows. | All |
 | `/copy` | Copies the last answer to the clipboard. | All |
 | `/copy code` | Copies the last code block of the last answer. | All |
@@ -37,20 +39,21 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. The first time, noname downloads the model and whisper.cpp once. noname remembers the choice. | All |
 | `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. On Codex the list is read only, on ACP agents it shows what is passed on. See [engines.md](engines.md#mcp-servers). | Claude Code, Codex, ACP agents, noname's own agent |
 | `/diff` | Shows all changes in this workspace. See [Changes](#changes-with-diff). | All |
-| `/rename NAME` | Names this session. | Claude Code |
-| `/status`, `/config`, `/settings`, `/usage`, `/cost`, `/stats` | Opens the settings panel on the matching tab: Status, Config, Usage or Stats. `/settings` opens Config, `/cost` opens Usage. See [usage.md](usage.md). | Claude Code |
-| `/help` | Shows noname's keys. | Claude Code |
+| `/rename NAME` | Names this session. The name shows in the resume list and the window title. | Claude Code, Codex, native, some ACP agents |
+| `/status`, `/usage`, `/cost`, `/stats` | Opens the settings panel. On Claude Code `/cost` opens Usage and the others open the tab of their name. On the other engines the panel has two tabs: `/status` opens Status, the others open Usage. See [usage.md](usage.md#the-usage-panel). | All |
+| `/config`, `/settings` | Opens the settings panel on Claude Code's settings. | Claude Code |
+| `/help` | Shows noname's keys. | All |
 | `/remote-control`, `/rc` | Turns remote control on or off, so you can continue this session from claude.ai or the Claude app. `/rc on` and `/rc off` set it, no argument toggles it. | Claude Code |
 | `/profile` | Opens a picker for the Claude config folder: the default `~/.claude` or any `~/.claude-NAME`. Only before the first message. | Claude Code |
 | `/profile NAME` | Switches to `~/.claude-NAME` for this run and creates it if needed. `/profile default` goes back to `~/.claude`. Names use letters, digits, `-` and `_`. Only before the first message. | Claude Code |
 | `/permissions`, `/allowed-tools` | Opens a window with the permission rules: what may be done without asking, what always asks, what is never done, and which other folders may be worked in. With Claude Code these are its rules, otherwise noname's own. See [chat.md](chat.md#permission-rules). | All |
 | `/add-dir PATH` | Lets the agent work in another folder too. Opens the same window with the folder filled in. | All |
-| `/memory` | Lists the memory files (`CLAUDE.md`, `CLAUDE.local.md`, rules and what Claude noted itself). `enter` opens one in the [code editor](editor.md) and makes it if it is not there yet. | Claude Code |
-| `/skills` | Lists your skills and commands. `enter` puts one into the input. | Claude Code |
+| `/memory` | Lists the instruction files the engine reads: on Claude Code `CLAUDE.md`, `CLAUDE.local.md`, rules and what Claude noted itself, elsewhere the `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` or `QWEN.md` files of the project and of your config folders. `enter` opens one in the [code editor](editor.md) and makes it if it is not there yet. | Claude Code, Codex, native, opencode, `gemini acp`, `qwen acp` |
+| `/skills` | Lists your skills, of the environment and of the engine. `enter` puts one into the input. | All |
 | `/hooks` | Lists the hooks in your settings files. `enter` opens the file. | Claude Code |
 | `/plugin`, `/plugins` | Lists your plugins. `enter` turns one on or off. | Claude Code |
 | `/plugin COMMAND` | Runs `claude plugin COMMAND` in the background and shows what it says, for example `/plugin install NAME`. | Claude Code |
-| `/branch`, `/branch NAME` | Copies this session and goes on in the copy, with the name you give. The old session stays as it is. | Claude Code |
+| `/branch`, `/branch NAME` | Copies this session and goes on in the copy, with the name you give. The old session stays as it is. | Claude Code, Codex, native, some ACP agents |
 | `/release-notes` | Shows what is new in the last three versions of Claude Code. | Claude Code |
 | `/keybindings` | Opens the key file of Claude Code's own screen in the code editor. | Claude Code |
 | `/logout` | Signs out from your Anthropic account, after a question. | Claude Code |
@@ -115,8 +118,6 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 | Command | What it does |
 |---|---|
 | `/model NAME` | runs the next messages on another model; `/model default` goes back to Codex's own |
-| `/effort LEVEL` | sets the reasoning effort from the next message on, in any case: one of the levels Codex lists for the model; `default` goes back |
-| `/effort` | shows the effort that is set and the levels |
 
 **native** (noname's own engine):
 
@@ -126,7 +127,6 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 | `/model PROVIDER/MODEL` | switches the model and saves it for next time |
 | `/models`, `/models PROVIDER` | lists the models, of one provider if you name it |
 | `/providers` | lists the configured providers and whether their key is set |
-| `/skills` | lists the skills from the environment (see `noname <env>` below) |
 | `/agent` | shows the current agent profile |
 | `/agent NAME` | switches to agent profile `NAME` |
 | `/agents` | lists the agent profiles |

@@ -78,6 +78,7 @@ Claude Code keeps every session on disk. These rows decide what happens to the f
 |---|---|---|---|---|
 | session files on /clear | `off` leaves the files to Claude Code. `move` moves them to the move folder. `delete` removes them for good. | `off`, `move`, `delete` | `off` | `clear-files` |
 | move folder | The folder `move` puts the files in, one folder per session. `enter` puts `/clear-folder` with the current folder in the input, so you can edit it and press `enter`. | a full path, `~/` works | `cleared-sessions` in the config folder | `clear-folder` |
+| auto compact | Whether noname's own agent summarizes the conversation by itself before the context is full, see [engines.md](engines.md#context-and-compact). | `on`, `off` | `on` | `autocompact` |
 
 A moved or deleted session no longer shows up in `/resume`. A moved session keeps the same layout as under `~/.claude`, so you can put it back by hand. The work runs in the background, so a slow drive does not hold up the screen. See [sessions.md](sessions.md).
 

@@ -18,7 +18,7 @@ context ▰▰▰▱▱▱▱▱▱▱ 31%   5h ▰▰▱▱▱▱▱▱▱▱ 1
 
 When the engine has not sent a number yet, the bar shows `–` instead of a percentage. That is normal right after the start. It also stays that way with an API key, because there are no plan limits then. Engines that report no numbers at all leave those bars out instead of showing dashes.
 
-Claude reports all three. Codex reports the 5-hour and weekly limits of a ChatGPT plan, but no context. Most other engines report none, so their footer shows no bars. See [engines.md](engines.md) for what each engine can do.
+Claude reports all three. Codex reports the context and the 5-hour and weekly limits of a ChatGPT plan. noname's own agent reports the context, as a bar when the model's window is known and else as a number of tokens. Most other engines report none, so their footer shows no bars. See [engines.md](engines.md) for what each engine can do.
 
 You can turn each bar on or off in `/noname` under **context bar**, **5h bar** and **week bar**. Where the bars sit is a layout setting, see [settings.md](settings.md). In a narrow window the bars get shorter instead of going away.
 
@@ -47,7 +47,7 @@ Only Claude reports cost. Other engines show a shorter recap with the time and t
 
 ## The usage panel
 
-`/status`, `/config`, `/usage` and `/stats` open the same panel, each on its own tab. The panel works with Claude.
+`/status`, `/config`, `/usage` and `/stats` open the same panel, each on its own tab. On Claude Code it shows this:
 
 | Tab | What it shows |
 |---|---|
@@ -64,6 +64,13 @@ Only Claude reports cost. Other engines show a shorter recap with the time and t
 | `esc` | close |
 
 With an API key instead of a Claude subscription, the Usage tab says there are no plan limits.
+
+On the other engines the panel has two tabs and shows no costs:
+
+| Tab | What it shows |
+|---|---|
+| Status | engine and its version, model, effort, session id, folder, permission mode, instruction files, skills, and MCP servers where the engine names them |
+| Usage | the tokens used since noname took up the session, how full the context is, and the limits the engine reports |
 
 ### Stats
 

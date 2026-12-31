@@ -74,7 +74,7 @@ A session that was moved or deleted no longer shows up in `/resume` and cannot b
 
 ## Naming a session
 
-`/rename NAME` gives the current session a title. It works with Claude only. The title shows in the resume picker and in the terminal window title.
+`/rename NAME` gives the current session a title. It works with Claude Code, Codex, noname's own agent and ACP agents that can name their sessions. The title shows in the resume picker and in the terminal window title.
 
 The window title is built like this:
 
