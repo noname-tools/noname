@@ -585,7 +585,7 @@ mod tests {
     }
 
     fn run(d: &Path, a: &[&str]) {
-        let o = Command::new("git")
+        let o = crate::snap::clean(Path::new("git"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-C")
