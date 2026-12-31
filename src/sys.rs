@@ -277,8 +277,23 @@ pub fn log_panic_to(path: &std::path::Path, what: &str) {
     }
 }
 
+/// Whether `b` is the program of a built-in agent. Unit tests never start the installed ones, which
+/// can leave a service running; a test that needs one passes a fake by its path.
+#[cfg(test)]
+fn agent_cli(b: &str) -> bool {
+    use crate::engine::reg::{ACPS, CLIS};
+    CLIS.contains(&b)
+        || ACPS
+            .iter()
+            .any(|(_, line)| line.split_whitespace().next() == Some(b))
+}
+
 /// The program `b` as a full path when `which` finds it, otherwise `b` itself so the system searches its own path.
 pub fn bin(b: &str) -> std::ffi::OsString {
+    #[cfg(test)]
+    if agent_cli(b) {
+        return format!("noname-test-no-such-{b}").into();
+    }
     which(b)
         .map(|p| p.into_os_string())
         .unwrap_or_else(|| b.into())
@@ -1912,6 +1927,19 @@ pub fn opacity_back() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_tests_cannot_start_an_installed_agent() {
+        use crate::engine::reg::{ACPS, CLIS};
+        let acps = ACPS
+            .iter()
+            .filter_map(|(_, line)| line.split_whitespace().next());
+        for p in CLIS.into_iter().chain(acps) {
+            let program = bin(p).to_string_lossy().into_owned();
+            assert_eq!(program, format!("noname-test-no-such-{p}"));
+        }
+        assert_eq!(bin("noname-test-no-such-fake"), "noname-test-no-such-fake");
+    }
 
     #[test]
     fn why_keeps_what_noname_said_and_drops_the_error_number() {
