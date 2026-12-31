@@ -14,7 +14,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/effort` | Opens the effort picker. | Claude Code, Codex, native |
 | `/effort LEVEL` | Sets the effort, in any case: one of the levels of the current model. `auto` (or `unset`) goes back to the engine's own level. Any other text changes nothing and lists the valid ones. The level stays over `/clear`. On Claude Code, `ultracode` or `ultracode on` turns ultracode on where Claude offers it, `ultracode off` turns it off, and a change Claude refuses leaves the level before it. | Claude Code, Codex, native |
 | `/clear`, `/new` | Starts a new session with an empty context. With Claude Code, what happens to the old session's files is up to **session files on /clear** in [settings](settings.md#sessions). | All |
-| `/resume`, `/continue` | Opens a list of older sessions in this folder, newest first. | Claude Code, Codex, opencode, native |
+| `/resume`, `/continue` | Opens a list of older sessions in this folder, newest first. | Claude Code, Codex, opencode, native, ACP agents that list sessions |
 | `/resume ID` | Continues session `ID`. With Claude Code it loads right away. With other engines the next message continues that session. | All |
 | `/btw QUESTION` | Asks a quick side question. The answer is brief and apart from the chat, on a copy of the session that cannot write, and the main chat keeps going. See [extras.md](extras.md#side-questions-with-btw). | Claude Code, Codex, native, some ACP agents |
 | `/compact`, `/compact WHAT TO KEEP` | Summarizes the conversation to free context. `esc` stops it. See [engines.md](engines.md#context-and-compact). | Claude Code, Codex, native |
@@ -144,7 +144,7 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 | `/mcps` | lists MCP servers and their state |
 | `/stats` | shows token usage and cost |
 
-The menu also lists opencode's own commands and skills. noname reads them in the background when opencode starts, which takes about a second. With opencode 1, any other `/NAME` is passed to opencode as its own command or skill. opencode 2 cannot run a command by name, so noname sends the template of the command as the prompt and asks the model to load a skill. The commands built into opencode 2, such as `/init`, have no template and are not available.
+The menu also lists opencode's own commands and skills. noname reads them in the background when opencode starts, which takes about a second. With opencode 1, any other `/NAME` is passed to opencode as its own command or skill. opencode 2 does not run a command before it answers over ACP, so noname sends the template of the command as the prompt and asks the model to load a skill. Of the commands built into opencode 2, `/compact` is available. The others, such as `/init`, have no template and are not.
 
 **Antigravity** (`agy`): its menu commands (`/model`, `/effort`, `/usage`, `/quota`, `/config`, `/settings`, `/logout`, `/help`, `/mcp`, `/plan`, `/agents`, `/skills`, `/hooks`) need its own TUI, so noname tells you to start with `--model`, `--effort` or `--agent` instead. Any other `/NAME` is passed to Antigravity, which expands its own commands and skills.
 
@@ -185,7 +185,7 @@ noname -c --model sonnet
 noname --add-dir ../other-repo
 ```
 
-With Codex, opencode and Antigravity, noname reads `-c`, `-r` and `-m` or `--model` itself and passes the rest to the CLI. The native engine reads `-m`, `--model`, `-r`, `-c` and `--agent` and ignores the rest.
+With Codex and Antigravity, noname reads `-c`, `-r` and `-m` or `--model` itself and passes the rest to the CLI. For opencode see [engines.md](engines.md#opencode). The native engine reads `-m`, `--model`, `-r`, `-c` and `--agent` and ignores the rest.
 
 A few things noname adds on its own:
 

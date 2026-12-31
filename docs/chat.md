@@ -94,7 +94,7 @@ Before the agent does something that changes your machine, like editing a file o
 | `a` | always allow: allow it and don't ask again for this kind of action |
 | `p` | allow it and save a [rule](#permission-rules) for this project. Only shown when the box names the rule |
 
-`a` lasts for the session. `p` is there with noname's own agent, ACP agents and Codex, and the box shows the exact rule it would write, for example `Bash(cargo test *)`. For a command of `git`, `cargo`, `npm` and a few other tools the rule names the tool and its subcommand, otherwise the exact command. Claude Code has its own wording for this, so its box has no `p`.
+`a` lasts for the session. `p` is there with noname's own agent, opencode, ACP agents and Codex, and the box shows the exact rule it would write, for example `Bash(cargo test *)`. For a command of `git`, `cargo`, `npm` and a few other tools the rule names the tool and its subcommand, otherwise the exact command. Claude Code has its own wording for this, so its box has no `p`.
 
 On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text, and it says when a command is to run outside Claude Code's sandbox. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
 
@@ -168,7 +168,7 @@ Rules decide without asking you, or make sure you are asked. `/permissions` show
 
 **With Claude Code** the window shows Claude Code's rules, and Claude Code applies them. A rule is for **this project, only you** unless you choose another place with `tab`: **all projects**, or **this project, shared**, which others get too when the project is in git. noname writes the rules into Claude Code's own settings files and leaves everything else in them as it is. A rule from your organization is shown but cannot be changed.
 
-**With every other engine** the window shows noname's own rules. They work with [noname's own agent](engines.md#apis-nonames-own-agent), with [ACP agents](engines.md#acp-agents) and with [Codex](engines.md#codex), where they reach only what Codex asks about. opencode and Antigravity do not ask noname before they act, so the rules do not apply to them.
+**With every other engine** the window shows noname's own rules. They work with [noname's own agent](engines.md#apis-nonames-own-agent), with [opencode](engines.md#opencode), with [ACP agents](engines.md#acp-agents) and with [Codex](engines.md#codex), where they reach only what Codex asks about. Antigravity does not ask noname before it acts, so the rules do not apply to it.
 
 #### noname's own rules
 

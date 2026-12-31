@@ -33,7 +33,7 @@ When you pick another engine, the chat stays on screen and goes along with your 
 
 Wait until the current answer is done before you switch. noname tells you to wait if a turn is still running.
 
-When you pick another model on the same engine, only the model changes. This works on Claude, on Codex, on the API tabs and on opencode. Antigravity and ACP agents show one row, "default", which uses the model from the engine's own settings. The Codex tab starts with "default" too, followed by the models Codex lists.
+When you pick another model on the same engine, only the model changes. This works on Claude, on Codex, on the API tabs, on opencode and on ACP agents that offer models. Antigravity shows one row, "default", which uses the model from the engine's own settings. The Codex tab starts with "default" too, followed by the models Codex lists. An ACP agent's tab has that row too, and below it the models the agent offered since noname started, so it lists more once the agent has answered a message.
 
 ### Default engine
 
@@ -56,7 +56,7 @@ The tabs come in this order: the CLIs, then the APIs by name, then the ACP agent
 | ACP agents | `copilot`, `gemini`, `qwen`, `goose`, `cline`, `junie`, `auggie`, `devin`, `vibe`, `opencode` |
 | APIs | `ollama`, `lmstudio`, `openrouter`, `openai`, `anthropic`, `gemini`, `groq`, `deepseek`, `mistral` |
 
-Some names are two engines at once. opencode is a CLI and an ACP agent, and gemini is an API and an ACP agent. Then the second one gets its own tab with " acp" added, like **opencode acp** or **gemini acp**.
+Some names are two engines at once. opencode is a CLI and an ACP agent, and gemini is an API and an ACP agent. Then the second one gets its own tab with " acp" added, like **opencode acp** or **gemini acp**. The **opencode acp** tab runs the same engine as **opencode**.
 
 The APIs read their key from these environment variables:
 
@@ -82,7 +82,7 @@ Every engine shows its answers, tool calls and diffs in the same chat, and every
 |---|---|---|---|---|
 | Claude Code | one long running `claude` | yes | code and conversation | yes |
 | Codex | `codex app-server`, kept running | yes | code and conversation | context, 5-hour and weekly limits |
-| opencode | `opencode run` per message | no | code and conversation | no |
+| opencode | `opencode acp`, kept running | yes | code and conversation | no |
 | Antigravity | `agy -p` per message | no | code and conversation, as a new session | no |
 | ACP agents | the agent, kept running | yes | code and conversation, as a new session | no |
 | APIs | noname's own agent | yes | code and conversation | context |
@@ -91,7 +91,7 @@ Only Claude reports what an answer cost. Claude, Codex and the APIs report how f
 
 Rewind brings back files on every engine. Claude Code does that itself, for the others noname keeps [file snapshots](chat.md#file-snapshots). The sections below say how each engine takes the conversation back. `/diff` also works everywhere.
 
-opencode and Antigravity run once per message with no one to answer, so they cannot ask you, and noname's [permission rules](chat.md#permission-rules) do not apply to them. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
+Antigravity runs once per message with no one to answer, so it cannot ask you, and noname's [permission rules](chat.md#permission-rules) do not apply to it. The same goes for opencode when `opencode acp` does not start. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
 
 The slash commands each engine adds are listed in [commands.md](commands.md#commands-from-other-engines).
 
@@ -173,11 +173,20 @@ When your `codex` has no `app-server`, or it does not start, noname runs `codex 
 
 ### opencode
 
-noname runs `opencode run --format json` for every message and continues the session with `-s ID`.
+noname starts `opencode acp` once and talks to it over ACP for the whole session, so opencode can ask before it acts. You answer in the chat with `y`, `n`, `a` or `p`, and noname's [permission rules](chat.md#permission-rules) and modes answer for you the same way as for [ACP agents](#acp-agents). In plan mode noname also switches opencode to its `plan` agent.
 
-`opencode run` cannot ask. Without `--auto` it rejects every permission request, and the tool call shows "not allowed here, use auto or bypass mode".
+opencode allows most things on its own. So that there is something to answer, noname starts it with inline config in `OPENCODE_CONFIG_CONTENT` that makes edits, commands and access outside the project ask. It only turns an allow for everything into a question: what your own config denies stays denied, an allow for one command or folder stays, and none of your files change. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone, and opencode asks only where your config says so.
 
-| Mode | opencode runs with |
+- **Models:** the tab lists what `opencode models` prints. Picking one switches, and so does `/models PROVIDER/MODEL`.
+- **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
+- **Rewind:** noname restores the files from its snapshot, and forks the session through `opencode api`, before the oldest dropped message.
+- **Commands:** `/models`, `/sessions`, `/agents`, `/mcps`, `/stats`, plus opencode's own commands and skills.
+- **Arguments:** noname reads `-c`, `-r` or `-s`, `-m`, `--agent` and `--variant`. `opencode acp` takes no others, so the chat names the ones it left out.
+- **Questions:** opencode's question tool does not work. opencode is told that the question could not be shown.
+
+If `opencode acp` does not start, noname says so once and goes on with one `opencode run --format json` per message, continuing the session with `-s ID`. `opencode run` cannot ask. Without `--auto` it rejects every permission request, and the tool call shows "not allowed here, use auto or bypass mode".
+
+| Mode | `opencode run` runs with |
 |---|---|
 | default | nothing extra, so actions that need permission are refused |
 | accept edits | `--auto --standalone`, with commands denied through `OPENCODE_CONFIG_CONTENT` |
@@ -185,11 +194,6 @@ noname runs `opencode run --format json` for every message and continues the ses
 | plan | `--agent plan` |
 
 In accept edits, `--auto` approves edits and noname adds `{"permission":{"bash":"deny"}}` as inline config, so commands are refused. `--standalone` gives the run its own opencode server, because the shared background server does not read inline config. If you set `OPENCODE_CONFIG_CONTENT` yourself, noname leaves it alone and commands are then not refused.
-
-- **Models:** the tab lists what `opencode models` prints. Picking one switches, and so does `/models PROVIDER/MODEL`.
-- **Resume:** `noname -r opencode:ID`, or `/resume` to pick from the opencode sessions of this folder. `/sessions` lists the ids.
-- **Rewind:** noname restores the files from its snapshot, and forks the session through `opencode api`, before the oldest dropped message.
-- **Commands:** `/models`, `/sessions`, `/agents`, `/mcps`, `/stats`, plus opencode's own commands and skills.
 
 ### Antigravity
 
@@ -235,10 +239,10 @@ What the rules can do depends on what the agent tells:
 - The protocol has no place for a reason, so the agent only learns that the request was rejected. The call in the chat says which rule it was.
 - The **Folders** of the rules count as part of the project for noname's answers. The agent itself is not told about them.
 
-- **Models:** the agent's own setting. noname shows the model once the agent names it.
+- **Models:** the agent's own setting. When the agent offers models, its `/model` tab lists them and `/model NAME` switches. noname shows the model once the agent names it.
 - **Images:** an agent that takes none gets the message without them, and the chat says so.
 - **MCP servers:** noname passes its [MCP servers](#mcp-servers) on to the agent, also when `/branch` copies the session. `/status` says which are passed on.
-- **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
+- **Resume:** `noname -r acp:NAME:ID`, for example `noname -r acp:gemini:abc123`, or `/resume` when the agent can list its sessions, which shows those of this folder. This only works when the agent can load sessions. Otherwise noname says so and starts a new session.
 - **Rewind:** noname restores the files from its snapshot. ACP cannot cut a session, so noname starts a new one and sends the chat you kept along with your next message.
 - **Commands:** the menu lists the commands the agent offers, and noname sends them to it.
 - **Name and branch:** `/rename` and `/branch` work when the agent can name or fork its sessions. A title the agent gives its session shows as well.
