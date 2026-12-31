@@ -286,3 +286,36 @@ fn the_rules_of_the_project_need_no_question() {
     let got = prompt::rules(|f, _| panic!("asked about {f}"));
     assert_eq!(got.map(|r| r.0), Some("AGENTS.md"));
 }
+
+#[test]
+fn permission_rules_decide_about_a_rules_file_that_leads_out() {
+    let linked = if cfg!(windows) {
+        "C:/elsewhere/AGENTS.md"
+    } else {
+        "/elsewhere/AGENTS.md"
+    };
+    let link = Peek::Outside(PathBuf::from(linked));
+    for (lists, may, lines) in [
+        (json!({"deny": ["Read"]}), false, 1),
+        (json!({"allow": ["Read"]}), true, 0),
+    ] {
+        let d = crate::scratch::Scratch::new("linked-rules");
+        let text = json!({ "permissions": lists }).to_string();
+        std::fs::write(d.join("permissions.json"), text).expect("written");
+        let mut n = engine();
+        n.cfg = d.path().to_path_buf();
+        let (tx, rx) = channel();
+        let (atx, arx) = channel();
+        let t = n.turn(Ctl::new(vec![], atx, 0), tx, arx, "");
+        assert_eq!(t.may_read_rules("AGENTS.md", &link), may, "{lists}");
+        assert_eq!(t.may_read_rules("AGENTS.md", &link), may, "{lists}");
+        let said: Vec<Ev> = rx.try_iter().collect();
+        assert!(
+            !said
+                .iter()
+                .any(|e| matches!(e, Ev::Ask(_) | Ev::AskRule(..))),
+            "{lists}"
+        );
+        assert_eq!(said.len(), lines, "{lists}");
+    }
+}
