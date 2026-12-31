@@ -22,6 +22,7 @@ mod proj;
 mod rules;
 #[cfg(test)]
 pub(crate) mod scratch;
+mod session;
 mod snap;
 pub mod sweep;
 pub mod sys;
@@ -736,6 +737,10 @@ pub struct App {
     pub mode: usize,
     /// Context window used in percent (negative when not known yet).
     pub ctx: f32,
+    /// Tokens the context holds where an engine reports them, shown when its window is not known.
+    pub ctx_tok: u64,
+    /// Tokens the session used since noname took it up.
+    pub(crate) stok: u64,
     /// Five-hour usage limit used in percent (negative when not known yet).
     pub h5: f32,
     /// Seven-day (week) usage limit used in percent (negative when not known yet).
@@ -1178,6 +1183,8 @@ impl App {
             eff: 2,
             mode: 0,
             ctx: 34.0,
+            ctx_tok: 0,
+            stok: 0,
             h5: 12.0,
             d7: 4.0,
             cwd: "~/projects/rusttok".into(),
@@ -3054,7 +3061,11 @@ impl App {
             }
             1 => {
                 self.pk = None;
-                self.seteffort(&key);
+                if self.is_engine() {
+                    self.eeffort(&key);
+                } else {
+                    self.seteffort(&key);
+                }
             }
             2 => self.mcppick(&key, alt),
             6 => {
@@ -3104,7 +3115,10 @@ impl App {
 
     /// Opens the effort picker.
     pub fn effortpicker(&mut self) {
-        let lv = self.effort_levels();
+        let lv = match &self.en {
+            Some(e) if self.is_engine() => e.effort_levels(),
+            _ => self.effort_levels(),
+        };
         let sel = lv.iter().position(|x| *x == self.effs).unwrap_or(0);
         let items = lv
             .iter()
@@ -4260,7 +4274,7 @@ impl App {
                 let dbl = self.t.saturating_sub(self.le) < 18;
                 self.le = self.t;
                 if self.btw.is_some() {
-                    self.btw = None
+                    self.close_btw()
                 } else if !self.iq.is_empty() {
                     // a drive that hangs must not hold back the message
                     self.iq.clear();

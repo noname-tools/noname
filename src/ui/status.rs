@@ -31,10 +31,19 @@ impl V1 {
             ("5h ", CY(), a.h5),
             ("week ", CY(), a.d7),
         ];
+        // without a known window the context has no bar, only its tokens
+        let counted = a.ctx < 0.0 && a.ctx_tok > 0;
         segs.into_iter()
             .enumerate()
-            .filter(|(j, (_, _, tg))| vis[*j] && !(oc && *tg < 0.0))
+            .filter(|(j, (_, _, tg))| vis[*j] && (!(oc && *tg < 0.0) || (*j == 0 && counted)))
             .map(|(j, (label, c, tg))| {
+                if j == 0 && counted {
+                    return vec![
+                        Span::styled(label, st(FA())),
+                        Span::styled(free::short(a.ctx_tok), st(FG())),
+                        Span::styled(" tok", st(FA())),
+                    ];
+                }
                 let (on, off) = bar(self.db[j], bw, "▰", "▱");
                 let pct = if tg < 0.0 {
                     " –".to_string()

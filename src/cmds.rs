@@ -8,7 +8,7 @@
 //! other than Claude (which has its own), or the engine's. An engine's command of the same name
 //! wins over a row that yields to the engine.
 
-use crate::engine::claude;
+use crate::engine::{Can, claude};
 use crate::*;
 
 #[derive(Clone, Copy)]
@@ -55,6 +55,17 @@ impl Cmd {
 
     const fn claude(name: &'static str, about: &'static str) -> Cmd {
         Cmd::new(name, about, Has::Where(App::claude), Run::Engine)
+    }
+
+    /// A row for the engines other than Claude, where `Has` leaves Claude out: Claude has its own
+    /// row or command of this name.
+    const fn others(
+        name: &'static str,
+        about: &'static str,
+        has: fn(&App) -> bool,
+        run: fn(&mut App, &str),
+    ) -> Cmd {
+        Cmd::new(name, about, Has::Where(has), Run::NonameBesidesClaude(run))
     }
 
     const fn alias(mut self, aliases: &'static [&'static str]) -> Cmd {
@@ -119,6 +130,31 @@ const TABLE: &[Cmd] = &[
     Cmd::claude("config", CONFIG).yielding_to_engine(),
     Cmd::claude("usage", USAGE).yielding_to_engine(),
     Cmd::claude("stats", STATS).yielding_to_engine(),
+    Cmd::others(
+        "compact",
+        "summarize the conversation to free context  ·  /compact WHAT TO KEEP",
+        |a| a.can(Can::Compact),
+        App::ecompact,
+    )
+    .yielding_to_engine(),
+    Cmd::others(
+        "context",
+        "what fills the context",
+        |a| a.can(Can::Context),
+        |a, _| a.econtext(),
+    )
+    .yielding_to_engine(),
+    Cmd::others(
+        "btw",
+        "side question, main chat keeps going",
+        |a| a.can(Can::Btw),
+        App::ebtw,
+    )
+    .yielding_to_engine(),
+    Cmd::others("help", "keys and commands", App::is_engine, |a, _| {
+        a.ehelp()
+    })
+    .yielding_to_engine(),
     Cmd::new(
         "permissions",
         "",
@@ -139,7 +175,13 @@ const TABLE: &[Cmd] = &[
     )
     .yielding_to_engine()
     .now(|a| format!("let {} work in another folder too", a.agent_word())),
-    Cmd::claude("branch", "go on in a copy of this session").yielding_to_engine(),
+    Cmd::new(
+        "branch",
+        "go on in a copy of this session",
+        Has::Where(|a| a.claude() || a.can(Can::Branch)),
+        Run::NonameBesidesClaude(App::ebranch),
+    )
+    .yielding_to_engine(),
     Cmd::claude("hooks", "the hooks in your settings files").yielding_to_engine(),
     Cmd::claude("keybindings", "edit the keys of Claude Code's own screen").yielding_to_engine(),
     Cmd::claude("logout", "sign out from your Anthropic account").yielding_to_engine(),
@@ -237,7 +279,12 @@ const TABLE: &[Cmd] = &[
             }
         }),
     ),
-    Cmd::claude("effort", "pick the effort level"),
+    Cmd::new(
+        "effort",
+        "pick the effort level",
+        Has::Where(|a| a.claude() || a.can(Can::Effort)),
+        Run::NonameBesidesClaude(App::eeffort),
+    ),
     Cmd::new(
         "tasks",
         "background shells, monitors, agents and workflows",
@@ -258,7 +305,12 @@ const TABLE: &[Cmd] = &[
         Run::NonameBesidesClaude(|a, _| a.diffopen()),
     )
     .yielding_to_engine(),
-    Cmd::claude("rename", "name this session"),
+    Cmd::new(
+        "rename",
+        "name this session",
+        Has::Where(|a| a.claude() || a.can(Can::Rename)),
+        Run::NonameBesidesClaude(App::erename),
+    ),
     Cmd::claude(
         "remote-control",
         "continue this session from claude.ai or the app  ·  /rc",
@@ -334,6 +386,11 @@ impl App {
             Run::NonameWithoutArg(_) | Run::NonameBesidesClaude(_) | Run::Engine => return false,
         }
         true
+    }
+
+    /// Whether the engine can do `c`, for the commands Claude has its own of.
+    fn can(&self, c: Can) -> bool {
+        self.is_engine() && self.en.as_ref().is_some_and(|e| e.can(c))
     }
 
     /// Says that neither noname nor the engine has `/c` here.
