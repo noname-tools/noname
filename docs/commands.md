@@ -43,8 +43,8 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/remote-control`, `/rc` | Turns remote control on or off, so you can continue this session from claude.ai or the Claude app. `/rc on` and `/rc off` set it, no argument toggles it. | Claude Code |
 | `/profile` | Opens a picker for the Claude config folder: the default `~/.claude` or any `~/.claude-NAME`. Only before the first message. | Claude Code |
 | `/profile NAME` | Switches to `~/.claude-NAME` for this run and creates it if needed. `/profile default` goes back to `~/.claude`. Names use letters, digits, `-` and `_`. Only before the first message. | Claude Code |
-| `/permissions`, `/allowed-tools` | Opens a window with Claude Code's rules: what it may do without asking, what it always asks, what it never does, and which other folders it may work in. See [chat.md](chat.md#permission-rules). | Claude Code |
-| `/add-dir PATH` | Lets Claude work in another folder too. Opens the same window with the folder filled in. | Claude Code |
+| `/permissions`, `/allowed-tools` | Opens a window with the permission rules: what may be done without asking, what always asks, what is never done, and which other folders may be worked in. With Claude Code these are its rules, otherwise noname's own. See [chat.md](chat.md#permission-rules). | All |
+| `/add-dir PATH` | Lets the agent work in another folder too. Opens the same window with the folder filled in. | All |
 | `/memory` | Lists the memory files (`CLAUDE.md`, `CLAUDE.local.md`, rules and what Claude noted itself). `enter` opens one in the [code editor](editor.md) and makes it if it is not there yet. | Claude Code |
 | `/skills` | Lists your skills and commands. `enter` puts one into the input. | Claude Code |
 | `/hooks` | Lists the hooks in your settings files. `enter` opens the file. | Claude Code |
@@ -146,7 +146,7 @@ Every engine has `/clear`, `/new`, `/resume ID`, `/quit` and `/exit`, plus the c
 
 The menu also lists opencode's own commands and skills. noname reads them in the background when opencode starts, which takes about a second. With opencode 1, any other `/NAME` is passed to opencode as its own command or skill. opencode 2 cannot run a command by name, so noname sends the template of the command as the prompt and asks the model to load a skill. The commands built into opencode 2, such as `/init`, have no template and are not available.
 
-**Antigravity** (`agy`): its menu commands (`/model`, `/effort`, `/usage`, `/quota`, `/config`, `/settings`, `/logout`, `/help`, `/mcp`, `/permissions`, `/plan`, `/agents`, `/skills`, `/hooks`) need its own TUI, so noname tells you to start with `--model`, `--effort` or `--agent` instead. Any other `/NAME` is passed to Antigravity, which expands its own commands and skills.
+**Antigravity** (`agy`): its menu commands (`/model`, `/effort`, `/usage`, `/quota`, `/config`, `/settings`, `/logout`, `/help`, `/mcp`, `/plan`, `/agents`, `/skills`, `/hooks`) need its own TUI, so noname tells you to start with `--model`, `--effort` or `--agent` instead. Any other `/NAME` is passed to Antigravity, which expands its own commands and skills.
 
 **ACP agents**: the menu lists the commands the agent advertises, and noname sends them to the agent.
 

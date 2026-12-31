@@ -92,6 +92,9 @@ Before the agent does something that changes your machine, like editing a file o
 | `y` or `enter` | allow this once |
 | `n` | deny |
 | `a` | always allow: allow it and don't ask again for this kind of action |
+| `p` | allow it and save a [rule](#permission-rules) for this project. Only shown when the box names the rule |
+
+`a` lasts for the session. `p` is there with noname's own agent and ACP agents, and the box shows the exact rule it would write, for example `Bash(cargo test *)`. For a command of `git`, `cargo`, `npm` and a few other tools the rule names the tool and its subcommand, otherwise the exact command. Claude Code has its own wording for this, so its box has no `p`.
 
 On Claude Code the lines under the keys say what `a` allows from then on, and for how long. The box always holds the whole text, and it says when a command is to run outside Claude Code's sandbox. When it is taller than the window, a line above or below the chat says how many of its lines are out of view. Scroll to read them before you answer.
 
@@ -113,7 +116,7 @@ The permission mode decides how often you are asked. `shift+tab` switches to the
 | auto | Claude Code decides for itself which actions are safe and asks you much less. |
 | bypass | Nothing is asked. The agent can do anything your user account can do. Use it only in a place where mistakes don't matter, like a throwaway container. |
 
-noname's own agent also asks before it reads outside the project or reads a `.env` file, except in auto and bypass, see [engines.md](engines.md#apis-nonames-own-agent). It asks before every call of an [MCP](engines.md#mcp-servers) tool in default and accept edits, and refuses it in plan mode. Before it starts a server from a project's `.mcp.json` for the first time, noname asks in every mode, also for ACP agents.
+noname's own agent also asks before it reads outside the project or reads a `.env` file, except in auto and bypass, see [engines.md](engines.md#apis-nonames-own-agent). It asks before every call of an [MCP](engines.md#mcp-servers) tool in default and accept edits, unless a [rule](#permission-rules) decides, and refuses it in plan mode. Before it starts a server from a project's `.mcp.json` for the first time, noname asks in every mode, also for ACP agents. [Permission rules](#permission-rules) decide before the mode does.
 
 When Claude Code switches the mode itself, for example to plan before a bigger task, noname shows that mode too.
 
@@ -143,14 +146,14 @@ The command understands a few other names:
 
 ### Permission rules
 
-With Claude Code, `/permissions` shows the rules that decide without asking you. You can change them at any time, also while Claude works: it follows the new rule from its next step on.
+Rules decide without asking you, or make sure you are asked. `/permissions` shows them. You can change them at any time, also while the agent works: the new rule counts from its next step on.
 
 | List | |
 |---|---|
-| Allow | Claude does this without asking |
-| Ask | Claude always asks first, even when Allow has it too |
-| Deny | Claude never does this, whatever the other lists say |
-| Folders | other folders Claude may work in |
+| Allow | it is done without asking |
+| Ask | you are asked first, even when Allow has it too |
+| Deny | it is never done, whatever the other lists say |
+| Folders | other folders the agent may work in |
 
 | Key | |
 |---|---|
@@ -161,9 +164,40 @@ With Claude Code, `/permissions` shows the rules that decide without asking you.
 | `d` twice | delete the selected rule (also `delete` or `backspace` twice) |
 | `esc` | close |
 
-A rule is for **this project, only you** unless you choose another place with `tab`: **all projects**, or **this project, shared**, which others get too when the project is in git. noname writes the rules into Claude Code's own settings files and leaves everything else in them as it is. A rule from your organization is shown but cannot be changed.
-
 `/add-dir PATH` opens the same window with a folder filled in.
+
+**With Claude Code** the window shows Claude Code's rules, and Claude Code applies them. A rule is for **this project, only you** unless you choose another place with `tab`: **all projects**, or **this project, shared**, which others get too when the project is in git. noname writes the rules into Claude Code's own settings files and leaves everything else in them as it is. A rule from your organization is shown but cannot be changed.
+
+**With every other engine** the window shows noname's own rules. They work with [noname's own agent](engines.md#apis-nonames-own-agent) and with [ACP agents](engines.md#acp-agents). Codex, opencode and Antigravity do not ask noname before they act, so the rules do not apply to them.
+
+#### noname's own rules
+
+A rule is for **this project** or, with `tab`, for **all projects**. Both are [files in noname's config folder](config.md#permission-rules). noname reads no rules from a file inside the project, so a repository you cloned cannot allow itself anything. All worktrees of a repository share the rules of its main checkout.
+
+Rules are written as in [Claude Code](https://code.claude.com/docs/en/permissions):
+
+| Rule | Names |
+|---|---|
+| `Bash` | every command |
+| `Bash(git push *)` | commands that start with `git push` |
+| `Read(~/.ssh/**)` | reading and searching anything in `~/.ssh` |
+| `Edit(src/**)` | changing files in `src` |
+| `WebFetch(domain:example.com)` | fetching pages from that host |
+| `mcp__server`, `mcp__server__tool` | the tools of an MCP server, or one of them |
+
+In a path, `//` starts at the root of the file system, `~/` in your home folder, `./` or nothing in the working folder, and `/` at the top of the project, or in the rules for all projects in noname's config folder. A file name alone, such as `*.pem`, counts at any depth. `!` exceptions are not supported.
+
+**Which rule wins.** Deny goes before ask, ask before allow, and only when no rule names an action does the permission mode decide. Deny and ask rules count in every mode, also auto and bypass. In plan mode an allow rule never lets anything be written or run.
+
+**Commands.** A line with several commands (`&&`, `||`, `;`, `|`, `&`, new lines, `(…)`, `$(…)`, backticks) is allowed only when every part is, and one denied part denies all of it. No allow rule matches a line noname cannot take apart for certain, such as one with `<<`, or one longer than 10,000 characters. Allow rules look past `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin`, `noglob`, a bare `xargs` and a few harmless variables such as `RUST_LOG=debug`; deny and ask rules look past much more. A file a command writes to with `>` needs an `Edit` rule of its own, unless accept edits covers it. A `git` command after `cd` asks.
+
+**Files.** A path is compared by where it really leads, so links and `..` do not get around a rule. An allow rule has to match both the path as written and the real one; a deny or ask rule needs only one of them. `Read` and `Edit` rules also count for commands that name the file, such as `cat`, `cp`, `rm` or `>`. They cannot see what another program opens by itself: `Read(~/.ssh/**)` does not stop a script that reads those files.
+
+**What still asks.** A `Read` rule can allow reading outside the project. `.env` files (`.env` and `.env.*`, but not `.env.example`, `.env.sample` and `.env.template`) need an allow rule whose last part names `.env`, such as `Read(.env)`, `Edit(~/x/.env)` or `Read(**/.env.local)`. `Read`, `Read(**)` or a folder rule such as `Read(~/x/**)` do not allow them, and `p` on a `.env` file offers exactly that file. The **Folders** count as part of the project for reading and editing, but not for `.env` files. `.git` and noname's config folder always ask before an edit, unless an `Edit` rule names them, such as `Edit(.git/**)`. On Windows, commands are read the way `cmd` reads them, and a deny or ask rule that starts with `//` and names no drive counts on every drive.
+
+**When a rule refuses**, the line of the call says so, for example `denied by your rule Bash(rm *)`.
+
+**A broken rules file** never allows anything. The chat names the file and the line, no allow rule or folder counts until you repair it, and accept edits, auto and bypass ask like default. The deny and ask rules that can still be read keep counting.
 
 ## Questions from the agent
 

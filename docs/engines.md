@@ -91,7 +91,7 @@ Only Claude reports context and what an answer cost. Codex reports the 5-hour an
 
 Rewind brings back files on every engine. Claude Code does that itself, for the others noname keeps [file snapshots](chat.md#file-snapshots). The sections below say how each engine takes the conversation back. `/diff` also works everywhere.
 
-opencode and Antigravity run once per message with no one to answer, so they cannot ask you. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
+opencode and Antigravity run once per message with no one to answer, so they cannot ask you, and noname's [permission rules](chat.md#permission-rules) do not apply to them. noname maps the permission mode to their own flags instead, as the sections below show. In default mode they either work inside their sandbox or get refused, so to let them do more, use another mode or allow things in the engine's own config.
 
 The slash commands each engine adds are listed in [commands.md](commands.md#commands-from-other-engines).
 
@@ -99,7 +99,7 @@ The slash commands each engine adds are listed in [commands.md](commands.md#comm
 
 noname starts `claude` once and keeps talking to it for the whole session. Everything Claude Code offers works: your settings, hooks, MCP servers, skills and slash commands.
 
-- **Permissions:** the modes are Claude Code's own. When Claude asks, the box shows up in the chat and you answer with `y`, `n` or `a`.
+- **Permissions:** the modes and [rules](chat.md#permission-rules) are Claude Code's own. When Claude asks, the box shows up in the chat and you answer with `y`, `n` or `a`.
 - **Models:** the tab lists the models Claude reports, or a built-in list until it has.
 - **Resume:** `noname -r ID`, with no engine in front.
 - **Rewind:** all three options work, including undoing file changes, also in Code Mode. noname goes on in a copy of the session that ends before the message, so the full one stays in `/resume`. If the files cannot be restored, the conversation stays as it is too. Messages Claude took in together go together.
@@ -182,13 +182,13 @@ When agy refuses a tool, noname shows the reason as a line in the chat.
 - **Images:** pasted images go in as file paths the agent can open.
 - **Resume:** `noname -r agy:ID`.
 - **Rewind:** noname restores the files from its snapshot. agy can only rewind its conversation in its own TUI, so noname starts a new session and sends the chat you kept along with your next message.
-- **Commands:** agy's menu commands, like `/model` or `/permissions`, need its own TUI. Any other `/NAME` goes to agy, which runs its own commands and skills.
+- **Commands:** agy's menu commands, like `/model` or `/config`, need its own TUI. Any other `/NAME` goes to agy, which runs its own commands and skills.
 
 ### ACP agents
 
 noname starts the agent once and talks to it over ACP for the whole session. It gives the agent no file system or terminal of its own, so the agent uses its own tools.
 
-ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`. Some modes answer for you:
+ACP agents ask before they act, and you answer in the chat with `y`, `n`, `a` or `p`. noname's [permission rules](chat.md#permission-rules) come first, then some modes answer for you:
 
 | Mode | What noname answers |
 |---|---|
@@ -198,6 +198,14 @@ ACP agents ask before they act, and you answer in the chat with `y`, `n` or `a`.
 | auto, bypass | everything is allowed |
 
 A mode you switch to during a turn counts from the next question on.
+
+What the rules can do depends on what the agent tells:
+
+- They only see what the agent asks about. What it does without asking, no rule stops.
+- An allow rule counts only when the request leaves no doubt: one command, the files of an edit, the paths of a read or search, the address of a fetch, or the name of an MCP tool, with nothing else that could change what happens. Otherwise you are asked. noname answers such a request with "allow once" only.
+- Deny and ask rules look at everything the request names.
+- The protocol has no place for a reason, so the agent only learns that the request was rejected. The call in the chat says which rule it was.
+- The **Folders** of the rules count as part of the project for noname's answers. The agent itself is not told about them.
 
 - **Models:** the agent's own setting. noname shows the model once the agent names it.
 - **Images:** an agent that takes none gets the message without them, and the chat says so.
@@ -227,7 +235,7 @@ One turn ends after 200 steps of the agent; send `continue` to go on.
 
 When an answer reaches a length limit in the middle of a tool call, that call does not run. The chat says so, and the model is asked to split it into smaller steps. Complete calls before it still run. After three steps in a row with such a call, the turn ends.
 
-Reading in the project is free. Reading outside it and reading a `.env` file ask first. The permission mode decides:
+Reading in the project is free. Reading outside it and reading a `.env` file ask first. noname's [permission rules](chat.md#permission-rules) come first, and where no rule names an action the permission mode decides:
 
 | Mode | Reads outside the project and of `.env` files | Edits (`write`, `edit`) | Commands (`bash`) |
 |---|---|---|---|
@@ -241,12 +249,14 @@ For edits, elsewhere means outside the working folder, in a `.git` folder and in
 For reads:
 
 - **Outside the project** means outside the working folder once links and `..` are followed. A link in the project that leads out of it asks, and the question and the line in the chat show the full path of where it leads.
-- **`.env` files** are `.env` and `.env.*`, except `.env.example`, `.env.sample` and `.env.template`. They ask inside the project too. `grep` over a folder skips them, so their lines only show up when the call names the file itself. It does not follow links it finds in the folder.
+- **`.env` files** are `.env` and `.env.*`, except `.env.example`, `.env.sample` and `.env.template`. They ask inside the project too, and only an allow [rule](chat.md#permission-rules) that names `.env` takes that question away. `grep` over a folder skips them, so their lines only show up when the call names the file itself. It does not follow links it finds in the folder.
 - **Skills** of an [environment](extras.md#environments) and the other files in its folder are read without asking, except its `.env` files.
 
-This covers the `read` and `grep` tools. `glob` only lists files in the project. A shell command can read any file, and it asks as a command.
+This covers the `read` and `grep` tools. `glob` only lists files in the project. A shell command can read any file, and it asks as a command unless a rule allows it.
 
-`a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. For a read outside the project, it allows reading that folder and everything below it, or only that file when it lies directly in your home folder or above it; for a `.env` file, reading only that file. `/clear` and `/resume` end the session.
+The **Folders** of the rules count as part of the project, and the agent is told about them. A file a `Read` deny rule names is left out of what `grep` and `glob` find. A denied call tells the model which rule did it.
+
+`a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. For a read outside the project, it allows reading that folder and everything below it, or only that file when it lies directly in your home folder or above it; for a `.env` file, reading only that file. `/clear` and `/resume` end the session. An ask rule still asks after `a`. `p` saves a rule instead, which also counts in later sessions.
 
 - **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`.
 - **Skills:** skills from an environment come along, see [extras.md](extras.md#environments).
@@ -255,7 +265,7 @@ This covers the `read` and `grep` tools. `glob` only lists files in the project.
 - **Sessions:** saved as files in `~/.local/share/noname/sessions` (`%LOCALAPPDATA%\noname\sessions` on Windows). `noname -c` continues the latest one started in the same folder.
 - **Resume:** `noname -r native:ID`.
 - **Rewind:** restores the files from noname's snapshot and cuts the conversation back. A resumed session keeps its snapshots for 7 days.
-- **Commands:** `/model`, `/models`, `/providers`, `/skills`, `/agent`, `/agents`.
+- **Commands:** `/model`, `/models`, `/providers`, `/skills`, `/agent`, `/agents`, `/permissions`, `/add-dir`.
 
 ## MCP servers
 
@@ -274,7 +284,7 @@ noname uses the tools of a server, nothing else. Resources, prompts, sampling, e
 - The model sees a tool as `mcp__SERVER__TOOL`, shortened or changed where an API would not take the name. It is offered at most 100 of them; `/mcp` says how many of a server were left out.
 - Long results are cut like other tool output. Images go to Anthropic's API; on OpenAI-style APIs the model is told that there was an image.
 
-Every call of a tool is decided by the permission mode. What a server says about a tool, for example that it only reads, does not count.
+Every call of a tool is decided by the [permission rules](chat.md#permission-rules) and, where no rule names it, by the permission mode. What a server says about a tool, for example that it only reads, does not count.
 
 | Mode | A call of an MCP tool |
 |---|---|

@@ -80,6 +80,30 @@ A server from `.mcp.json` never starts on its own. The first time, noname shows 
 
 noname never shows or logs env and header values. In the stderr lines of a server, and in the results its tools give noname's own agent, they are replaced by `***`.
 
+### Permission rules
+
+noname's own [permission rules](chat.md#permission-rules), used with every engine but Claude Code, are two files:
+
+| File | Rules for |
+|---|---|
+| `permissions.json` | all projects |
+| `permissions/<name>-<hash>.json` | one project, named after its folder. `<hash>` stands for the real path of the project, of the main checkout for a worktree |
+
+`/permissions` and `p` in a permission box write them, and you can edit them by hand. They have the shape of the rules in Claude Code's settings:
+
+```json
+{
+  "permissions": {
+    "allow": ["Bash(cargo test *)", "Edit(src/**)"],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(~/.ssh/**)"],
+    "additionalDirectories": ["~/notes"]
+  }
+}
+```
+
+A project keeps its rules as long as it stays at the same path.
+
 ### Other files noname keeps
 
 noname writes these itself. You rarely need to touch them.
@@ -104,6 +128,7 @@ noname writes these itself. You rarely need to touch them.
 | `engines/` | engines you add or change, one file each, named after the engine |
 | `providers/` | the older place for API engines; still read, but `engines/` wins for the same name |
 | `agents/` | agent profiles for noname's own agent, one `<name>.md` file each |
+| `permissions/` | noname's own permission rules, one file per project, see [Permission rules](#permission-rules) |
 | `envs/` | environments, one folder each |
 | `cleared-sessions/` | where `/clear` moves old Claude sessions, unless `clear-folder` names another folder. One folder per session, named `<date>_<session id>`. See [sessions.md](sessions.md#starting-fresh-with-clear). |
 

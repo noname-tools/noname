@@ -71,6 +71,7 @@ These keys answer a permission box. They only work while the input is empty, and
 | `y` or `enter` | allow this once |
 | `n` | deny |
 | `a` | always allow: allow it and do not ask again for this kind of action |
+| `p` | allow it and save the rule the box names for this project (noname's own agent and ACP agents, see [chat.md](chat.md#permission-rules)) |
 | `shift+tab` | switch to the next permission mode: default, accept edits, plan, auto (bypass only when the session started in it) |
 
 More in [chat.md](chat.md#permissions).
