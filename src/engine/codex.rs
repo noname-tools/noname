@@ -203,11 +203,11 @@ impl Rpc {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        crate::engine::claude::guard_pub(&mut cmd);
+        crate::proc::guard(&mut cmd);
         let mut ch = cmd.spawn().map_err(|e| super::spawn_err("codex", &e))?;
-        crate::engine::claude::track_child(&ch);
+        crate::proc::track_child(&ch);
         let (Some(inp), Some(out)) = (ch.stdin.take(), ch.stdout.take()) else {
-            crate::engine::claude::reap_pub(&mut ch);
+            crate::proc::reap(&mut ch);
             return Err("codex app-server has no pipes".into());
         };
         let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
@@ -253,8 +253,8 @@ impl Rpc {
 
 impl Drop for Rpc {
     fn drop(&mut self) {
-        crate::engine::claude::untrack_pid(self.ch.id() as i32);
-        crate::engine::claude::reap_pub(&mut self.ch);
+        crate::proc::untrack_pid(self.ch.id() as i32);
+        crate::proc::reap(&mut self.ch);
     }
 }
 
@@ -304,7 +304,7 @@ fn item(it: &Value, done: bool) -> Option<Ev> {
                 _ if done => St::Ok,
                 _ => St::Run,
             };
-            let out = crate::engine::claude::strip_pub(&sv(it, "aggregated_output"));
+            let out = crate::text::strip(&sv(it, "aggregated_output"));
             let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
             let sum = match (ty.as_str(), st) {
                 ("command_execution", St::Err) => {

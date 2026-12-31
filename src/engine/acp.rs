@@ -15,8 +15,8 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use super::claude;
 use super::{Call, Engine, Ev, Prompt, Reply, one, spawn_err, sv, tail};
+use crate::proc;
 use crate::{Ln, St, Tk};
 
 /// What a request noname sent is waiting for.
@@ -123,13 +123,13 @@ impl Acp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        claude::guard_pub(&mut cmd);
+        proc::guard(&mut cmd);
         let mut ch = cmd.spawn().map_err(|e| spawn_err(&self.name, &e))?;
-        claude::track_child(&ch);
+        proc::track_child(&ch);
         let (Some(inp), Some(out), Some(er)) =
             (ch.stdin.take(), ch.stdout.take(), ch.stderr.take())
         else {
-            claude::reap_pub(&mut ch);
+            proc::reap(&mut ch);
             return Err(format!("{} has no pipes", self.name));
         };
         let (tx, rx) = std::sync::mpsc::sync_channel(crate::sys::QCAP);
@@ -179,7 +179,7 @@ impl Acp {
 
     fn kill(&mut self) {
         if let Some(mut ch) = self.ch.take() {
-            claude::bury(&mut ch, || ());
+            proc::bury(&mut ch, || ());
         }
         self.out = None;
         self.rx = None;
@@ -785,7 +785,7 @@ fn call(t: &Value) -> Call {
             _ => {}
         }
     }
-    let out = claude::strip_pub(&out);
+    let out = crate::text::strip(&out);
     let ls: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     body.extend(tail(&ls));
     let sum = match st {

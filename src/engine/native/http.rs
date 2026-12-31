@@ -46,11 +46,11 @@ fn spawn(cfg: String) -> Result<Child, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::engine::claude::guard_pub(&mut cmd);
+    crate::proc::guard(&mut cmd);
     let mut ch = cmd
         .spawn()
         .map_err(|e| format!("curl failed to start: {}", crate::sys::why(&e)))?;
-    crate::engine::claude::track_child(&ch);
+    crate::proc::track_child(&ch);
     let mut si = ch.stdin.take().ok_or("curl has no stdin")?;
     si.write_all(cfg.as_bytes())
         .map_err(|e| format!("curl did not take the request: {}", crate::sys::why(&e)))?;
@@ -71,7 +71,7 @@ fn split_status(s: &str) -> (&str, u16) {
 }
 
 fn finish(ch: &mut Child) -> Result<(), String> {
-    crate::engine::claude::untrack_pid(ch.id() as i32);
+    crate::proc::untrack_pid(ch.id() as i32);
     // lint-allow(flattened-error): the message is shown in the chat, which takes text
     let st = ch.wait().map_err(|e| format!("curl: {e}"))?;
     if st.success() {
@@ -127,8 +127,8 @@ pub(crate) fn stream(
     if stop.load(Ordering::Relaxed)
         && let Some(mut c) = run.lock().ok().and_then(|mut r| r.take())
     {
-        crate::engine::claude::untrack_pid(c.id() as i32);
-        crate::engine::claude::reap_pub(&mut c);
+        crate::proc::untrack_pid(c.id() as i32);
+        crate::proc::reap(&mut c);
     }
     let mut status = 0;
     for l in crate::sys::lines(out) {

@@ -114,7 +114,7 @@ impl App {
                 let own = PathBuf::from(claude::claude_dir());
                 // the notes belong to the repository, all its folders and worktrees share them
                 let main = crate::perms::main(&cwd).unwrap_or_else(|| cwd.clone());
-                let auto = claude::pdir_pub(&main.to_string_lossy());
+                let auto = claude::pdir(&main.to_string_lossy());
                 self.ownlist(
                     "memory  ·  enter opens it in the editor",
                     memories(&cwd, &own, Path::new(&auto)),
@@ -491,7 +491,7 @@ impl App {
     /// Runs `claude args` in the background; `f` makes something of what it printed.
     fn claudecli(&mut self, args: &[&str], f: impl FnOnce(String) -> Did + Send + 'static) {
         let mut c = Command::new(sys::bin("claude"));
-        claude::tokenv_pub(&mut c);
+        claude::tokenv(&mut c);
         c.args(args).stdin(Stdio::null());
         let what = format!("claude {}", args.join(" "));
         self.own.push(crate::job(move || {

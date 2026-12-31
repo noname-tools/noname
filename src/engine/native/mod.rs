@@ -789,7 +789,7 @@ impl Native {
         if let Some(c) = &self.ctl {
             c.stop.store(true, Ordering::Relaxed);
             if let Some(mut ch) = c.run.lock().ok().and_then(|mut r| r.take()) {
-                crate::engine::claude::bury(&mut ch, || ());
+                crate::proc::bury(&mut ch, || ());
             }
         }
         self.take_hist();

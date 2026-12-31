@@ -12,6 +12,8 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::engine::{Engine, Ev, Prompt, Reply, one};
+use crate::proc::{bury, exited, fval, guard, track_child};
+use crate::text::strip;
 use crate::*;
 
 pub(crate) struct Lv {
@@ -886,8 +888,6 @@ pub(crate) fn profiles() -> Vec<String> {
     v
 }
 
-static KIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-
 /// Drops the variables in the comma separated list `names` from the environment of `c`.
 fn strip_env(c: &mut Command, names: &str) {
     for k in names.split(',').map(str::trim).filter(|k| !k.is_empty()) {
@@ -895,231 +895,13 @@ fn strip_env(c: &mut Command, names: &str) {
     }
 }
 
-pub(crate) fn tokenv_pub(c: &mut Command) {
-    tokenv(c)
-}
-
 /// Prepares the environment every `claude` starts with: without the variables in `NONAME_STRIP_ENV`,
 /// with the active profile's folder.
-fn tokenv(c: &mut Command) {
+pub(crate) fn tokenv(c: &mut Command) {
     strip_env(c, &std::env::var("NONAME_STRIP_ENV").unwrap_or_default());
     if let Some(n) = profile() {
         c.env("CLAUDE_CONFIG_DIR", profdir(&n));
     }
-}
-
-pub(crate) fn killall() {
-    let ks = KIDS.lock().map(|k| k.clone()).unwrap_or_default();
-    #[cfg(windows)]
-    if !crate::sys::killjob() {
-        for k in &ks {
-            crate::sys::kill(*k);
-        }
-    }
-    #[cfg(unix)]
-    {
-        for k in &ks {
-            crate::sys::term(*k);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        for k in &ks {
-            crate::sys::kill(*k);
-        }
-    }
-}
-
-/// Kills every child process group at once with SIGKILL, for an exit that cannot wait.
-#[cfg(unix)]
-pub(crate) fn killnow() {
-    for k in KIDS.lock().map(|k| k.clone()).unwrap_or_default() {
-        crate::sys::kill(k);
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn track_pid(id: i32) {
-    if let Ok(mut k) = KIDS.lock() {
-        k.push(id);
-    }
-}
-
-pub(crate) fn untrack_pid(id: i32) {
-    if let Ok(mut k) = KIDS.lock() {
-        k.retain(|x| *x != id);
-    }
-}
-
-pub(crate) fn track_child(c: &Child) {
-    track(c)
-}
-
-fn track(c: &Child) {
-    crate::sys::adopt(c);
-    if let Ok(mut k) = KIDS.lock() {
-        k.push(c.id() as i32);
-    }
-}
-
-pub(crate) fn reap_pub(c: &mut Child) {
-    reap(c)
-}
-
-pub(crate) fn guard_pub(c: &mut Command) {
-    guard(c);
-}
-
-#[cfg(unix)]
-fn zomb(c: &mut Child) -> Option<bool> {
-    ended(c.id() as i32)
-}
-
-/// Whether child `id` has ended, or nothing when it was waited for already.
-#[cfg(unix)]
-fn ended(id: i32) -> Option<bool> {
-    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let r = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            id as libc::id_t,
-            &mut si,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if r != 0 {
-        return None;
-    }
-    Some(unsafe { si.si_pid() } != 0)
-}
-
-#[cfg(unix)]
-fn runs(id: i32) -> bool {
-    ended(id) == Some(false)
-}
-
-#[cfg(windows)]
-fn runs(id: i32) -> bool {
-    crate::sys::alive(id)
-}
-
-#[cfg(windows)]
-fn zomb(c: &mut Child) -> Option<bool> {
-    match c.try_wait() {
-        Ok(Some(_)) => Some(true),
-        Ok(None) => Some(false),
-        Err(_) => None,
-    }
-}
-
-pub(crate) fn exited(c: &mut Child) -> bool {
-    zomb(c) != Some(false)
-}
-
-fn reap(c: &mut Child) {
-    untrack_pid(c.id() as i32);
-    match zomb(c) {
-        None => return,
-        Some(false) => {
-            crate::sys::term(c.id() as i32);
-            for _ in 0..20 {
-                if zomb(c) != Some(false) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-        Some(true) => {}
-    }
-    crate::sys::kill(c.id() as i32);
-    let _ = c.wait();
-}
-
-/// How many children [`bury`] is still ending.
-static GRAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
-    (std::sync::Mutex::new(0), std::sync::Condvar::new());
-
-/// One child in [`GRAVES`], until this is dropped.
-struct Grave;
-
-impl Grave {
-    fn new() -> Grave {
-        *GRAVES.0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-        Grave
-    }
-}
-
-impl Drop for Grave {
-    fn drop(&mut self) {
-        *GRAVES.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
-        GRAVES.1.notify_all();
-    }
-}
-
-/// Ends `c` like [`reap_pub`] and then runs `after`, on a thread: a child that does not listen takes a
-/// second to end, and the window must not wait for it.
-pub(crate) fn bury(c: &mut Child, after: impl FnOnce() + Send + 'static) {
-    bury_after(c, std::time::Duration::ZERO, after)
-}
-
-/// Like [`bury`] for a child that was just asked to quit: it gets the time `grace` to do so before
-/// anything is signalled.
-pub(crate) fn bury_after(
-    c: &mut Child,
-    grace: std::time::Duration,
-    after: impl FnOnce() + Send + 'static,
-) {
-    let id = c.id() as i32;
-    #[cfg(unix)]
-    if ended(id).is_none() {
-        untrack_pid(id);
-        return after();
-    }
-    let g = Grave::new();
-    #[cfg(windows)]
-    let keeps_the_id_taken = std::os::windows::io::AsHandle::as_handle(c).try_clone_to_owned();
-    thread::spawn(move || {
-        let _g = g;
-        #[cfg(windows)]
-        let _keeps_the_id_taken = keeps_the_id_taken;
-        let asked = Instant::now();
-        while asked.elapsed() < grace && runs(id) {
-            thread::sleep(std::time::Duration::from_millis(10));
-        }
-        #[cfg(unix)]
-        {
-            if ended(id) == Some(false) {
-                crate::sys::term(id);
-            }
-            for _ in 0..100 {
-                if ended(id) != Some(false) {
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        crate::sys::kill(id);
-        untrack_pid(id);
-        #[cfg(unix)]
-        // SAFETY: `id` is a child of ours nobody has waited for yet, and a null status is allowed
-        unsafe {
-            libc::waitpid(id, std::ptr::null_mut(), 0);
-        }
-        after();
-    });
-}
-
-/// Waits until every child [`bury`] was given has ended.
-pub(crate) fn buried() {
-    let n = GRAVES.0.lock().unwrap_or_else(|p| p.into_inner());
-    drop(
-        GRAVES
-            .1
-            .wait_while(n, |n| *n > 0)
-            .unwrap_or_else(|p| p.into_inner()),
-    );
-}
-
-fn guard(c: &mut Command) -> &mut Command {
-    crate::sys::guard(c)
 }
 
 impl Drop for Lv {
@@ -1240,7 +1022,7 @@ fn spawn(args: &[String]) -> io::Result<(Child, crate::sys::Pipe, Receiver<Value
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    track(&c);
+    track_child(&c);
     let i = crate::sys::Pipe::new(c.stdin.take().expect("stdin is piped above"));
     let rx = rdx(
         c.stdout.take().expect("stdout is piped above"),
@@ -1341,26 +1123,6 @@ fn btw_args(args: &[String], sid: &str, code: bool, q: &str) -> Vec<String> {
         "Side question, answer briefly in 1-3 sentences without tools: {q}"
     ));
     a
-}
-
-/// The value of the last of the flags `ns` in `args`, given as `FLAG VALUE` or `FLAG=VALUE`.
-pub(crate) fn fval(args: &[String], ns: &[&str]) -> Option<String> {
-    let mut r = None;
-    for (i, x) in args.iter().enumerate() {
-        for n in ns {
-            if x == n {
-                r = Some(
-                    args.get(i + 1)
-                        .filter(|v| !v.starts_with('-'))
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-            } else if let Some(v) = x.strip_prefix(n).and_then(|v| v.strip_prefix('=')) {
-                r = Some(v.to_string());
-            }
-        }
-    }
-    r
 }
 
 /// The permission mode the arguments of claude ask for, as an index into [`PM`].
@@ -1578,97 +1340,10 @@ fn noimg(s: &str) -> String {
     o.trim().to_string()
 }
 
-pub(crate) fn strip_pub(s: &str) -> String {
-    strip(s)
-}
-
-fn strip(s: &str) -> String {
-    let mut o = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                while let Some(&n) = it.peek() {
-                    it.next();
-                    if ('@'..='~').contains(&n) {
-                        break;
-                    }
-                }
-            } else if matches!(it.peek(), Some(']' | 'P' | 'X' | '^' | '_')) {
-                // OSC (hyperlink, title), DCS, SOS, PM and APC (sixel and kitty images, tmux
-                // passthrough) carry a string that runs to BEL or ESC \
-                it.next();
-                while let Some(n) = it.next() {
-                    if n == '\x07' {
-                        break;
-                    }
-                    if n == '\x1b' {
-                        if it.peek() == Some(&'\\') {
-                            it.next();
-                        }
-                        break;
-                    }
-                }
-            } else {
-                // a charset switch such as ESC ( B has bytes between ESC and its final byte
-                while it.next_if(|n| (' '..='/').contains(n)).is_some() {}
-                it.next();
-            }
-        } else if c == '\r' {
-            // as in a terminal, the line only goes when something comes after the \r
-            if it.peek().is_some_and(|&n| n != '\n' && n != '\r') {
-                if let Some(p) = o.rfind('\n') {
-                    o.truncate(p + 1);
-                } else {
-                    o.clear();
-                }
-            }
-        } else if c == '\t' {
-            o.push_str("    ");
-        } else if !c.is_control() || c == '\n' {
-            o.push(c);
-        }
-    }
-    o
-}
-
 impl App {
     /// The Claude session id, empty until claude reports it.
     pub(crate) fn session_id(&self) -> String {
         clr(&self.en).map(|l| l.sid.clone()).unwrap_or_default()
-    }
-
-    pub(crate) fn subtxt(&mut self, p: &str, s: &str) {
-        let Some(&i) = self.keys.get(p) else {
-            return;
-        };
-        if let Some(B::Tl(t)) = self.bs.get_mut(i) {
-            for l in s.lines().filter(|l| !l.trim().is_empty()) {
-                t.body.push(Ln::C(0, one(l, 200)));
-            }
-            if t.body.len() > 600 {
-                t.body.drain(..t.body.len() - 600);
-            }
-        }
-    }
-
-    pub(crate) fn subact(&mut self, p: &str, line: String) {
-        if let Some(&i) = self.keys.get(p)
-            && let Some(B::Tl(t)) = self.bs.get_mut(i)
-        {
-            t.body.push(Ln::P(one(&line, 200)));
-            if t.body.len() > 600 {
-                t.body.remove(0);
-            }
-        }
-        if let Some(t) = self.tasks.iter_mut().find(|t| t.tool == p) {
-            t.acts.push(one(&line, 200));
-            if t.acts.len() > 50 {
-                t.acts.remove(0);
-            }
-            t.last = one(&line, 200);
-        }
     }
 
     pub(crate) fn fsuggest(&mut self, q: &str) -> bool {
@@ -2591,11 +2266,7 @@ fn mk(name: &str, i: &Value) -> Tool {
     }
 }
 
-pub(crate) fn pdir_pub(cwd: &str) -> String {
-    pdir(cwd)
-}
-
-fn pdir(cwd: &str) -> String {
+pub(crate) fn pdir(cwd: &str) -> String {
     format!("{}/projects/{}", claude_dir(), esc(cwd))
 }
 
@@ -3611,7 +3282,7 @@ impl App {
                 return;
             }
         };
-        track(&ch);
+        track_child(&ch);
         let rx = rd(ch.stdout.take().expect("stdout is piped above"));
         if let Some(l) = cl(&mut self.en) {
             if let Some(mut o) = l.bch.take() {
@@ -5894,16 +5565,7 @@ mod arg_tests {
     }
 
     #[test]
-    fn fval_reads_both_forms() {
-        let r = ["-r", "--resume"];
-        assert_eq!(fval(&s(&["--resume=abc"]), &r).as_deref(), Some("abc"));
-        assert_eq!(fval(&s(&["-r", "abc"]), &r).as_deref(), Some("abc"));
-        assert_eq!(fval(&s(&["-r", "--x"]), &r).as_deref(), Some(""));
-        assert_eq!(
-            fval(&s(&["--model=opus"]), &["--model"]).as_deref(),
-            Some("opus")
-        );
-        assert_eq!(fval(&s(&["--models"]), &["--model"]), None);
+    fn flags_that_continue_a_session_are_seen() {
         assert!(resumes(&s(&["--continue"])));
         assert!(!resumes(&s(&["--model", "x"])));
     }
@@ -5990,6 +5652,7 @@ mod arg_tests {
 #[cfg(all(test, unix))]
 mod queue_tests {
     use super::*;
+    use crate::proc::buried;
 
     fn fake() -> (App, Child) {
         // the saved setting of whoever runs the tests must not count
@@ -6373,28 +6036,6 @@ mod queue_tests {
         a.ev(json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[ede_diagnostic] x"], "usage": {}}));
         assert!(!a.busy && cl(&mut a.en).is_some_and(|l| l.int.is_none()));
         assert!(!a.bs.iter().any(|b| matches!(b, B::Err(_))));
-    }
-
-    #[test]
-    fn a_child_that_ignores_its_end_does_not_hold_up_the_window() {
-        let mut c = Command::new("sh")
-            .args(["-c", "trap '' TERM; echo; while :; do sleep 0.05; done"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh runs");
-        let mut b = [0u8];
-        let mut out = c.stdout.take().expect("piped");
-        io::Read::read_exact(&mut out, &mut b).expect("the trap is set");
-        let (go, gate) = std::sync::mpsc::channel::<()>();
-        let (tx, rx) = std::sync::mpsc::channel();
-        bury(&mut c, move || {
-            let free = gate.recv_timeout(std::time::Duration::from_secs(60));
-            tx.send(free.is_ok()).expect("the test waits");
-        });
-        // had bury waited for the child itself, `after` would have run in it with nobody to let it go
-        assert!(go.send(()).is_ok());
-        buried();
-        assert!(rx.try_recv() == Ok(true) && exited(&mut c));
     }
 
     #[test]
@@ -8312,43 +7953,5 @@ mod queue_tests {
         a.stop();
         assert!(!a.busy);
         let _ = sent(a, cat);
-    }
-}
-
-#[cfg(test)]
-mod strip_tests {
-    use super::strip;
-
-    #[test]
-    fn osc_sequences_are_removed_whole() {
-        assert_eq!(
-            strip("a\x1b]8;;https://x.y\x1b\\link\x1b]8;;\x1b\\ b"),
-            "alink b"
-        );
-        assert_eq!(strip("\x1b]0;title\x07ok"), "ok");
-        assert_eq!(strip("\x1b[1mbold\x1b[0m"), "bold");
-    }
-
-    #[test]
-    fn strings_of_images_and_passthrough_are_removed_whole() {
-        // a sixel image (DCS), a kitty image (APC) and an OSC 52 wrapped for tmux
-        assert_eq!(strip("a\x1bPq#0;2;0;0;0#0~~\x1b\\b"), "ab");
-        assert_eq!(strip("x\x1b_Gf=24,s=1;AAAA\x1b\\y"), "xy");
-        assert_eq!(strip("1\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\2"), "12");
-        assert_eq!(strip("p\x1b^note\x1b\\q\x1bXs\x1b\\r"), "pqr");
-    }
-
-    #[test]
-    fn charset_escapes_are_removed_whole() {
-        // what tput sgr0 prints for xterm-256color
-        assert_eq!(strip("\x1b[1mbold\x1b(B\x1b[m"), "bold");
-        assert_eq!(strip("a\x1b)0b\x1b7c"), "abc");
-    }
-
-    #[test]
-    fn a_line_stays_until_text_after_a_carriage_return_replaces_it() {
-        assert_eq!(strip("Step 1\rStep 2\rStep 3\r"), "Step 3");
-        assert_eq!(strip("a\r\r\nb\r\r\n"), "a\nb\n");
-        assert_eq!(strip("50%\r100%\r\ndone\r\x1b[K"), "100%\n");
     }
 }

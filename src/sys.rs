@@ -538,9 +538,9 @@ pub(crate) fn ran(c: &mut Command) -> bool {
     let null = std::process::Stdio::null;
     match guard(c).stdin(null()).stdout(null()).stderr(null()).spawn() {
         Ok(mut ch) => {
-            crate::engine::claude::track_child(&ch);
+            crate::proc::track_child(&ch);
             let r = ch.wait().is_ok_and(|s| s.success());
-            crate::engine::claude::untrack_pid(ch.id() as i32);
+            crate::proc::untrack_pid(ch.id() as i32);
             r
         }
         Err(_) => false,
