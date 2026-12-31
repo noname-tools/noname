@@ -586,6 +586,10 @@ impl<P: Proto> Engine for Cli<P> {
         self.p.limits()
     }
 
+    fn version(&self) -> super::Version {
+        super::Version::Ask(P::NAME)
+    }
+
     fn lists_sessions(&self) -> bool {
         self.p.lists()
     }

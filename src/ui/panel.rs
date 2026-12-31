@@ -285,9 +285,9 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
         extra.push(Line::default());
     }
     if let Some(p) = &a.pk {
-        if p.kind == 5 {
+        if p.kind == 5 || p.kind == 10 {
             let mut bar = vec![Span::styled("Settings  ", st(L2()).bold())];
-            for (i, t) in noname::usage_tabs().iter().enumerate() {
+            for (i, t) in p.tabs().iter().enumerate() {
                 bar.push(if i == p.tab {
                     Span::styled(format!(" {t} "), st(WH()).bold().reversed())
                 } else {
