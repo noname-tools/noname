@@ -503,7 +503,7 @@ mod tests {
             for c in ["profile", "codemode"] {
                 assert!(!v.iter().any(|x| x == c), "{e} lists /{c}");
             }
-            assert_eq!(v.iter().any(|x| x == "mcp"), e == "native", "{e}");
+            assert_eq!(v.iter().any(|x| x == "mcp"), e != "agy", "{e}");
         }
     }
 

@@ -143,6 +143,51 @@ fn notes(a: &App) -> Vec<String> {
 }
 
 #[test]
+fn mcp_lists_the_servers_codex_reports_and_changes_none() {
+    let mut a = faked("serve");
+    say(&mut a, "/mcp");
+    until(&mut a, |a| {
+        a.pk.as_ref().is_some_and(|p| !p.items.is_empty())
+    });
+    let items = a.pk.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+    let shown: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(n, s, _)| (n.as_str(), s.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("files", "2 tools  connected"),
+            ("web", "needs sign in  ·  codex mcp login"),
+            ("broken", "failed  no such file"),
+            ("off", "disabled"),
+            ("later", "1 tools"),
+        ]
+    );
+    let note = a.en.as_mut().and_then(|e| e.mcp(Some(("files", true))));
+    assert_eq!(
+        note.as_deref(),
+        Some("read only here  ·  change them with codex mcp")
+    );
+}
+
+#[test]
+fn mcp_says_why_codex_did_not_list_the_servers() {
+    let mut e = Codex::launched(fake("old"), vec![]);
+    assert!(e.lists_mcp());
+    assert_eq!(e.mcp(None), None);
+    let t0 = Instant::now();
+    let why = loop {
+        if let Some(Ev::Mcp(Err(why))) = e.listed() {
+            break why;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(why.contains("app-server"), "{why}");
+}
+
+#[test]
 fn a_recorded_session_shows_in_the_chat_and_answers_its_questions() {
     let (mut a, s) = wired(0, &[], "/work/repo");
     let lines = std::fs::read_to_string(concat!(
@@ -722,6 +767,19 @@ fn fake_app_server() {
             Some("thread/list") => send(json!({"id": id, "result": {"data": [
                 {"id": "t1", "preview": "one", "updatedAt": 0},
                 {"id": "t2", "preview": "two", "updatedAt": 0}]}})),
+            Some("mcpServerStatus/list") if p["cursor"].is_null() => {
+                send(json!({"id": id, "result": {"nextCursor": "2", "data": [
+                    {"name": "files", "runtimeStatus": "connected", "authStatus": "unsupported",
+                        "tools": {"a": {}, "b": {}}},
+                    {"name": "web", "runtimeStatus": null, "authStatus": "notLoggedIn", "tools": {}},
+                ]}}))
+            }
+            Some("mcpServerStatus/list") => send(json!({"id": id, "result": {"data": [
+                {"name": "broken", "runtimeStatus": "failed", "authStatus": "unknown",
+                    "tools": {}, "toolsError": "\u{1b}[31mno such file\u{1b}[0m"},
+                {"name": "off", "runtimeStatus": "disabled", "authStatus": "unknown", "tools": {}},
+                {"name": "later", "authStatus": "unsupported", "tools": {"a": {}}},
+            ]}})),
             Some("model/list") => send(json!({"id": id, "result": {"data": [
                 {"model": "m2"}, {"model": "m1"}], "nextCursor": null}})),
             Some(_) if !id.is_null() => send(json!({"id": id, "result": {}})),

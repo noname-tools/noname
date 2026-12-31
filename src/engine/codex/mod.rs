@@ -9,6 +9,7 @@ mod rpc;
 mod server;
 
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use serde_json::Value;
 
@@ -17,6 +18,7 @@ use self::rpc::Launch;
 use self::server::Server;
 use super::cli::{Cli, set_model};
 use super::{Cut, Engine, Ev, List, Prompt, Reply};
+use crate::mcp::Row;
 
 /// The models codex offers, for the picker. It waits for codex, so it belongs on its own thread.
 pub(crate) fn models() -> Result<Vec<String>, String> {
@@ -36,6 +38,8 @@ pub(crate) struct Codex {
     exec: Option<Box<Cli<Exec>>>,
     /// The arguments noname started codex with.
     args: Vec<String>,
+    /// The MCP servers `/mcp` asked codex for.
+    servers: Option<Receiver<Result<Vec<Row>, String>>>,
 }
 
 impl Codex {
@@ -49,7 +53,19 @@ impl Codex {
             server: Server::new(launch, &args),
             exec: None,
             args,
+            servers: None,
         }
+    }
+
+    /// The answer about the MCP servers, once it is there.
+    fn listed(&mut self) -> Option<Ev> {
+        let got = match self.servers.as_ref()?.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("codex did not answer".into()),
+        };
+        self.servers = None;
+        Some(Ev::Mcp(got))
     }
 
     /// Adds what comes of app-server not working, when the last step found that out.
@@ -115,10 +131,12 @@ impl Engine for Codex {
     }
 
     fn poll(&mut self) -> Vec<Ev> {
-        if let Some(x) = &mut self.exec {
-            return x.poll();
-        }
-        let v = self.server.poll();
+        let listed = self.listed();
+        let mut v = match &mut self.exec {
+            Some(x) => x.poll(),
+            None => self.server.poll(),
+        };
+        v.extend(listed);
         self.settled(v)
     }
 
@@ -210,6 +228,19 @@ impl Engine for Codex {
             return x.carry(c);
         }
         self.server.carry.get_or_insert(c);
+        None
+    }
+
+    fn lists_mcp(&self) -> bool {
+        self.exec.is_none()
+    }
+
+    fn mcp(&mut self, act: Option<(&str, bool)>) -> Option<String> {
+        if act.is_some() {
+            return Some("read only here  ·  change them with codex mcp".into());
+        }
+        let launch = self.server.launch.clone();
+        self.servers = Some(crate::job(move || history::mcp_servers(&launch)));
         None
     }
 

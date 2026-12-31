@@ -1,10 +1,12 @@
-//! What needs an answer before it can go on: the session list, cutting a session for a rewind and
-//! the model list. Each starts a short lived app-server, so these belong on their own threads.
+//! What needs an answer before it can go on: the session list, cutting a session for a rewind, the
+//! model list and the MCP servers. Each starts a short lived app-server, so these belong on their
+//! own threads.
 
 use serde_json::{Value, json};
 
 use super::super::{Sess, age, now_secs, one, sv};
 use super::rpc::{Conn, Launch};
+use crate::mcp::{Row, clean};
 
 fn open(l: &Launch) -> Result<Conn, String> {
     let mut c = Conn::start(l).map_err(|e| super::super::spawn_err("codex", &e))?;
@@ -117,6 +119,48 @@ pub(super) fn models(l: &Launch) -> Result<Vec<String>, String> {
         if cursor.is_null() {
             return Ok(ids);
         }
+    }
+}
+
+/// The MCP servers codex reports, with their state.
+pub(super) fn mcp_servers(l: &Launch) -> Result<Vec<Row>, String> {
+    let mut c = open(l)?;
+    let mut rows = vec![];
+    let mut cursor = Value::Null;
+    loop {
+        let r = c.call(
+            "mcpServerStatus/list",
+            json!({"cursor": cursor, "detail": "toolsAndAuthOnly"}),
+        )?;
+        rows.extend(r["data"].as_array().into_iter().flatten().map(server_row));
+        cursor = r["nextCursor"].clone();
+        if cursor.is_null() {
+            return Ok(rows);
+        }
+    }
+}
+
+/// One server of a `mcpServerStatus/list` result as a row of the panel.
+fn server_row(s: &Value) -> Row {
+    let tools = s["tools"].as_object().map_or(0, serde_json::Map::len);
+    let error = one(&clean(&sv(s, "toolsError")), 120);
+    let signed_out = s["authStatus"] == "notLoggedIn";
+    let state = match sv(s, "runtimeStatus").as_str() {
+        "disabled" => "disabled".to_string(),
+        "starting" => "starting".into(),
+        "notStarted" => "not started".into(),
+        "cancelled" => "cancelled".into(),
+        "authenticationRequired" => "needs sign in  ·  codex mcp login".into(),
+        _ if signed_out && tools == 0 => "needs sign in  ·  codex mcp login".into(),
+        "failed" if error.is_empty() => "failed".into(),
+        _ if !error.is_empty() => format!("failed  {error}"),
+        "connected" => format!("{tools} tools  connected"),
+        _ => format!("{tools} tools"),
+    };
+    Row {
+        name: sv(s, "name"),
+        state,
+        log: vec![],
     }
 }
 
