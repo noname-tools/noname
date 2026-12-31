@@ -1235,7 +1235,17 @@ impl Code {
                 let t = self.clip.clone();
                 vim::paste(b, &t, after);
             }
-            vim::Act::Over(top, end) => vim::over(b, &self.clip, top, end),
+            vim::Act::Over { times, yank } => match v.over(b, &self.clip, times) {
+                Some(old) if yank && !old.is_empty() => {
+                    crate::copy(&old);
+                    self.clip = old;
+                }
+                Some(_) => {}
+                None if self.clip.is_empty() => {
+                    self.msg = Some(("nothing in the register to paste".into(), Instant::now()));
+                }
+                None => {}
+            },
         }
         self.comp = None;
         self.follow();
@@ -3307,6 +3317,134 @@ mod tests {
         ] {
             let (_s, c) = vim_view("one\ntwo\nthree\n", ks);
             assert_eq!(c.tabs[0].l, want, "{ks}");
+        }
+    }
+
+    /// A view of `t` after `ks` typed with vim keys on and `reg` in the register.
+    fn vim_register(t: &str, reg: &str, ks: &str) -> (crate::scratch::Scratch, Code) {
+        let (s, mut c) = vim_view(t, "");
+        c.clip = reg.into();
+        for ch in ks.chars() {
+            press(&mut c, K::Char(ch), M::NONE);
+        }
+        (s, c)
+    }
+
+    #[test]
+    fn visual_paste_does_what_vim_does() {
+        const FOO: &str = "foo bar baz\n";
+        const ABC: &str = "a\nb\nc\n";
+        const TWO: &str = "one two\nthree four\nfive\n";
+        for (t, reg, ks, want, cur, after) in [
+            (FOO, "XYZ\n", "wvep", "foo \nXYZ\n baz", (1, 0), "bar"),
+            (FOO, "XYZ\n", "wveP", "foo \nXYZ\n baz", (1, 0), "XYZ\n"),
+            (FOO, "XYZ\n", "wevbp", "foo \nXYZ\n baz", (1, 0), "bar"),
+            (FOO, "XYZ\n", "vep", "\nXYZ\n bar baz", (1, 0), "foo"),
+            (FOO, "XYZ\n", "wwvep", "foo bar \nXYZ\n", (1, 0), "baz"),
+            (FOO, "XYZ\n", "vwwep", "\nXYZ\n", (1, 0), "foo bar baz"),
+            (
+                FOO,
+                "XYZ\n",
+                "wve3p",
+                "foo \nXYZ\nXYZ\nXYZ\n baz",
+                (1, 0),
+                "bar",
+            ),
+            (
+                FOO,
+                "XYZ\n",
+                "wve2P",
+                "foo \nXYZ\nXYZ\n baz",
+                (1, 0),
+                "XYZ\n",
+            ),
+            (
+                FOO,
+                "  in\nout\n",
+                "wvep",
+                "foo \n  in\nout\n baz",
+                (1, 2),
+                "bar",
+            ),
+            (FOO, "\n", "wvep", "foo \n\n baz", (1, 0), "bar"),
+            (FOO, "x\n\n", "wvep", "foo \nx\n\n baz", (1, 0), "bar"),
+            (FOO, "QQ", "wvep", "foo QQ baz", (0, 5), "bar"),
+            (FOO, "QQ", "wveP", "foo QQ baz", (0, 5), "QQ"),
+            (FOO, "Q", "wve3p", "foo QQQ baz", (0, 6), "bar"),
+            (FOO, "a\nb", "wvep", "foo a\nb baz", (0, 4), "bar"),
+            (FOO, "a\nb", "wve2p", "foo a\nba\nb baz", (0, 4), "bar"),
+            ("aé b😀c d\n", "ü\n", "wvep", "aé \nü\nc d", (1, 0), "b😀"),
+            (
+                TWO,
+                "XYZ\n",
+                "wvjbep",
+                "one \nXYZ\n four\nfive",
+                (1, 0),
+                "two\nthree",
+            ),
+            (
+                TWO,
+                "X\nY\n",
+                "wvjp",
+                "one \nX\nY\n four\nfive",
+                (1, 0),
+                "two\nthree",
+            ),
+            (TWO, "Q", "wvjp", "one Q four\nfive", (0, 4), "two\nthree"),
+            ("a\n\nb\n", "XYZ\n", "jvp", "a\n\nXYZ\nb", (2, 0), "\n"),
+            ("a\n\nb\n", "Q", "jvp", "a\nQb", (1, 0), "\n"),
+            (
+                "ab cd\n\nb\n",
+                "XYZ\n",
+                "wvjp",
+                "ab \nXYZ\nb",
+                (1, 0),
+                "cd\n\n",
+            ),
+            ("a\n\n", "XYZ\n", "jvp", "a\n\nXYZ\n", (2, 0), "XYZ\n"),
+            (ABC, "XYZ\n", "jVp", "a\nXYZ\nc", (1, 0), "b\n"),
+            (ABC, "XYZ\n", "jVP", "a\nXYZ\nc", (1, 0), "XYZ\n"),
+            (ABC, "X\nY\n", "jVjp", "a\nX\nY", (1, 0), "b\nc\n"),
+            (ABC, "Q", "jVp", "a\nQ\nc", (1, 0), "b\n"),
+            (ABC, "q\nr", "jVp", "a\nq\nr\nc", (1, 0), "b\n"),
+            (ABC, "XYZ\n", "jV3p", "a\nXYZ\nXYZ\nXYZ\nc", (1, 0), "b\n"),
+            (ABC, "Q", "jV3p", "a\nQ\nQ\nQ\nc", (1, 0), "b\n"),
+            (ABC, "  X\n", "jVp", "a\n  X\nc", (1, 2), "b\n"),
+            (ABC, "XYZ\n", "GVp", "a\nb\nXYZ", (2, 0), "c\n"),
+            ("a\n\nc\n", "XYZ\n", "jVp", "a\nXYZ\nc", (1, 0), "\n"),
+        ] {
+            let (_s, mut c) = vim_register(t, reg, ks);
+            let case = format!("{t:?} {reg:?} {ks}");
+            assert_eq!(c.tabs[0].l.join("\n"), want, "{case}");
+            assert_eq!(c.tabs[0].cur, cur, "{case}");
+            assert_eq!(c.clip, after, "{case}");
+            assert_eq!(c.tabs[0].anc, None, "{case}");
+            press(&mut c, K::Char('u'), M::NONE);
+            assert_eq!(c.tabs[0].l.join("\n") + "\n", t, "{case}: one undo");
+        }
+    }
+
+    #[test]
+    fn an_undo_after_a_visual_paste_keeps_what_was_done_before() {
+        for reg in ["XYZ\n", "Q"] {
+            let (_s, c) = vim_register("abc\n\n", reg, "xjvpu");
+            assert_eq!(c.tabs[0].l, ["bc", ""], "{reg:?}");
+        }
+    }
+
+    #[test]
+    fn visual_paste_of_an_empty_register_keeps_the_selection() {
+        for (ks, anc, cur) in [
+            ("wvep", (0, 4), (0, 6)),
+            ("wveP", (0, 4), (0, 6)),
+            ("V3p", (0, 0), (0, 0)),
+        ] {
+            let (_s, c) = vim_register("foo bar baz\n", "", ks);
+            assert_eq!(c.tabs[0].l, ["foo bar baz"], "{ks}");
+            assert_eq!((c.tabs[0].anc, c.tabs[0].cur), (Some(anc), cur), "{ks}");
+            assert!(!c.tabs[0].dirty, "{ks}");
+            let said = c.msg.as_ref().map(|m| m.0.as_str());
+            assert_eq!(said, Some("nothing in the register to paste"), "{ks}");
         }
     }
 

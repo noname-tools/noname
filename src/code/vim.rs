@@ -33,8 +33,13 @@ pub enum Act {
     Yank(String),
     /// Put the clipboard after (`p`) or before (`P`) the cursor.
     Paste(bool),
-    /// Put the clipboard in place of these lines, first and last (`p` in visual line mode).
-    Over(usize, usize),
+    /// Put the clipboard in place of the selection with [`Vim::over`] (`p` and `P` in visual mode).
+    Over {
+        /// How often the clipboard goes in.
+        times: usize,
+        /// Whether what was selected goes into the clipboard (`p`, not `P`).
+        yank: bool,
+    },
 }
 
 /// Vim state: mode, pending count, operator and prefix.
@@ -754,27 +759,49 @@ impl Vim {
                     b, op, anc, b.cur, /* line = */ false, /* incl = */ true,
                 )
             }
-            'p' | 'P' if self.mode == Mode::Line => {
-                self.leave_visual(b);
-                Act::Over(anc.0.min(b.cur.0), anc.0.max(b.cur.0))
-            }
-            'p' | 'P' => {
-                let (a, z) = if anc <= b.cur {
-                    (anc, b.cur)
-                } else {
-                    (b.cur, anc)
-                };
-                let z = next(b, z)
-                    .filter(|x| x.0 == z.0)
-                    .unwrap_or((z.0, b.len(z.0)));
-                self.leave_visual(b);
-                b.splice(a, z, "");
-                b.goto(a);
-                Act::Paste(false)
-            }
+            'p' | 'P' => Act::Over {
+                times: n,
+                yank: ch == 'p',
+            },
             ':' => Act::Cmd,
             _ => Act::Done,
         }
+    }
+
+    /// Puts `t`, `times` over, in place of the visual selection and returns what was selected. Text
+    /// ending in a newline is whole lines, which split a selection of characters apart. Returns
+    /// `None` and keeps the selection when `t` is empty or nothing can be changed.
+    pub fn over(&mut self, b: &mut Buf, t: &str, times: usize) -> Option<String> {
+        let anc = b.anc?;
+        if t.is_empty() || b.ro {
+            return None;
+        }
+        let (a, z) = (anc.min(b.cur), anc.max(b.cur));
+        let whole_lines = self.mode == Mode::Line;
+        self.leave_visual(b);
+        let old = if whole_lines {
+            let old = lines(b, a.0, z.0);
+            let new = vec![t.strip_suffix('\n').unwrap_or(t); times].join("\n");
+            let e = b.len(z.0);
+            b.splice((a.0, 0), (z.0, e), &new);
+            b.goto((a.0, indent(b, a.0)));
+            old
+        } else {
+            let z = next(b, z).unwrap_or((z.0, b.len(z.0)));
+            let old = b.get(a, z);
+            let new = t.repeat(times);
+            if t.ends_with('\n') {
+                b.splice(a, z, &format!("\n{new}"));
+                b.goto((a.0 + 1, indent(b, a.0 + 1)));
+            } else {
+                b.splice(a, z, &new);
+                let last = prev(b, b.cur).unwrap_or(b.cur);
+                b.goto(if t.contains('\n') { a } else { last });
+            }
+            old
+        };
+        self.onchar(b);
+        Some(old)
     }
 }
 
@@ -803,16 +830,6 @@ pub fn paste(b: &mut Buf, t: &str, after: bool) {
     b.splice((y, x), (y, x), t);
     let e = b.cur;
     b.goto(prev(b, e).unwrap_or(e));
-}
-
-/// Puts `t` in place of lines `a..=z`.
-pub fn over(b: &mut Buf, t: &str, a: usize, z: usize) {
-    if t.is_empty() {
-        return;
-    }
-    let e = b.len(z);
-    b.splice((a, 0), (z, e), t.strip_suffix('\n').unwrap_or(t));
-    b.goto((a, indent(b, a)));
 }
 
 #[cfg(test)]

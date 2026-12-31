@@ -403,7 +403,7 @@ In these prompts, type to fill them in, `up` and `down` move through the results
 | `o` | jump to the other end of the selection |
 | `d` or `x` / `c` / `y` | delete / change / copy the selection |
 | `>` / `<` | indent / outdent the selected lines |
-| `p` / `P` | replace the selection with the copied text |
+| `p` / `P` | replace the selection with the copied text, a number of times with a count; `p` then copies what was replaced, `P` keeps the copied text. Copied lines stay lines of their own: they split the line around a selection of characters. With nothing copied, nothing changes |
 | `v` / `V` | switch between character and line selection, or leave when pressed again |
 | `:` | command line |
 
