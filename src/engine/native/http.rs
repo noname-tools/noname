@@ -196,7 +196,8 @@ pub(crate) fn serve(answers: Vec<(String, bool)>) -> (u16, std::sync::mpsc::Rece
     serve_models("{\"data\":[]}".into(), answers)
 }
 
-/// Like [`serve`], with `models` as the answer to a request for the model list.
+/// Like [`serve`], with `models` as the answer to a request for the model list. An answer that
+/// starts with `HTTP/` brings its own status line and headers.
 #[cfg(test)]
 pub(crate) fn serve_models(
     models: String,
@@ -232,11 +233,12 @@ pub(crate) fn serve_models(
             s.read_exact(&mut b).expect("the body");
             tx.send(String::from_utf8(b).expect("UTF-8"))
                 .expect("the test waits for it");
-            write!(
-                s.get_mut(),
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{text}"
-            )
-            .expect("the answer goes out");
+            let head = if text.starts_with("HTTP/") {
+                ""
+            } else {
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+            };
+            write!(s.get_mut(), "{head}{text}").expect("the answer goes out");
             // blocks until curl hangs up
             if open && let Err(e) = s.read(&mut [0]) {
                 eprintln!("curl hung up: {e}");

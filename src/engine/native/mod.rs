@@ -1648,6 +1648,8 @@ fn advice(p: &prov::Prov, status: u16, e: &str) -> String {
 mod tests {
     use super::*;
 
+    mod commands;
+
     #[test]
     fn an_empty_model_variable_falls_back_to_the_saved_model() {
         let f = Some("gpt-x\n".to_string());
