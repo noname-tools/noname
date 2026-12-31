@@ -288,7 +288,7 @@ The **Folders** of the rules count as part of the project, and the agent is told
 
 `a` allows all edits in the project for the rest of the session, that one file elsewhere, or that exact command. For a read outside the project, it allows reading that folder and everything below it, or only that file when it lies directly in your home folder or above it; for a `.env` file, reading only that file. `/clear` and `/resume` end the session. An ask rule still asks after `a`. `p` saves a rule instead, which also counts in later sessions.
 
-- **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`. A rules file that is a link leading out of the project is read only after you allowed it, asked once per session. Modes that read outside the project without asking do not ask here either.
+- **Project rules:** the agent reads `AGENTS.md` from the working folder, or `CLAUDE.md` if there is no `AGENTS.md`. A rules file that is a link leading out of the project is read only after you allowed it, asked once per session. Modes that read outside the project without asking do not ask here either, and the [permission rules](chat.md#permission-rules) count for it as for a read of that file.
 - **Skills:** skills from an environment come along, see [extras.md](extras.md#environments).
 - **Agent profiles:** `/agent NAME` gives the agent its own instructions, model and tools, see [extras.md](extras.md#agent-profiles).
 - **Models:** picked in `/model`, or with `/model PROVIDER/MODEL`, which also saves it for next time. At start, `--model` comes first, then the `NONAME_MODEL` environment variable, then the saved model. Without any of them, noname starts on ollama.
