@@ -153,7 +153,25 @@ pub(crate) fn stream(
 ///
 /// Returns why the request failed, an error status included.
 pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, String> {
-    let mut ch = spawn(config(url, headers, None))?;
+    fetch(config(url, headers, None))
+}
+
+/// Like [`get`], but gives up after `patience`.
+///
+/// # Errors
+///
+/// Returns why the request failed, an error status included.
+pub(crate) fn get_within(
+    url: &str,
+    headers: &[(String, String)],
+    patience: std::time::Duration,
+) -> Result<String, String> {
+    let limit = format!("max-time = {}\n", patience.as_secs().max(1));
+    fetch(config(url, headers, None) + &limit)
+}
+
+fn fetch(config: String) -> Result<String, String> {
+    let mut ch = spawn(config)?;
     let mut raw = Vec::new();
     if let Some(o) = ch.stdout.as_mut() {
         o.read_to_end(&mut raw)
@@ -172,23 +190,44 @@ pub(crate) fn get(url: &str, headers: &[(String, String)]) -> Result<String, Str
 
 /// A server for tests, on this machine: gives one request after another its text of `answers`,
 /// and leaves the connection open after one marked `true`. Returns its port and the bodies it got.
+/// A request for the model list gets an empty one and uses up no answer.
 #[cfg(test)]
 pub(crate) fn serve(answers: Vec<(String, bool)>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    serve_models("{\"data\":[]}".into(), answers)
+}
+
+/// Like [`serve`], with `models` as the answer to a request for the model list.
+#[cfg(test)]
+pub(crate) fn serve_models(
+    models: String,
+    answers: Vec<(String, bool)>,
+) -> (u16, std::sync::mpsc::Receiver<String>) {
     use std::io::BufRead;
     let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let port = l.local_addr().expect("the port").port();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for (text, open) in answers {
-            let mut s = std::io::BufReader::new(l.accept().expect("a request").0);
-            let (mut line, mut len) = (String::new(), 0);
-            while line != "\r\n" {
-                line.clear();
-                s.read_line(&mut line).expect("a header line");
-                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-                    len = n.trim().parse().expect("a length");
+            let (mut s, len) = loop {
+                let mut s = std::io::BufReader::new(l.accept().expect("a request").0);
+                let (mut first, mut line, mut len) = (String::new(), String::new(), 0);
+                s.read_line(&mut first).expect("the request line");
+                while line != "\r\n" {
+                    line.clear();
+                    s.read_line(&mut line).expect("a header line");
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().expect("a length");
+                    }
                 }
-            }
+                if !first.starts_with("GET ") {
+                    break (s, len);
+                }
+                write!(
+                    s.get_mut(),
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{models}"
+                )
+                .expect("the list goes out");
+            };
             let mut b = vec![0; len];
             s.read_exact(&mut b).expect("the body");
             tx.send(String::from_utf8(b).expect("UTF-8"))

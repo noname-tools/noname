@@ -3,6 +3,7 @@
 //! (`prov`), sessions are JSON lines files that can be resumed.
 
 pub(crate) mod api;
+mod facts;
 pub(crate) mod http;
 mod mcp;
 pub(crate) mod prov;
@@ -2196,6 +2197,7 @@ mod tests {
             api: prov::Api::Openai,
             model: String::new(),
             max_tokens: Ok(None),
+            context: Ok(None),
         };
         let m = advice(&p, 401, "HTTP 401 without a message");
         assert!(m.ends_with("check the variable X_API_KEY"), "{m}");
