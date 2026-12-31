@@ -40,13 +40,6 @@ pub(crate) struct Prompt<'a> {
     /// Current tick, which makes temporary file names unique.
     pub(crate) t: u64,
     /// Effort chosen in noname, or "" for the engine's default.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            dead_code,
-            reason = "only Code Mode reads it, and Code Mode needs a Unix terminal"
-        )
-    )]
     pub(crate) effort: &'a str,
 }
 
@@ -68,6 +61,8 @@ pub(crate) enum Ev {
     User(String),
     /// A permission question about this action; the answer goes to [`Engine::answer`].
     Ask(String),
+    /// The open permission question no longer waits for an answer.
+    Withdraw,
     /// Reply (`think` false) or thinking text under `key`; replaces what `key` showed before.
     Msg {
         key: String,
@@ -373,7 +368,7 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     let cli_args = |args| reg::with_model(reg::file_text(n).as_deref(), args);
     Some(match n {
         "native" => Box::new(native::Native::new(args)),
-        "codex" => Box::new(cli::Cli::new(codex::Codex::default(), cli_args(args))),
+        "codex" => Box::new(codex::Codex::new(cli_args(args))),
         "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), cli_args(args))),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), cli_args(args))),
         _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
@@ -987,6 +982,11 @@ impl App {
                 }));
                 self.ask = Some(self.bs.len() - 1);
             }
+            Ev::Withdraw => {
+                if let Some(B::Ask(a)) = self.ask.take().and_then(|i| self.bs.get_mut(i)) {
+                    a.ans = Some('w');
+                }
+            }
             Ev::Msg { key, think, text } => {
                 let b = if think { B::Th(text) } else { B::T(text) };
                 match self.keys.get(&key).and_then(|&i| self.bs.get_mut(i)) {
@@ -1264,7 +1264,7 @@ mod tests {
     #[test]
     fn clear_forgets_block_keys() {
         let msg = |id: &str, t: &str| json!({"id": id, "type": "agent_message", "text": t});
-        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        let mut a = App::with_engine(codex::exec_engine(vec![])).unwrap();
         a.feed(json!({"type": "item.started", "item": msg("i1", "a")}));
         a.feed(json!({"type": "item.started", "item": msg("i2", "b")}));
         a.cmd("clear");
@@ -1281,7 +1281,7 @@ mod tests {
         let a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         let v = names(&a);
         assert!(v.contains(&"model".to_string()) && v.contains(&"resume".to_string()));
-        assert!(!v.contains(&"effort".to_string()) && !v.contains(&"tasks".to_string()));
+        assert!(v.contains(&"effort".to_string()) && !v.contains(&"tasks".to_string()));
         let a = App::with_engine(by_name("native", vec![]).unwrap()).unwrap();
         assert!(!names(&a).contains(&"resume".to_string()));
     }
@@ -1338,7 +1338,7 @@ mod tests {
     #[test]
     fn huge_numbers_from_codex_and_opencode_do_not_crash() {
         let max = u64::MAX;
-        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        let mut a = App::with_engine(codex::exec_engine(vec![])).unwrap();
         a.t = 10;
         a.feed(
             json!({"type": "turn.completed", "usage": {"input_tokens": max, "output_tokens": 2}}),
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn the_project_is_saved_and_restored_on_an_engine() {
-        let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
+        let mut a = App::with_engine(codex::exec_engine(vec![])).unwrap();
         a.setproj("orchard");
         a.feed(json!({"type": "thread.started", "thread_id": "proj-thread-1"}));
         assert_eq!(

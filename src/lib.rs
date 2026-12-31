@@ -7279,7 +7279,7 @@ mod fix_tests {
     fn a_continued_engine_chat_gets_its_project_back() {
         let codex = |args: &[&str]| {
             let args = args.iter().map(|x| x.to_string()).collect();
-            App::with_engine(engine::by_name("codex", args).unwrap()).unwrap()
+            App::with_engine(engine::codex::exec_engine(args)).unwrap()
         };
         let go = |a: &mut App, id: &str| {
             a.feed(serde_json::json!({"type": "thread.started", "thread_id": id}));

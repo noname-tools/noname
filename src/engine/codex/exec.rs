@@ -1,6 +1,7 @@
 //! Codex without `app-server`: one `codex exec --json` per message, which can never ask. Rewinding
 //! and the session list still go through `app-server`, which `codex exec` has no flag for.
 
+use std::ffi::OsString;
 use std::process::Command;
 
 use serde_json::Value;
@@ -11,9 +12,11 @@ use super::history;
 use super::rpc::Launch;
 use crate::{Ln, St, Tk};
 
-/// Codex as a [`Proto`].
+/// `codex exec` as a [`Proto`].
 #[derive(Default)]
-pub(crate) struct Codex {
+pub(crate) struct Exec {
+    /// The codex to run; the installed one when none is given.
+    program: Option<OsString>,
     /// Whether this turn already showed its error; `error` and `turn.failed` repeat it.
     failed: bool,
     /// The session the last turn ran in.
@@ -22,7 +25,17 @@ pub(crate) struct Codex {
     used: Option<u64>,
 }
 
-impl Proto for Codex {
+impl Exec {
+    /// `codex exec` with the codex at `program`.
+    pub(super) fn with(program: OsString) -> Exec {
+        Exec {
+            program: Some(program),
+            ..Exec::default()
+        }
+    }
+}
+
+impl Proto for Exec {
     const NAME: &'static str = "codex";
 
     fn cfg_model(&self) -> String {
@@ -30,7 +43,8 @@ impl Proto for Codex {
     }
 
     fn build(&self, r: &Req) -> (Command, Option<String>) {
-        build(r)
+        let program = self.program.clone();
+        build(program.unwrap_or_else(|| crate::sys::bin("codex")), r)
     }
 
     fn begin(&mut self, fresh: bool) {
@@ -237,8 +251,8 @@ pub(super) fn cfg_model() -> String {
         .unwrap_or_else(|| "codex".into())
 }
 
-fn build(r: &Req) -> (Command, Option<String>) {
-    let mut cmd = Command::new(crate::sys::bin("codex"));
+fn build(program: OsString, r: &Req) -> (Command, Option<String>) {
+    let mut cmd = Command::new(program);
     cmd.args(["exec", "--json", "--skip-git-repo-check"]);
     match r.p.mode {
         2 => {
@@ -278,7 +292,7 @@ mod tests {
     use super::super::super::cli::Cli;
     use super::*;
 
-    fn args(c: &Cli<Codex>, x: &str) -> (Vec<String>, Option<String>) {
+    fn args(c: &Cli<Exec>, x: &str) -> (Vec<String>, Option<String>) {
         let p = Prompt {
             text: x,
             imgs: &[],
@@ -296,7 +310,7 @@ mod tests {
 
     #[test]
     fn a_turn_shows_its_error_once_and_retries_as_system_lines() {
-        let mut c = Codex::default();
+        let mut c = Exec::default();
         let mut ev = |e: Value| c.parse(&e, &mut None);
         let retry =
             ev(json!({"type": "error", "message": "Reconnecting... 1/5 (stream disconnected)"}));
@@ -315,7 +329,7 @@ mod tests {
 
     #[test]
     fn a_turn_counts_its_own_tokens_and_cached_ones_once() {
-        let mut c = Codex::default();
+        let mut c = Exec::default();
         let mut turn = |fresh, id: &str, inp: u64, out: u64| {
             c.begin(fresh);
             c.parse(
@@ -339,7 +353,7 @@ mod tests {
 
     #[test]
     fn the_prompt_goes_through_stdin() {
-        let mut c = Cli::new(Codex::default(), vec![]);
+        let mut c = Cli::new(Exec::default(), vec![]);
         let (v, i) = args(&c, "-x\nline two");
         assert_eq!(v[..2], ["exec", "--json"]);
         assert_eq!(v[v.len() - 2..], ["--", "-"]);
@@ -355,7 +369,7 @@ mod tests {
 
     #[test]
     fn options_come_before_resume_which_does_not_know_them_all() {
-        let mut c = Cli::new(Codex::default(), vec!["-m".into(), "gpt-x".into()]);
+        let mut c = Cli::new(Exec::default(), vec!["-m".into(), "gpt-x".into()]);
         c.tid = Some("abc".into());
         let (v, _) = args(&c, "x");
         let at = |x: &str| v.iter().position(|a| a == x).unwrap();
