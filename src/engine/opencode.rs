@@ -1,25 +1,33 @@
-//! The opencode engine: one `opencode run --format json` per message.
+//! The opencode engine. noname drives `opencode acp`, see [`Live`]. [`Opencode`], one
+//! `opencode run --format json` per message, takes over when that cannot start.
 
+use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod live;
 mod perm;
+
+pub(crate) use live::Live;
 
 use super::cli::{Proto, Req};
 use super::{Call, Ev, Reply, base, one, sv, tail};
 use crate::{Ln, St, Tk};
 
-/// opencode as a [`Proto`]. Starting one reads opencode's commands in the background.
+/// opencode as a [`Proto`].
 pub(crate) struct Opencode {
     tok: u64,
+    program: String,
 }
 
 impl Opencode {
-    pub(crate) fn new() -> Self {
-        load_cmds();
-        Opencode { tok: 0 }
+    pub(crate) fn at(program: &str) -> Self {
+        Opencode {
+            tok: 0,
+            program: program.to_string(),
+        }
     }
 }
 
@@ -31,7 +39,7 @@ impl Proto for Opencode {
     }
 
     fn build(&self, r: &Req) -> (Command, Option<String>) {
-        build(r, &own())
+        build(&self.program, r, &own(&self.program))
     }
 
     fn begin(&mut self, _fresh: bool) {
@@ -91,35 +99,11 @@ impl Proto for Opencode {
     }
 
     fn rewind(sid: &str, back: usize) -> Result<Option<String>, String> {
-        let r = api(&[
-            "GET",
-            &format!(
-                "/api/session/{sid}/message?type=user&order=desc&limit={}",
-                back + 1
-            ),
-        ])?;
-        let ids: Vec<String> = r["data"]
-            .as_array()
-            .map(|a| a.iter().map(|m| sv(m, "id")).collect())
-            .unwrap_or_default();
-        let Some(m) = cut_at(&ids, back)? else {
-            return Ok(None);
-        };
-        let r = api(&[
-            "POST",
-            &format!("/api/session/{sid}/fork"),
-            "-d",
-            &serde_json::json!({ "before": m }).to_string(),
-        ])?;
-        r["data"]["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(|id| Some(id.to_string()))
-            .ok_or_else(|| "opencode did not name the rewound session".to_string())
+        rewind_session("opencode", sid, back)
     }
 
     fn refuses(&self, s: &str) -> Option<String> {
-        refusal(s, &own())
+        refusal(s, &own(&self.program))
     }
 
     fn command(&mut self, c: &str, arg: &str, args: &mut Vec<String>) -> Reply {
@@ -132,9 +116,9 @@ impl Proto for Opencode {
             }
             return Reply::Model(m);
         }
-        let own = own();
+        let own = own(&self.program);
         if let Some(v) = cli_args(c, arg, own.v2) {
-            run_cli(v, arg.to_string());
+            run_cli(&self.program, v, arg.to_string());
             return Reply::Toast(format!("/{c}: asking opencode..."));
         }
         // opencode knows its own commands and skills (/researcher, ...): let it run them
@@ -155,21 +139,62 @@ impl Proto for Opencode {
     }
 
     fn sessions(cwd: &str) -> Result<Vec<super::Sess>, String> {
-        let mut cmd = Command::new(crate::sys::bin("opencode"));
-        cmd.args(["session", "list", "--format", "json", "-n", "1000"]);
-        // the resume picker waits for it, so a hanging opencode must not keep it empty forever
-        let (ok, o, e) = output(cmd, "opencode session list", Duration::from_secs(10))?;
-        if !ok {
-            return Err(format!("opencode session list failed: {}", one(&e, 160)));
-        }
-        parse_sessions(&o, cwd, super::now_secs()? * 1000)
+        list_sessions("opencode", cwd)
     }
 
     fn commands(&self) -> Vec<(String, String)> {
         let mut v = builtins();
-        v.extend(cmds());
+        v.extend(cmds(&self.program));
         v
     }
+}
+
+/// Forks session `sid` before the oldest of its last `back` turns and returns the fork's id, or
+/// `None` when no turn is left.
+fn rewind_session(program: &str, sid: &str, back: usize) -> Result<Option<String>, String> {
+    let r = api(
+        program,
+        &[
+            "GET",
+            &format!(
+                "/api/session/{sid}/message?type=user&order=desc&limit={}",
+                back + 1
+            ),
+        ],
+    )?;
+    let ids: Vec<String> = r["data"]
+        .as_array()
+        .map(|a| a.iter().map(|m| sv(m, "id")).collect())
+        .unwrap_or_default();
+    let Some(m) = cut_at(&ids, back)? else {
+        return Ok(None);
+    };
+    let r = api(
+        program,
+        &[
+            "POST",
+            &format!("/api/session/{sid}/fork"),
+            "-d",
+            &serde_json::json!({ "before": m }).to_string(),
+        ],
+    )?;
+    r["data"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(|id| Some(id.to_string()))
+        .ok_or_else(|| "opencode did not name the rewound session".to_string())
+}
+
+/// The sessions of folder `cwd`, newest first.
+fn list_sessions(program: &str, cwd: &str) -> Result<Vec<super::Sess>, String> {
+    let mut cmd = Command::new(crate::sys::bin(program));
+    cmd.args(["session", "list", "--format", "json", "-n", "1000"]);
+    // the resume picker waits for it, so a hanging opencode must not keep it empty forever
+    let (ok, o, e) = output(cmd, "opencode session list", Duration::from_secs(10))?;
+    if !ok {
+        return Err(format!("opencode session list failed: {}", one(&e, 160)));
+    }
+    parse_sessions(&o, cwd, super::now_secs()? * 1000)
 }
 
 /// The sessions of folder `cwd` in the JSON of `opencode session list` as (id, title, details),
@@ -311,7 +336,7 @@ struct Cmd {
     how: How,
 }
 
-/// What `load_cmds` found out about the installed opencode.
+/// What `learn` found out about the installed opencode.
 #[derive(Clone, Debug, Default)]
 struct Own {
     /// Whether it is opencode 2 or newer.
@@ -319,42 +344,41 @@ struct Own {
     cmds: Vec<Cmd>,
 }
 
-static OWN: std::sync::Mutex<Own> = std::sync::Mutex::new(Own {
-    v2: false,
-    cmds: vec![],
-});
+static OWN: std::sync::Mutex<BTreeMap<String, Own>> = std::sync::Mutex::new(BTreeMap::new());
 
-/// The state of `load_cmds`; empty before it is done or when it failed.
-fn own() -> Own {
-    OWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// What `learn` found out about `program`; empty before it is done or when it failed.
+fn own(program: &str) -> Own {
+    let learned = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    learned.get(program).cloned().unwrap_or_default()
 }
 
-/// Reads opencode's version and its own commands and skills in the background, about a second,
-/// so the / menu can list them once they are in.
-pub(crate) fn load_cmds() {
-    std::thread::spawn(|| {
-        let run = |a: &[&str]| {
-            let mut c = Command::new(crate::sys::bin("opencode"));
-            c.args(a);
-            // lint-allow(result-to-default): without an answer the menu has no commands of opencode's own
-            output(c, "opencode", Duration::from_secs(20)).map_or(String::new(), |(_, o, _)| o)
-        };
-        let v2 = major(&run(&["--version"])).is_some_and(|m| m >= 2);
-        let config = run(&["debug", "config"]);
-        let cmds = if v2 {
-            let here = std::env::current_dir().unwrap_or_default();
-            let at = format!(
-                "/api/skill?location%5Bdirectory%5D={}",
-                escape(&here.to_string_lossy())
-            );
-            // lint-allow(result-to-default): without the skill list the menu still has the commands
-            let skills = api(&["GET", &at]).unwrap_or_default();
-            cmds2(&config, &skills)
-        } else {
-            parse_cmds(&config, &run(&["debug", "skill"]))
-        };
-        *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Own { v2, cmds };
-    });
+/// Reads the version of the opencode at `program` and its own commands and skills, about a
+/// second, so the / menu can list them once they are in.
+fn learn(program: &str) -> Own {
+    let run = |a: &[&str]| {
+        let mut c = Command::new(crate::sys::bin(program));
+        c.args(a);
+        // lint-allow(result-to-default): without an answer the menu has no commands of opencode's own
+        output(c, "opencode", Duration::from_secs(20)).map_or(String::new(), |(_, o, _)| o)
+    };
+    let v2 = major(&run(&["--version"])).is_some_and(|m| m >= 2);
+    let config = run(&["debug", "config"]);
+    let cmds = if v2 {
+        let here = std::env::current_dir().unwrap_or_default();
+        let at = format!(
+            "/api/skill?location%5Bdirectory%5D={}",
+            escape(&here.to_string_lossy())
+        );
+        // lint-allow(result-to-default): without the skill list the menu still has the commands
+        let skills = api(program, &["GET", &at]).unwrap_or_default();
+        cmds2(&config, &skills)
+    } else {
+        parse_cmds(&config, &run(&["debug", "skill"]))
+    };
+    let own = Own { v2, cmds };
+    let mut learned = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    learned.insert(program.to_string(), own.clone());
+    own
 }
 
 /// The major version in the output of `opencode --version`, `1.2.3` or `opencode v2.4.2`.
@@ -376,8 +400,12 @@ fn escape(s: &str) -> String {
 }
 
 /// The commands and skills found, as (name, description) for the menu.
-pub(crate) fn cmds() -> Vec<(String, String)> {
-    own().cmds.into_iter().map(|c| (c.name, c.desc)).collect()
+pub(crate) fn cmds(program: &str) -> Vec<(String, String)> {
+    own(program)
+        .cmds
+        .into_iter()
+        .map(|c| (c.name, c.desc))
+        .collect()
 }
 
 /// The first JSON value in `t` that starts with `open`; text before it is skipped.
@@ -517,7 +545,7 @@ fn expand(t: &str, a: &str) -> String {
 }
 
 /// The prompt to send for message `x` and the command for `--command`, if it runs with one.
-fn prompt<'a>(x: &'a str, own: &Own) -> (String, Option<&'a str>) {
+fn how_to_send<'a>(x: &'a str, own: &Own) -> (String, Option<&'a str>) {
     let Some((n, a)) = split_cmd(x) else {
         return (x.to_string(), None);
     };
@@ -603,9 +631,10 @@ fn cli_args(c: &str, arg: &str, v2: bool) -> Option<Vec<String>> {
 
 /// Runs `opencode ARGS` in the background (these take one or two seconds); `take_out` hands
 /// the output, cleaned and filtered by `arg`, over once it is in.
-fn run_cli(args: Vec<String>, arg: String) {
+fn run_cli(program: &str, args: Vec<String>, arg: String) {
+    let program = program.to_string();
     std::thread::spawn(move || {
-        let o = Command::new(crate::sys::bin("opencode"))
+        let o = Command::new(crate::sys::bin(&program))
             .args(&args)
             .stdin(std::process::Stdio::null())
             .output();
@@ -732,8 +761,8 @@ pub(crate) fn output(
 }
 
 /// Runs `opencode api ARGS` against opencode's background server and returns its JSON answer.
-fn api(args: &[&str]) -> Result<Value, String> {
-    let mut cmd = Command::new(crate::sys::bin("opencode"));
+fn api(program: &str, args: &[&str]) -> Result<Value, String> {
+    let mut cmd = Command::new(crate::sys::bin(program));
     cmd.arg("api").args(args);
     let (_, o, e) = output(cmd, "opencode api", Duration::from_secs(20))?;
     serde_json::from_str(&o).map_err(|_| {
@@ -757,9 +786,9 @@ pub(crate) fn split_cmd(x: &str) -> Option<(&str, &str)> {
 }
 
 /// One `opencode run` per message, like the Codex engine runs one `codex exec`.
-fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
+fn build(program: &str, r: &Req, own: &Own) -> (Command, Option<String>) {
     let x = r.p.text;
-    let mut cmd = Command::new(crate::sys::bin("opencode"));
+    let mut cmd = Command::new(crate::sys::bin(program));
     cmd.args(["run", "--format", "json", "--thinking"]);
     let tpl = own.template(r.p.text);
     // plan mode keeps its read-only agent whatever the command asks for
@@ -803,7 +832,7 @@ fn build(r: &Req, own: &Own) -> (Command, Option<String>) {
             cmd.args(r.args);
         }
     }
-    let (x, name) = prompt(x, own);
+    let (x, name) = how_to_send(x, own);
     if let Some(n) = name {
         cmd.args(["--command", n]);
     }
@@ -1008,12 +1037,15 @@ mod tests {
                 ("deep", "Dig.")
             ]
         );
-        assert_eq!(prompt("/fruit now", &own), ("Say kiwi: now".into(), None));
-        let (p, flag) = prompt("/deep rust", &own);
-        assert!(p.contains("skill \"deep\"") && p.ends_with("rust") && flag.is_none());
-        assert_eq!(prompt("/init", &own), ("/init".into(), None));
         assert_eq!(
-            prompt("/init x", &Own::default()),
+            how_to_send("/fruit now", &own),
+            ("Say kiwi: now".into(), None)
+        );
+        let (p, flag) = how_to_send("/deep rust", &own);
+        assert!(p.contains("skill \"deep\"") && p.ends_with("rust") && flag.is_none());
+        assert_eq!(how_to_send("/init", &own), ("/init".into(), None));
+        assert_eq!(
+            how_to_send("/init x", &Own::default()),
             ("x".into(), Some("init"))
         );
     }
@@ -1028,7 +1060,7 @@ mod tests {
             v2: true,
             cmds: cmds2(&cfg.to_string(), &Value::Null),
         };
-        let c = Cli::new(Opencode { tok: 0 }, vec!["-m".into(), "x/y".into()]);
+        let c = Cli::new(Opencode::at("opencode"), vec!["-m".into(), "x/y".into()]);
         let args = |mode| {
             let p = Prompt {
                 text: "/look src",
@@ -1044,7 +1076,7 @@ mod tests {
                 p: &p,
                 imgs: &[],
             };
-            let (cmd, _) = build(&r, &own);
+            let (cmd, _) = build("opencode", &r, &own);
             cmd.get_args()
                 .map(|s| s.to_string_lossy().to_string())
                 .collect::<Vec<_>>()
@@ -1159,7 +1191,7 @@ mod tests {
 
     #[test]
     fn command_runs_with_dash_dash_command() {
-        let c = Cli::new(Opencode { tok: 0 }, vec![]);
+        let c = Cli::new(Opencode::at("opencode"), vec![]);
         let a = |x: &str| {
             let p = Prompt {
                 text: x,
@@ -1192,7 +1224,7 @@ mod tests {
 
     #[test]
     fn accept_edits_denies_commands_while_auto_and_bypass_allow_them() {
-        let c = Cli::new(Opencode { tok: 0 }, vec![]);
+        let c = Cli::new(Opencode::at("opencode"), vec![]);
         let run = |mode| {
             let p = Prompt {
                 text: "x",
@@ -1244,7 +1276,7 @@ mod tests {
 
     #[test]
     fn tokens_add_up_to_one_recap() {
-        let mut o = Opencode { tok: 0 };
+        let mut o = Opencode::at("opencode");
         let mut sid = None;
         for n in [100, 1100] {
             o.parse(
@@ -1260,7 +1292,7 @@ mod tests {
 
     #[test]
     fn models_with_a_slash_switches_the_model() {
-        let mut o = Opencode { tok: 0 };
+        let mut o = Opencode::at("opencode");
         let mut args = vec!["-m".to_string(), "a/b".into()];
         assert!(matches!(o.command("models", "x/y", &mut args), Reply::Model(m) if m == "x/y"));
         assert_eq!(args, ["-m", "x/y"]);

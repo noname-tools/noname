@@ -488,7 +488,11 @@ pub(crate) fn by_name(n: &str, args: Vec<String>) -> Option<Box<dyn Engine>> {
     Some(match n {
         "native" => Box::new(native::Native::new(args)),
         "codex" => Box::new(codex::Codex::new(cli_args(args))),
-        "opencode" => Box::new(cli::Cli::new(opencode::Opencode::new(), cli_args(args))),
+        "opencode" => Box::new(opencode::Live::new("opencode", "opencode", cli_args(args))),
+        // the same program as above, under the name its ACP tab of `/model` carries
+        "acp:opencode" if reg::acp_cmd("opencode").as_deref() == Some("opencode acp") => Box::new(
+            opencode::Live::new("acp:opencode", "opencode", cli_args(args)),
+        ),
         "agy" | "antigravity" => Box::new(cli::Cli::new(agy::Agy::default(), cli_args(args))),
         _ if n.starts_with("acp:") => Box::new(acp::Acp::new(&n[4..], args)),
         _ => match reg::get(n)?.kind {
@@ -1509,7 +1513,8 @@ mod tests {
             cached: max,
             usd: None,
         });
-        let mut a = App::with_engine(by_name("opencode", vec![]).unwrap()).unwrap();
+        let run = cli::Cli::new(opencode::Opencode::at("opencode"), vec![]);
+        let mut a = App::with_engine(Box::new(run)).unwrap();
         for tokens in [json!({"input": max, "output": 2}), json!({"total": max})] {
             a.feed(json!({"type": "step_finish", "part": {"tokens": tokens}}));
         }
