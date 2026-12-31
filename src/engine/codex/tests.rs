@@ -7,7 +7,15 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::scratch::Scratch;
 use crate::{App, B, St, Tk};
+
+/// A codex engine that finds no permission rules of the person running the tests.
+fn engine(launch: Launch, args: Vec<String>) -> Codex {
+    let mut e = Codex::launched(launch, args);
+    e.server.cfg = "/nonexistent/noname-rules".into();
+    e
+}
 
 /// Collects what noname writes to app-server.
 #[derive(Clone, Default)]
@@ -68,7 +76,7 @@ fn cwd() -> String {
 /// An app whose codex writes into a sink, asked to initialize (request 1).
 fn wired(mode: usize, args: &[&str], folder: &str) -> (App, Sink) {
     let s = Sink::default();
-    let mut e = Codex::launched(nowhere(), args.iter().map(|a| a.to_string()).collect());
+    let mut e = engine(nowhere(), args.iter().map(|a| a.to_string()).collect());
     e.server.connect(s.clone(), folder);
     let mut a = App::with_engine(Box::new(e)).expect("app");
     a.mode = mode;
@@ -173,7 +181,7 @@ fn mcp_lists_the_servers_codex_reports_and_changes_none() {
 
 #[test]
 fn mcp_says_why_codex_did_not_list_the_servers() {
-    let mut e = Codex::launched(fake("old"), vec![]);
+    let mut e = engine(fake("old"), vec![]);
     assert!(e.lists_mcp());
     assert_eq!(e.mcp(None), None);
     let t0 = Instant::now();
@@ -629,7 +637,7 @@ fn reasoning_streams_and_other_threads_stay_out() {
 #[test]
 fn a_new_thread_hears_the_kept_chat_and_images_go_as_data() {
     let s = Sink::default();
-    let mut e = Codex::launched(nowhere(), vec![]);
+    let mut e = engine(nowhere(), vec![]);
     e.server.connect(s.clone(), &cwd());
     assert_eq!(e.carry("User: one".into()), None);
     let img = [("image/png", b"pixels".to_vec())];
@@ -672,7 +680,7 @@ fn resume_and_extra_arguments_reach_app_server() {
             .iter()
             .any(|t| t.contains("does not take --search"))
     );
-    let e = Codex::launched(nowhere(), args.map(String::from).to_vec());
+    let e = engine(nowhere(), args.map(String::from).to_vec());
     assert_eq!(e.server.launch.args, ["--config", "a=1"]);
 }
 
@@ -710,7 +718,7 @@ fn an_app_server_that_never_answers_is_left_for_exec() {
     };
     let v = e.poll();
     assert!(v.is_empty(), "it still has time");
-    let mut c = Codex::launched(nowhere(), vec![]);
+    let mut c = engine(nowhere(), vec![]);
     c.server.connect(Sink::default(), &cwd());
     c.server.expire();
     let v = c.poll();
@@ -825,7 +833,7 @@ fn until(a: &mut App, done: impl Fn(&App) -> bool) {
 }
 
 fn faked(kind: &str) -> App {
-    let e = Codex::launched(fake(kind), vec![]);
+    let e = engine(fake(kind), vec![]);
     let mut a = App::with_engine(Box::new(e)).expect("app");
     a.mode = 0;
     a
@@ -878,7 +886,7 @@ fn a_codex_without_app_server_runs_exec_and_says_so_once() {
 
 #[test]
 fn a_missing_codex_is_said_without_a_fallback() {
-    let mut a = App::with_engine(Box::new(Codex::launched(nowhere(), vec![]))).expect("app");
+    let mut a = App::with_engine(Box::new(engine(nowhere(), vec![]))).expect("app");
     say(&mut a, "one");
     assert!(!a.busy);
     assert!(
@@ -890,7 +898,7 @@ fn a_missing_codex_is_said_without_a_fallback() {
 
 #[test]
 fn sessions_rewind_and_models_come_from_short_lived_app_servers() {
-    let mut e = Codex::launched(fake("serve"), vec!["-r".into(), "t1".into()]);
+    let mut e = engine(fake("serve"), vec!["-r".into(), "t1".into()]);
     let list = e.sessions().expect("listable")().expect("listed");
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].0, "t2");
@@ -906,4 +914,241 @@ fn sessions_rewind_and_models_come_from_short_lived_app_servers() {
         history::models(&fake("serve")),
         Ok(vec!["m2".into(), "m1".into()])
     );
+}
+
+/// An app like [`running`], whose permission rules for all projects are `rules`.
+fn ruled(mode: usize, rules: Value) -> (App, Sink, Scratch) {
+    let d = Scratch::new("codex-rules");
+    let text = json!({ "permissions": rules }).to_string();
+    std::fs::write(d.join("permissions.json"), text).expect("written");
+    let s = Sink::default();
+    let mut e = engine(nowhere(), vec![]);
+    e.server.cfg = d.path().to_path_buf();
+    e.server.connect(s.clone(), &cwd());
+    let mut a = App::with_engine(Box::new(e)).expect("app");
+    a.mode = mode;
+    say(&mut a, "go");
+    a.feed(json!({"id": 1, "result": {}}));
+    a.feed(json!({"id": 2, "result": {"config": {}}}));
+    a.feed(json!({"id": 3, "result": {"data": []}}));
+    a.feed(json!({"id": 4, "result": {"thread": {"id": "t1"}, "model": "m1"}}));
+    a.feed(json!({"id": 5, "result": {"turn": {"id": "u1"}}}));
+    (a, s, d)
+}
+
+fn request(a: &mut App, id: u64, method: &str, mut params: Value) {
+    params["threadId"] = json!("t1");
+    params["turnId"] = json!("u1");
+    a.feed(json!({"id": id, "method": method, "params": params}));
+}
+
+fn ask_raw(a: &mut App, id: u64, mut params: Value) {
+    params["itemId"] = json!(format!("c{id}"));
+    if params["cwd"].is_null() {
+        params["cwd"] = json!(cwd());
+    }
+    request(a, id, "item/commandExecution/requestApproval", params);
+}
+
+fn blocks(a: &App) -> Vec<(String, St)> {
+    a.bs.iter()
+        .filter_map(|b| match b {
+            B::Tl(t) => Some((t.sum.clone(), t.st)),
+            _ => None,
+        })
+        .collect()
+}
+
+const ACCEPT: &str = "accept";
+const DECLINE: &str = "decline";
+
+fn decision(d: &str) -> Value {
+    json!({ "decision": d })
+}
+
+#[test]
+fn a_deny_rule_refuses_in_every_mode_and_is_named_in_the_chat() {
+    for mode in 0..5 {
+        let (mut a, s, _d) = ruled(mode, json!({"deny": ["Bash(rm *)"]}));
+        let item = json!({"type": "commandExecution", "id": "c7", "status": "inProgress",
+            "command": "/bin/bash -lc 'ls && rm -rf x'", "cwd": cwd()});
+        event(&mut a, "item/started", json!({ "item": item }));
+        ask_command(&mut a, 7, "ls && rm -rf x");
+        assert_eq!(s.answered(7), decision(DECLINE), "mode {mode}");
+        assert!(questions(&a).is_empty(), "mode {mode}");
+        let denied = ("denied by your rule Bash(rm *)".to_string(), St::Err);
+        assert_eq!(blocks(&a), std::slice::from_ref(&denied), "mode {mode}");
+        let mut done = item.clone();
+        done["status"] = json!("declined");
+        event(&mut a, "item/completed", json!({ "item": done }));
+        assert_eq!(blocks(&a), [denied], "mode {mode}");
+        ask_command(&mut a, 8, "rm y");
+        assert!(
+            notes(&a)
+                .iter()
+                .any(|t| t == "denied by your rule Bash(rm *): rm y"),
+            "{:?}",
+            notes(&a)
+        );
+    }
+}
+
+#[test]
+fn a_deny_rule_reads_the_scripts_codex_hands_to_powershell() {
+    let (mut a, s, _d) = ruled(4, json!({"deny": ["Bash(rm *)"]}));
+    for (id, command) in [
+        (7, r#""C:\\Program Files\\pwsh.exe" -Command 'rm -r x'"#),
+        (8, r#"powershell.exe -NoProfile -Command "cd a; rm x""#),
+        (9, r#"pwsh -c 'rm x'"#),
+    ] {
+        ask_raw(&mut a, id, json!({ "command": command }));
+        assert_eq!(s.answered(id), decision(DECLINE), "{command}");
+    }
+}
+
+#[test]
+fn an_ask_rule_asks_in_auto_and_bypass_and_no_answer_outlasts_it() {
+    for mode in [1, 3, 4] {
+        let (mut a, s, _d) = ruled(mode, json!({"ask": ["Bash(git push *)"]}));
+        ask_command(&mut a, 7, "git push origin");
+        assert_eq!(questions(&a).len(), 1, "mode {mode}");
+        assert_eq!(s.answered(7), Value::Null);
+        a.answer('a');
+        assert_eq!(s.answered(7), decision(ACCEPT));
+    }
+}
+
+#[test]
+fn an_allow_rule_approves_one_command_once() {
+    let rules = json!({"allow": ["Bash(touch *)"]});
+    let (mut a, s, _d) = ruled(0, rules.clone());
+    ask_command(&mut a, 7, "touch x");
+    assert_eq!(s.answered(7), decision(ACCEPT));
+    assert!(questions(&a).is_empty());
+    ask_command(&mut a, 8, "touch x && curl example.com");
+    assert_eq!(s.answered(8), Value::Null);
+
+    let (mut a, s, _d) = ruled(2, rules);
+    ask_command(&mut a, 7, "touch x");
+    assert_eq!(s.answered(7), decision(DECLINE), "plan mode");
+}
+
+#[test]
+fn an_allow_rule_leaves_what_is_more_than_the_command_to_the_user() {
+    for more in [
+        json!({"kind": "writeStdin"}),
+        json!({"networkApprovalContext": {"host": "example.com", "protocol": "https"}}),
+        json!({"cwd": "/"}),
+    ] {
+        let (mut a, s, _d) = ruled(0, json!({"allow": ["Bash(touch *)"]}));
+        let mut params = more.clone();
+        params["command"] = json!("/bin/bash -lc 'touch x'");
+        ask_raw(&mut a, 7, params);
+        assert_eq!(s.answered(7), Value::Null, "{more}");
+        assert_eq!(questions(&a).len(), 1, "{more}");
+    }
+}
+
+#[test]
+fn p_writes_the_rule_and_answers_the_waiting_question_it_covers() {
+    let (mut a, s, d) = ruled(0, json!({}));
+    ask_command(&mut a, 7, "touch x");
+    ask_command(&mut a, 8, "touch x");
+    a.answer('p');
+    assert_eq!(s.answered(7), decision(ACCEPT));
+    assert_eq!(s.answered(8), decision(ACCEPT));
+    assert_eq!(questions(&a).len(), 1);
+    let saved: Vec<String> = std::fs::read_dir(d.join("permissions"))
+        .expect("a project file")
+        .map(|f| std::fs::read_to_string(f.expect("entry").path()).expect("readable"))
+        .collect();
+    assert!(saved.concat().contains("Bash(touch x)"), "{saved:?}");
+}
+
+#[test]
+fn rules_judge_every_file_codex_would_change() {
+    let inside = format!("{}/src/new.rs", cwd());
+    let rules = json!({"allow": ["Edit(./src/**)"], "deny": ["Edit(./keep/**)"]});
+    let (mut a, s, _d) = ruled(0, rules.clone());
+    ask_edit(&mut a, 7, &inside);
+    assert_eq!(s.answered(7), decision(ACCEPT));
+    let change = json!({"type": "fileChange", "id": "f8", "status": "inProgress",
+        "changes": [{"path": inside, "diff": "x\n", "kind":
+            {"type": "update", "move_path": format!("{}/keep/it.rs", cwd())}}]});
+    event(&mut a, "item/started", json!({ "item": change }));
+    request(
+        &mut a,
+        8,
+        "item/fileChange/requestApproval",
+        json!({"itemId": "f8"}),
+    );
+    assert_eq!(s.answered(8), decision(DECLINE));
+    request(
+        &mut a,
+        9,
+        "item/fileChange/requestApproval",
+        json!({"itemId": "f7", "grantRoot": cwd()}),
+    );
+    assert_eq!(
+        s.answered(9),
+        Value::Null,
+        "writing a whole folder is asked"
+    );
+}
+
+#[test]
+fn a_read_rule_grants_reading_for_one_turn_and_never_writing() {
+    let inside = format!("{}/docs", cwd());
+    let (mut a, s, _d) = ruled(0, json!({"allow": ["Read", "Edit"]}));
+    let grant = |key: &str| json!({"permissions": {"fileSystem": {key: [inside]}}});
+    request(&mut a, 7, "item/permissions/requestApproval", grant("read"));
+    assert_eq!(s.answered(7)["scope"], "turn");
+    assert_eq!(
+        s.answered(7)["permissions"]["fileSystem"]["read"],
+        json!([inside])
+    );
+    request(
+        &mut a,
+        8,
+        "item/permissions/requestApproval",
+        grant("write"),
+    );
+    assert_eq!(s.answered(8), Value::Null);
+}
+
+#[test]
+fn rules_name_the_mcp_tools_of_codex() {
+    let rules = json!({"allow": ["mcp__fx__echo"], "deny": ["mcp__fx__wipe"]});
+    let (mut a, s, _d) = ruled(0, rules);
+    let call = |tool: &str| {
+        json!({"serverName": "fx", "_meta": {"codex_approval_kind": "mcp_tool_call",
+            "persist": ["session"], "tool_name": tool, "tool_params": {}}})
+    };
+    request(&mut a, 7, "mcpServer/elicitation/request", call("echo"));
+    assert_eq!(s.answered(7), json!({"action": "accept", "content": {}}));
+    request(&mut a, 8, "mcpServer/elicitation/request", call("wipe"));
+    assert_eq!(s.answered(8), json!({"action": "decline"}));
+    assert!(
+        notes(&a)
+            .iter()
+            .any(|t| t.starts_with("denied by your rule mcp__fx__wipe: fx tool wipe")),
+        "{:?}",
+        notes(&a)
+    );
+}
+
+#[test]
+fn a_broken_rules_file_is_said_once_and_only_denies() {
+    let (mut a, s, d) = ruled(0, json!({}));
+    let text = "{\"permissions\": {\"allow\": [\"Bash(touch *)\"], \"deny\": [\"Bash(rm *)\", 1]}}";
+    std::fs::write(d.join("permissions.json"), text).expect("written");
+    ask_command(&mut a, 7, "rm x");
+    assert_eq!(s.answered(7), decision(DECLINE));
+    ask_command(&mut a, 8, "touch x");
+    assert_eq!(s.answered(8), Value::Null);
+    let said =
+        a.bs.iter()
+            .filter(|b| matches!(b, B::T(t) | B::Sys(t) if t.contains("**permissions:**")))
+            .count();
+    assert_eq!(said, 1);
 }

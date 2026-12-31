@@ -1,10 +1,12 @@
 //! The questions codex app-server asks, the one gate each of them passes, and the answers.
+//! noname's permission rules decide at that gate before the permission mode does.
 
 use serde_json::{Value, json};
 
 use super::super::sv;
-use super::items::{short, unwrap_shell};
+use super::items::{one_word, short, unwrap_shell};
 use crate::engine::native::tools::guarded;
+use crate::rules::{self, Act, Gate, Kind, Rules};
 
 /// What a question is about.
 #[derive(Debug, PartialEq)]
@@ -26,23 +28,34 @@ pub(crate) enum Verdict {
     Allow,
     /// Answered no without asking.
     Deny,
+    /// Answered no because of this deny rule.
+    Denied(String),
     /// Shown to the user.
     Ask,
 }
 
 /// Decides about a question before it is shown; `mode` is the permission mode, an index into
-/// `MODES`, as it is now. Every question of codex passes here, so permission rules belong here.
-pub(crate) fn gate(mode: usize, about: &Subject) -> Verdict {
-    match (mode, about) {
-        (3 | 4, _) => Verdict::Allow,
-        (2, Subject::Read(_)) => Verdict::Ask,
-        (2, _) => Verdict::Deny,
+/// `MODES`, as it is now. `wants` is what the question does as `rules` see it: their deny and ask
+/// rules count in every mode, an allow rule only spares the user the question.
+pub(crate) fn gate(mode: usize, about: &Subject, wants: &rules::Request, rules: &Rules) -> Verdict {
+    let mode = rules.mode(mode);
+    let by_mode = match (mode, about) {
+        (3 | 4, _) => Ok(true),
+        (2, Subject::Read(_)) => Ok(false),
+        (2, _) => Err(()),
         (1, Subject::Edit(paths))
-            if !paths.is_empty() && paths.iter().all(|p| guarded(p, &[]).is_none()) =>
+            if !paths.is_empty() && paths.iter().all(|p| guarded(p, rules.extra()).is_none()) =>
         {
-            Verdict::Allow
+            Ok(true)
         }
-        _ => Verdict::Ask,
+        _ => Ok(false),
+    };
+    let ruling = rules.judge(wants, mode);
+    match rules::settle(&ruling, mode, wants.kind == Kind::Reads, by_mode) {
+        Gate::Run => Verdict::Allow,
+        Gate::Ask => Verdict::Ask,
+        Gate::Denied(rule) => Verdict::Denied(rule),
+        Gate::Refused(()) => Verdict::Deny,
     }
 }
 
@@ -67,6 +80,16 @@ pub(super) struct Question {
     pub(super) about: Subject,
     /// The question as the chat shows it: the whole command or every path.
     pub(super) text: String,
+    /// What it does, as the permission rules see it.
+    pub(super) wants: rules::Request,
+    /// Whether its command was taken out of a `sh` wrapper.
+    pub(super) sh: bool,
+    /// The item of the turn it is about.
+    pub(super) item: String,
+    /// The rules "always in this project" would write, once it is on screen.
+    pub(super) save: Vec<String>,
+    /// Whether an ask rule put it on screen, so that no answer may stop codex from asking again.
+    pub(super) insisted: bool,
 }
 
 impl Question {
@@ -114,8 +137,67 @@ pub(super) enum Request {
     },
 }
 
-fn command(p: &Value, cwd: &str) -> (Subject, String) {
-    let cmd = p["command"].as_str().map(unwrap_shell);
+/// What a question is about, how the chat shows it and what the permission rules see.
+type Read = (Subject, String, rules::Request);
+
+/// The commands of the script `cmd` hands to PowerShell, as codex does on Windows, for the deny and
+/// ask rules.
+fn powershell(cmd: &str) -> Vec<String> {
+    let lower = cmd.to_ascii_lowercase();
+    let Some((at, flag)) = [" -command ", " -c "]
+        .iter()
+        .find_map(|f| lower.find(f).map(|at| (at, f.len())))
+    else {
+        return vec![];
+    };
+    let shell = &lower[..at];
+    if !shell.contains("powershell") && !shell.contains("pwsh") {
+        return vec![];
+    }
+    let rest = cmd[at + flag..].trim();
+    let script = one_word(rest).unwrap_or_else(|| rest.trim_matches(['"', '\'']).to_string());
+    let parts = script.split([';', '\n']).map(str::trim);
+    parts.filter(|p| !p.is_empty()).map(String::from).collect()
+}
+
+/// What running the command of the request `p` does. Allow rules only count for a command codex
+/// runs in the thread's folder `cwd`, not for input to a program or for network access.
+fn command_wants(p: &Value, cwd: &str, cmd: Option<&str>, sh: bool) -> rules::Request {
+    let at = sv(p, "cwd");
+    let elsewhere = !at.is_empty() && at != cwd;
+    let mut more = vec![];
+    if let Some(c) = cmd.filter(|_| elsewhere) {
+        more.push(Act::Command(format!("cd \"{at}\" && {c}")));
+    }
+    let run = cmd.map(|c| Act::Command(c.to_string()));
+    let host = p["networkApprovalContext"]["host"].as_str();
+    if host.is_some() || p["kind"] == "writeStdin" {
+        more.extend(run);
+        more.extend(host.map(|h| Act::Fetch(format!("https://{h}"))));
+        return rules::Request {
+            kind: Kind::Other,
+            acts: vec![],
+            more,
+            clear: false,
+        };
+    }
+    more.extend(cmd.into_iter().flat_map(powershell).map(Act::Command));
+    // a line that is not for `sh` may be for PowerShell, which expands `$` also inside quotes
+    let expands = cfg!(windows) && !sh && cmd.is_some_and(|c| c.contains(['$', '`']));
+    let clear = run.is_some() && !elsewhere && !expands;
+    rules::Request {
+        kind: Kind::Runs,
+        acts: run.into_iter().collect(),
+        more,
+        clear,
+    }
+}
+
+fn command(p: &Value, cwd: &str) -> (Read, bool) {
+    let raw = p["command"].as_str();
+    let cmd = raw.map(unwrap_shell);
+    let sh = cmd.as_deref() != raw;
+    let wants = command_wants(p, cwd, cmd.as_deref(), sh);
     let net = &p["networkApprovalContext"];
     let net = net["host"]
         .as_str()
@@ -138,10 +220,10 @@ fn command(p: &Value, cwd: &str) -> (Subject, String) {
         (Some(c), None) => Subject::Command(c),
         (None, None) => Subject::Other(text.clone()),
     };
-    (about, text)
+    ((about, text, wants), sh)
 }
 
-fn edit(p: &Value, files: &[(String, Value)], cwd: &str) -> (Subject, String) {
+fn edit(p: &Value, files: &[(String, Value)], cwd: &str) -> Read {
     let mut paths = vec![];
     let mut lines = vec![];
     let shown = |p: &str| {
@@ -170,7 +252,21 @@ fn edit(p: &Value, files: &[(String, Value)], cwd: &str) -> (Subject, String) {
     if lines.is_empty() {
         lines.push("edit files codex did not name".to_string());
     }
-    (Subject::Edit(paths), lines.join("\n"))
+    let acts = paths
+        .iter()
+        .map(|p| Act::Edit {
+            tool: "Edit",
+            path: p.clone(),
+        })
+        .collect();
+    let clear = !files.is_empty() && p["grantRoot"].is_null();
+    let wants = rules::Request {
+        kind: Kind::Edits,
+        acts,
+        more: vec![],
+        clear,
+    };
+    (Subject::Edit(paths), lines.join("\n"), wants)
 }
 
 /// What the permissions `asked` would allow, a line for each.
@@ -197,7 +293,51 @@ fn grants(asked: &Value) -> Vec<String> {
     v
 }
 
-fn tool(p: &Value) -> (Subject, String) {
+/// What more permissions would let codex do. Only a request to read places it names one by one can
+/// be covered by allow rules.
+fn grant_wants(asked: &Value, about: &Subject) -> rules::Request {
+    let fs = &asked["fileSystem"];
+    let mut paths = vec![];
+    let mut clear = matches!(about, Subject::Read(_)) && asked["network"]["enabled"] != true;
+    for (key, write) in [("read", false), ("write", true)] {
+        for p in fs[key].as_array().into_iter().flatten() {
+            match p.as_str() {
+                Some(p) => paths.push((write, p)),
+                None => clear = false,
+            }
+        }
+    }
+    for e in fs["entries"].as_array().into_iter().flatten() {
+        let path = &e["path"];
+        clear &= path["type"] == "path" && path["path"].is_string();
+        let named = path["path"].as_str().or_else(|| path["pattern"].as_str());
+        paths.extend(named.map(|p| (e["access"] == "write", p)));
+    }
+    let acts: Vec<Act> = paths
+        .into_iter()
+        .map(|(write, path)| {
+            let path = path.to_string();
+            if write {
+                Act::Edit { tool: "Edit", path }
+            } else {
+                Act::Read { tool: "Read", path }
+            }
+        })
+        .collect();
+    let clear = clear && !acts.is_empty();
+    let kind = match about {
+        Subject::Read(_) => Kind::Reads,
+        _ => Kind::Other,
+    };
+    rules::Request {
+        kind,
+        acts,
+        more: vec![],
+        clear,
+    }
+}
+
+fn tool(p: &Value) -> Read {
     let meta = &p["_meta"];
     let args = match &meta["tool_params"] {
         Value::Object(o) if o.is_empty() => String::new(),
@@ -210,7 +350,16 @@ fn tool(p: &Value) -> (Subject, String) {
         sv(meta, "tool_name")
     );
     let text = text.trim_end().to_string();
-    (Subject::Other(text.clone()), text)
+    let (server, name) = (sv(p, "serverName"), sv(meta, "tool_name"));
+    let clear = !server.is_empty() && !name.is_empty();
+    let act = Act::Tool(format!("mcp__{server}__{name}"));
+    let wants = rules::Request {
+        kind: Kind::Other,
+        acts: vec![act],
+        more: vec![],
+        clear,
+    };
+    (Subject::Other(text.clone()), text, wants)
 }
 
 /// Reads the request `method`; `files` are the changes of the item it is about, and `cwd` is
@@ -222,8 +371,13 @@ pub(super) fn read(
     files: &[(String, Value)],
     cwd: &str,
 ) -> Request {
-    let (form, (about, text)) = match method {
-        "item/commandExecution/requestApproval" => (Form::Decision, command(p, cwd)),
+    let mut sh = false;
+    let (form, (about, text, wants)) = match method {
+        "item/commandExecution/requestApproval" => {
+            let (read, unwrapped) = command(p, cwd);
+            sh = unwrapped;
+            (Form::Decision, read)
+        }
         "item/fileChange/requestApproval" => (Form::Decision, edit(p, files, cwd)),
         "item/permissions/requestApproval" => {
             let asked = p["permissions"].clone();
@@ -237,7 +391,8 @@ pub(super) fn read(
                 Some(paths) if !paths.is_empty() => Subject::Read(paths),
                 _ => Subject::Other(text.clone()),
             };
-            (Form::Grant(asked), (about, text))
+            let wants = grant_wants(&asked, &about);
+            (Form::Grant(asked), (about, text, wants))
         }
         "mcpServer/elicitation/request" if p["_meta"]["codex_approval_kind"] == "mcp_tool_call" => {
             let session = p["_meta"]["persist"]
@@ -275,11 +430,21 @@ pub(super) fn read(
             };
         }
     };
+    // only a command or a file change stands or falls with the answer, so only their block says so
+    let item = match wants.kind {
+        Kind::Runs | Kind::Edits => sv(p, "itemId"),
+        _ => String::new(),
+    };
     Request::Question(Question {
         id,
         form,
         about,
         text,
+        wants,
+        sh,
+        item,
+        save: vec![],
+        insisted: false,
     })
 }
 
@@ -432,6 +597,15 @@ mod tests {
         }
     }
 
+    fn without_rules(mode: usize, about: &Subject) -> Verdict {
+        let places = crate::rules::Places {
+            cfg: "/nonexistent/noname-rules".into(),
+            ..crate::rules::Places::here()
+        };
+        let wants = rules::Request::one(Kind::Other, Act::Tool("unnamed".into()));
+        gate(mode, about, &wants, &Rules::load(&places))
+    }
+
     #[test]
     fn the_gate_follows_the_mode() {
         let cwd = std::env::current_dir().expect("a working folder");
@@ -446,15 +620,15 @@ mod tests {
         let cmd = Subject::Command("ls".into());
         let none = Subject::Edit(vec![]);
         for s in [&cmd, &inside, &git, &outside, &none] {
-            assert_eq!(gate(0, s), Verdict::Ask);
-            assert_eq!(gate(2, s), Verdict::Deny);
-            assert_eq!(gate(3, s), Verdict::Allow);
-            assert_eq!(gate(4, s), Verdict::Allow);
+            assert_eq!(without_rules(0, s), Verdict::Ask);
+            assert_eq!(without_rules(2, s), Verdict::Deny);
+            assert_eq!(without_rules(3, s), Verdict::Allow);
+            assert_eq!(without_rules(4, s), Verdict::Allow);
         }
-        assert_eq!(gate(1, &inside), Verdict::Allow);
+        assert_eq!(without_rules(1, &inside), Verdict::Allow);
         for s in [&cmd, &git, &outside, &none] {
-            assert_eq!(gate(1, s), Verdict::Ask);
+            assert_eq!(without_rules(1, s), Verdict::Ask);
         }
-        assert_eq!(gate(2, &Subject::Read(vec![])), Verdict::Ask);
+        assert_eq!(without_rules(2, &Subject::Read(vec![])), Verdict::Ask);
     }
 }

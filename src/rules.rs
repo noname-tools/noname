@@ -636,6 +636,12 @@ impl Rules {
         self.broken.as_deref()
     }
 
+    /// The same rules for a command line that `sh` reads, whatever this system's shell is.
+    pub(crate) fn in_sh(mut self) -> Rules {
+        self.dialect = Dialect::Sh;
+        self
+    }
+
     /// The extra folders that count as part of the project.
     pub(crate) fn extra(&self) -> &[PathBuf] {
         &self.dirs.extra
