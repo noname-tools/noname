@@ -98,6 +98,7 @@ impl Codex {
         let mut v = vec![Ev::Sys(format!(
             "codex app-server does not work here ({why}), so codex cannot ask and runs with codex exec  ·  update codex"
         ))];
+        v.extend(self.server.drop_todo("codex exec cannot do that"));
         if compacting {
             v.extend([
                 Ev::Err("not compacted: codex exec cannot compact".into()),

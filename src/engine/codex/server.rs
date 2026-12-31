@@ -314,11 +314,7 @@ impl Server {
 
     pub(super) fn send(&mut self, p: &Prompt) -> Result<(), String> {
         self.mode = p.mode;
-        let stuck = self
-            .turn
-            .as_ref()
-            .is_some_and(|t| t.stopped.is_some_and(|s| s.elapsed() > STOPPING));
-        if stuck || self.conn.as_mut().is_some_and(Conn::exited) {
+        if self.stuck() || self.conn.as_mut().is_some_and(Conn::exited) {
             self.drop_conn();
         }
         self.queued = Some(Queued::of(p));
@@ -342,6 +338,13 @@ impl Server {
                 Ok(())
             }
         }
+    }
+
+    /// Whether a stopped turn does not end.
+    fn stuck(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|t| t.stopped.is_some_and(|s| s.elapsed() > STOPPING))
     }
 
     pub(super) fn poll(&mut self) -> Vec<Ev> {
@@ -389,17 +392,19 @@ impl Server {
             });
             return vec![];
         }
+        let mut v = self.drop_todo(&why);
         if !busy {
-            return vec![];
+            return v;
         }
         let why = if why.is_empty() {
             why
         } else {
             format!(" ({why})")
         };
-        self.fail(format!(
+        v.extend(self.fail(format!(
             "codex app-server stopped{why}  ·  send the message again"
-        ))
+        )));
+        v
     }
 
     /// Whether the user waits for something.
@@ -577,7 +582,11 @@ impl Server {
                     };
                     let busy = self.busy();
                     self.drop_conn();
-                    if busy { self.fail(what) } else { vec![] }
+                    let mut v = self.drop_todo(&m);
+                    if busy {
+                        v.extend(self.fail(what));
+                    }
+                    v
                 }
                 Want::Turn if self.turn.as_ref().is_some_and(|t| t.req == id) => {
                     let stopped = self.turn.take().is_some_and(|t| t.stopped.is_some());

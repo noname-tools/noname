@@ -29,7 +29,7 @@ pub(super) struct Side {
 
 impl Server {
     fn act(&mut self, a: Action) -> Result<(), String> {
-        if self.conn.as_mut().is_some_and(Conn::exited) {
+        if self.stuck() || self.conn.as_mut().is_some_and(Conn::exited) {
             self.drop_conn();
         }
         if self.conn.is_none() {
@@ -109,6 +109,29 @@ impl Server {
         self.todo.iter().any(|a| matches!(a, Action::Compact))
     }
 
+    /// Gives up what waits for a thread that does not open, and says so with `why`. A compaction
+    /// is a turn and fails as one.
+    pub(in super::super) fn drop_todo(&mut self, why: &str) -> Vec<Ev> {
+        let why = if why.is_empty() {
+            "codex app-server stopped"
+        } else {
+            why
+        };
+        std::mem::take(&mut self.todo)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Compact => None,
+                Action::Name(_) => Some(Ev::Sys(format!(
+                    "codex did not name the session: {why}  ·  try /rename again"
+                ))),
+                Action::Fork(_) => Some(Ev::Sys(format!(
+                    "codex did not copy the session: {why}  ·  try /branch again"
+                ))),
+                Action::Btw { .. } => Some(Ev::SideEnd(Some(why.to_string()))),
+            })
+            .collect()
+    }
+
     /// Runs what waited for the thread.
     pub(super) fn run_todo(&mut self) {
         let settling = self
@@ -123,6 +146,8 @@ impl Server {
         };
         for a in std::mem::take(&mut self.todo) {
             match a {
+                // a stopped turn has to end first, or its end would be taken for this one
+                Action::Compact if self.turn.is_some() => self.todo.push(Action::Compact),
                 Action::Compact => {
                     self.turns += 1;
                     self.tok = 0;
