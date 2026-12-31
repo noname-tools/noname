@@ -330,7 +330,7 @@ Every call of a tool is decided by the [permission rules](chat.md#permission-rul
 | Mode | A call of an MCP tool |
 |---|---|
 | default, accept edits | asks, with the server, the tool and the arguments; `a` allows that tool for the rest of the session |
-| plan | refused |
+| plan | refused, unless an allow rule names the tool |
 | auto, bypass | allowed |
 
 ### With ACP agents

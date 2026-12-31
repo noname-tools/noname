@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::super::{Call, Ev, one, tail};
 use super::{Agent, Native, Turn, tool_is, tools};
 use crate::mcp::{Hub, Tool, clean, visible};
-use crate::rules::{self, Act, Gate, Kind, Request, Ruling};
+use crate::rules::{Act, Gate, Kind, Request, Ruling};
 use crate::{St, Tk};
 
 /// The most images one result brings along, and the largest one in Base64.
@@ -17,14 +17,16 @@ const IMAGE: usize = 5 << 20;
 /// The image types every API takes.
 const TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/// Whether the call of an MCP tool runs in permission mode `mode` (an index of `MODES`):
-/// `Ok(true)` runs it, `Ok(false)` asks first, `Err` refuses with a reason. What a server says
-/// about a tool, such as `readOnlyHint`, does not count.
-fn permission(mode: usize) -> Result<bool, &'static str> {
-    match mode {
-        3 | 4 => Ok(true),
-        2 => Err("plan mode only reads; switch modes with shift+tab"),
-        _ => Ok(false),
+/// What happens to the call of an MCP tool, from what the rules say about it and the permission
+/// mode `mode` (an index of `MODES`). What a server says about a tool, such as `readOnlyHint`, does
+/// not count, so plan mode refuses every call that no allow rule names.
+fn gate(ruling: &Ruling, mode: usize) -> Gate<&'static str> {
+    match ruling {
+        Ruling::Deny(rule) => Gate::Denied(rule.clone()),
+        Ruling::Allow => Gate::Run,
+        _ if mode == 2 => Gate::Refused("plan mode only reads; switch modes with shift+tab"),
+        Ruling::Open if mode >= 3 => Gate::Run,
+        Ruling::Ask(_) | Ruling::Open => Gate::Ask,
     }
 }
 
@@ -201,7 +203,7 @@ impl Turn {
         let mode = rules.mode(self.ctl.mode.load(std::sync::atomic::Ordering::Relaxed));
         let req = Request::one(Kind::Other, Act::Tool(tool.name.clone()));
         let ruling = rules.judge(&req, mode);
-        match rules::settle(&ruling, mode, req.kind == Kind::Reads, permission(mode)) {
+        match gate(&ruling, mode) {
             Gate::Denied(rule) => {
                 let why = format!("the user's permission rule {rule} denies this");
                 return refused(&format!("denied by your rule {rule}"), &why);

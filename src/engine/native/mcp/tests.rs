@@ -175,11 +175,30 @@ fn permission_rules_decide_about_server_tools() {
         (json!({"allow": ["mcp__s__*"]}), 1, 0, "echo: {}"),
         (json!({"allow": ["mcp__other"]}), 0, 1, "echo: {}"),
         (json!({"ask": ["mcp__s__echo"]}), 3, 1, "echo: {}"),
+        (json!({"allow": ["mcp__s"]}), 2, 0, "echo: {}"),
         (
-            json!({"allow": ["mcp__s"]}),
+            json!({"allow": ["mcp__s__fail"]}),
             2,
             0,
             "error: not allowed: plan mode only reads; switch modes with shift+tab",
+        ),
+        (
+            json!({"ask": ["mcp__s"]}),
+            2,
+            0,
+            "error: not allowed: plan mode only reads; switch modes with shift+tab",
+        ),
+        (
+            json!({"allow": ["mcp__s"], "ask": ["mcp__s__echo"]}),
+            0,
+            1,
+            "echo: {}",
+        ),
+        (
+            json!({"allow": ["mcp__s"], "deny": ["mcp__s__echo"]}),
+            2,
+            0,
+            "error: the user's permission rule mcp__s__echo denies this",
         ),
     ] {
         let mut r = Run::new(
@@ -190,6 +209,40 @@ fn permission_rules_decide_about_server_tools() {
         let out = r.turn(mode, 'y');
         assert_eq!(asked(&out).len(), asks, "{lists}");
         assert_eq!(result_of(&r.requests()[1]), result, "{lists}");
+    }
+}
+
+#[test]
+fn a_denied_server_tool_names_the_rule_in_the_chat() {
+    let mut r = Run::new(
+        json!({"s": entry("modern")}),
+        vec![calls("mcp__s__echo", &json!({})), says("done")],
+    );
+    r.rules(json!({"deny": ["mcp__s__echo"]}));
+    let out = r.turn(3, 'y');
+    assert!(
+        seen(&out).contains("denied by your rule mcp__s__echo"),
+        "{}",
+        seen(&out)
+    );
+}
+
+#[test]
+fn a_broken_rules_file_asks_about_a_server_tool_without_offering_a_rule() {
+    for mode in [3, 4] {
+        let mut r = Run::new(
+            json!({"s": entry("modern")}),
+            vec![calls("mcp__s__echo", &json!({})), says("done")],
+        );
+        std::fs::create_dir_all(&r.n.cfg).unwrap();
+        std::fs::write(r.n.cfg.join("permissions.json"), "{ not json").unwrap();
+        let out = r.turn(mode, 'n');
+        assert_eq!(asked(&out).len(), 1, "mode {mode}");
+        assert!(!out.iter().any(|e| matches!(e, Ev::AskRule(..))), "{mode}");
+        assert_eq!(
+            result_of(&r.requests()[1]),
+            "error: the user denied this action"
+        );
     }
 }
 

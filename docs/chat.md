@@ -116,7 +116,7 @@ The permission mode decides how often you are asked. `shift+tab` switches to the
 | auto | Claude Code decides for itself which actions are safe and asks you much less. |
 | bypass | Nothing is asked. The agent can do anything your user account can do. Use it only in a place where mistakes don't matter, like a throwaway container. |
 
-noname's own agent also asks before it reads outside the project or reads a `.env` file, except in auto and bypass, see [engines.md](engines.md#apis-nonames-own-agent). It asks before every call of an [MCP](engines.md#mcp-servers) tool in default and accept edits, unless a [rule](#permission-rules) decides, and refuses it in plan mode. Before it starts a server from a project's `.mcp.json` for the first time, noname asks in every mode, also for ACP agents. [Permission rules](#permission-rules) decide before the mode does.
+noname's own agent also asks before it reads outside the project or reads a `.env` file, except in auto and bypass, see [engines.md](engines.md#apis-nonames-own-agent). It asks before every call of an [MCP](engines.md#mcp-servers) tool in default and accept edits, unless a [rule](#permission-rules) decides. In plan mode it refuses the call unless an allow rule names the tool. Before it starts a server from a project's `.mcp.json` for the first time, noname asks in every mode, also for ACP agents. [Permission rules](#permission-rules) decide before the mode does.
 
 When Claude Code switches the mode itself, for example to plan before a bigger task, noname shows that mode too.
 
@@ -187,7 +187,7 @@ Rules are written as in [Claude Code](https://code.claude.com/docs/en/permission
 
 In a path, `//` starts at the root of the file system, `~/` in your home folder, `./` or nothing in the working folder, and `/` at the top of the project, or in the rules for all projects in noname's config folder. A file name alone, such as `*.pem`, counts at any depth. `!` exceptions are not supported.
 
-**Which rule wins.** Deny goes before ask, ask before allow, and only when no rule names an action does the permission mode decide. Deny and ask rules count in every mode, also auto and bypass. In plan mode an allow rule never lets anything be written or run.
+**Which rule wins.** Deny goes before ask, ask before allow, and only when no rule names an action does the permission mode decide. Deny and ask rules count in every mode, also auto and bypass. In plan mode an allow rule never lets anything be written or run, except that noname's own agent runs a call of an MCP tool that an allow rule names.
 
 **Commands.** A line with several commands (`&&`, `||`, `;`, `|`, `&`, new lines, `(…)`, `$(…)`, backticks) is allowed only when every part is, and one denied part denies all of it. No allow rule matches a line noname cannot take apart for certain, such as one with `<<`, or one longer than 10,000 characters. Allow rules look past `timeout`, `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin`, `noglob`, a bare `xargs` and a few harmless variables such as `RUST_LOG=debug`; deny and ask rules look past much more. A file a command writes to with `>` needs an `Edit` rule of its own, unless accept edits covers it. A `git` command after `cd` asks.
 
