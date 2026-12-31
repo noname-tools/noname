@@ -111,9 +111,8 @@ fn sent(a: &App, w: usize) -> Option<Vec<Span<'static>>> {
     if !a.inp.is_empty() || a.ts == 0 || el >= 12 {
         return None;
     }
-    let sp = h
+    let sp = head(h, w.saturating_sub(4))
         .chars()
-        .take(w.saturating_sub(4))
         .enumerate()
         .map(|(ci, ch)| {
             let r = hsh(ci as u64, 7) % 10;
@@ -188,6 +187,18 @@ fn find_bar(a: &App, q: &str, w: usize) -> Line<'static> {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_message_that_dissolves_is_cut_by_width() {
+        let mut a = App::new();
+        a.hist = vec!["設計資料の確認".repeat(20)];
+        a.ts = 1;
+        for t in 1..13 {
+            a.t = t;
+            let v = sent(&a, 40).unwrap_or_default();
+            assert!(sw(&v) <= 36, "{t}: {}", sw(&v));
+        }
+    }
 
     #[test]
     fn a_search_wider_than_the_bar_keeps_the_cursor_in_the_window() {

@@ -1,6 +1,7 @@
 //! Running background tasks shown under the prompt, with progress bars for agent batches and workflows.
 
 use crate::*;
+use unicode_width::UnicodeWidthStr;
 
 /// Running background tasks under the prompt, like Claude Code shows them: one line per
 /// task, the last activity under it, and a progress bar for workflows and agent batches.
@@ -9,13 +10,6 @@ pub(crate) fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
     if run.is_empty() {
         return;
     }
-    let cut = |s: &str, n: usize| -> String {
-        if s.chars().count() > n {
-            s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
-        } else {
-            s.to_string()
-        }
-    };
     let show = 4;
     for (j, t) in run.iter().take(show).enumerate() {
         let (sym, kn, _) = TKIND[t.kind as usize];
@@ -47,7 +41,10 @@ pub(crate) fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
             let mut l = vec![
                 pad(2),
                 dot,
-                Span::styled(format!(" {:<14} ", cut(&nm, 14)), st(FG()).bold()),
+                Span::styled(
+                    format!(" {} ", padded(&fit_text(&nm, 14, '…'), 14)),
+                    st(FG()).bold(),
+                ),
             ];
             l.extend(pbar(done, t.wf.len(), bw, a.t));
             bt.push(lr(l, rr, w));
@@ -63,7 +60,7 @@ pub(crate) fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
                     format!(
                         "{}{}",
                         if t.wf.is_empty() { "" } else { " · " },
-                        cut(&t.phase, 30)
+                        fit_text(&t.phase, 30, '…')
                     ),
                     st(FA()),
                 ));
@@ -85,7 +82,7 @@ pub(crate) fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
         } else {
             format!("{}   {sx}", m.join(" · "))
         };
-        let d = cut(&t.desc, w.saturating_sub(rt.chars().count() + 18));
+        let d = fit_text(&t.desc, w.saturating_sub(rt.width() + 18), '…');
         let l = vec![
             pad(2),
             dot,
@@ -102,7 +99,7 @@ pub(crate) fn agents(bt: &mut Vec<Line<'static>>, a: &App, w: usize) {
             let s = t.last.lines().next().unwrap_or("");
             bt.push(Line::from(vec![
                 pad(14),
-                Span::styled(cut(s, w.saturating_sub(16)), st(FA())),
+                Span::styled(fit_text(s, w.saturating_sub(16), '…'), st(FA())),
             ]));
         }
     }
@@ -139,4 +136,40 @@ pub(crate) fn agent_batch(ts: &[Task]) -> Vec<&Task> {
         .min();
     t0.map(|t0| ts.iter().filter(ag).filter(|t| t.t0 >= t0).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_text_under_the_prompt_keeps_the_time_in_view() {
+        let wide = "設計資料の確認👨\u{200d}👩\u{200d}👧と更新".repeat(8);
+        let mut a = App::new();
+        a.tasks = vec![
+            Task {
+                kind: 2,
+                desc: wide.clone(),
+                last: wide.clone(),
+                tools: 3,
+                ..Default::default()
+            },
+            Task {
+                kind: 3,
+                name: wide.clone(),
+                phase: wide,
+                wf: vec![(0, 0)],
+                ..Default::default()
+            },
+        ];
+        for w in [60, 61] {
+            let mut v = vec![];
+            agents(&mut v, &a, w);
+            let t: Vec<String> = v.iter().map(ToString::to_string).collect();
+            assert!(v.iter().all(|l| l.width() <= w), "{w}: {t:?}");
+            assert!(t[0].contains('…') && t[0].ends_with("0s"), "{t:?}");
+            assert!(t[1].ends_with('…'), "{t:?}");
+            assert!(t[2].contains('…') && t[2].ends_with("0s"), "{t:?}");
+        }
+    }
 }

@@ -17,6 +17,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
+use unicode_width::UnicodeWidthStr;
 
 use crate::pal::{BASE, CY, FA, FG, GR, L2, LI, MU, PE, RD, WH};
 use crate::sys::Queue;
@@ -1738,7 +1739,7 @@ impl Code {
 
     /// Columns tab `i` takes, with the space on both sides.
     fn tab_width(&self, i: usize) -> usize {
-        unicode_width::UnicodeWidthStr::width(self.tab_label(i).as_str()) + 2
+        self.tab_label(i).width() + 2
     }
 
     fn tab_label(&self, i: usize) -> String {
@@ -2172,13 +2173,13 @@ impl Code {
         let rows: Vec<&Item> = c.shown[off..off + n].iter().map(|&i| &c.items[i]).collect();
         let lw = rows
             .iter()
-            .map(|i| i.label.chars().count())
+            .map(|i| i.label.width())
             .max()
             .unwrap_or(0)
             .min(32);
         let dw = rows
             .iter()
-            .map(|i| i.detail.chars().count())
+            .map(|i| i.detail.width())
             .max()
             .unwrap_or(0)
             .min(30);
@@ -2256,7 +2257,7 @@ impl Code {
             b.set_stringn(x, r.y, "▏", 1, st(LI()));
             let hx = r
                 .right()
-                .saturating_sub(u16::try_from(hint.chars().count() + 1).unwrap_or(0));
+                .saturating_sub(u16::try_from(hint.width() + 1).unwrap_or(0));
             if hx > x + 2 {
                 b.set_stringn(hx, r.y, hint, w, st(FA()));
             }
@@ -2358,13 +2359,13 @@ impl Code {
                 .collect::<Vec<_>>()
                 .join("  ·  ")
         };
-        while right.len() > 1 && join(&right).chars().count() + 40 > w {
+        while right.len() > 1 && join(&right).width() + 40 > w {
             if let Some(i) = right.iter().enumerate().min_by_key(|x| x.1.0).map(|x| x.0) {
                 right.remove(i);
             }
         }
         let rt = join(&right);
-        let rw = rt.chars().count();
+        let rw = rt.width();
         b.set_stringn(
             x0,
             r.y,
@@ -3198,6 +3199,57 @@ mod tests {
             c.msg.as_ref().map(|m| m.0.as_str()),
             Some(crate::img::NO_TEXT)
         );
+    }
+
+    /// The rows of the view drawn at `w` columns, with `chat` as the state of the chat.
+    fn drawn(c: &mut Code, w: u16, chat: &str) -> Vec<String> {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 10))
+            .expect("the test backend cannot fail");
+        t.draw(|f| {
+            c.draw(f, chat);
+        })
+        .expect("the test backend cannot fail");
+        t.backend()
+            .to_string()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn wide_text_on_the_right_of_the_status_line_stays_whole() {
+        let (_s, mut c) = view("ab\n");
+        c.branch = Some("設計資料".into());
+        let v = drawn(&mut c, 120, "確認と更新の作業中");
+        let last = v.last().expect("ten rows");
+        for part in ["⎇ 設計資料", "確認と更新の作業中", "ctrl+q quit"] {
+            assert!(last.contains(part), "{part}: {last:?}");
+        }
+    }
+
+    #[test]
+    fn wide_completions_are_shown_whole_with_their_detail() {
+        let (_s, mut c) = view("\n");
+        let item = |label: &str, detail: &str| Item {
+            label: label.into(),
+            detail: detail.into(),
+            text: String::new(),
+            filter: String::new(),
+            sort: String::new(),
+            over: None,
+        };
+        let b = &c.tabs[0];
+        c.comp = Some(Comp {
+            items: vec![item("設計資料の確認", "型の説明"), item("x", "y")],
+            shown: vec![0, 1],
+            sel: 0,
+            at: b.cur,
+            of: (b.path.clone(), b.rev, b.cur),
+        });
+        let v = drawn(&mut c, 80, "");
+        let row = |s: &str| v.iter().find(|l| l.contains(s)).cloned();
+        let long = row("設計資料の確認").expect("the whole label shows");
+        assert!(long.contains("型の説明"), "{long:?}");
     }
 
     #[test]

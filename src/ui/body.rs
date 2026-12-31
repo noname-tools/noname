@@ -22,22 +22,6 @@ pub(crate) fn gok(b: &B) -> bool {
     matches!(b, B::Tl(t) if matches!(t.k, Tk::Read | Tk::Grep | Tk::Web | Tk::Oth) && t.st != St::Err && t.nm != "askuserquestion")
 }
 
-/// `s` in at most `w` columns, with a `~` where the rest is missing.
-fn fit(s: &str, w: usize) -> String {
-    if s.width() <= w {
-        return s.to_string();
-    }
-    let mut o = String::new();
-    for c in s.chars() {
-        o.push(c);
-        if o.width() >= w {
-            o.pop();
-            break;
-        }
-    }
-    o + "~"
-}
-
 /// Commands in a row from which on they show as one line.
 const BASHRUN: usize = 3;
 
@@ -190,11 +174,7 @@ pub(crate) fn gline(a: &App, ix: &[usize], w: usize) -> Vec<Line<'static>> {
     let mut v = vec![lr(l, r, w)];
     if run && let Some(t) = ts.iter().rev().find(|t| t.st == St::Run) {
         let (c, _) = sy(t.k);
-        let mut s = t.a.clone();
-        let mx = w.saturating_sub(10);
-        if s.chars().count() > mx {
-            s = s.chars().take(mx.saturating_sub(1)).collect::<String>() + "~";
-        }
+        let s = fit_text(&t.a, w.saturating_sub(10), '~');
         v.push(Line::from(vec![
             pad(4),
             Span::styled(format!("{c} "), st(FA())),
@@ -441,7 +421,7 @@ pub(crate) fn part(
                     decode(&t.sum, ef, a.t, sd, st(FA()), &gd())
                 };
                 let x0 = sw(&l);
-                let arg = fit(&t.a, w.saturating_sub(x0 + sw(&r) + 1).max(w / 3));
+                let arg = fit_text(&t.a, w.saturating_sub(x0 + sw(&r) + 1).max(w / 3), '~');
                 l.extend(decode(&arg, ea, a.t, sd, st(FG()), &gd()));
                 let line = lr(l, r, w);
                 if matches!(t.k, Tk::Read | Tk::Edit) && !t.a.is_empty() {
@@ -499,10 +479,7 @@ pub(crate) fn part(
                         .into_iter()
                         .rev()
                     {
-                        let mut x = (*x).clone();
-                        if x.chars().count() > w.saturating_sub(10) {
-                            x = x.chars().take(w.saturating_sub(11)).collect::<String>() + "~";
-                        }
+                        let x = fit_text(x, w.saturating_sub(10), '~');
                         v.push(Line::from(vec![
                             pad(4),
                             Span::styled("| ", st(FA())),
@@ -522,10 +499,7 @@ pub(crate) fn part(
                     }
                     for ln in &t.body[n - k..] {
                         if let Ln::P(x) = ln {
-                            let mut x = x.clone();
-                            if x.chars().count() > w.saturating_sub(8) {
-                                x = x.chars().take(w.saturating_sub(9)).collect::<String>() + "~";
-                            }
+                            let x = fit_text(x, w.saturating_sub(8), '~');
                             let c = if x.contains("FAIL")
                                 || (x.contains("failed") && !x.contains(" 0 failed"))
                                 || x.starts_with("error")
@@ -575,10 +549,7 @@ pub(crate) fn part(
                             Ln::D(n, s) => (fnum(*n), s.clone(), RD(), '-'),
                             Ln::C(n, s) => (fnum(*n), s.clone(), FA(), ' '),
                         };
-                        let mut s = s;
-                        if s.chars().count() > w.saturating_sub(14) {
-                            s = s.chars().take(w.saturating_sub(15)).collect::<String>() + "~";
-                        }
+                        let s = fit_text(&s, w.saturating_sub(14), '~');
                         if t.k == Tk::Grep
                             && let Ln::P(x) = ln
                         {
@@ -715,7 +686,7 @@ pub(crate) fn part(
                         'w' => ("withdrawn", MU()),
                         _ => ("allowed", GR()),
                     };
-                    let cmd = fit(&askline(&k.cmd), w.saturating_sub(11 + t.len()));
+                    let cmd = fit_text(&askline(&k.cmd), w.saturating_sub(11 + t.len()), '~');
                     v.push(lr(
                         vec![
                             pad(2),
@@ -864,6 +835,49 @@ mod group_tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn wide_text_in_tool_rows_is_cut_to_the_width() {
+        let wide = "設計資料の確認👨\u{200d}👩\u{200d}👧と更新".repeat(8);
+        let tool = |k: Tk, st: St, lines: usize| {
+            B::Tl(noname::Tool {
+                k,
+                nm: k.nm().into(),
+                a: wide.clone(),
+                sum: "ok".into(),
+                body: (0..lines).map(|_| Ln::P(wide.clone())).collect(),
+                st,
+                t0: 0,
+                t1: 0,
+            })
+        };
+        let cases = [
+            (
+                vec![tool(Tk::Read, St::Ok, 0), tool(Tk::Read, St::Run, 0)],
+                false,
+                1,
+            ),
+            (vec![tool(Tk::Task, St::Run, 3)], false, 3),
+            (vec![tool(Tk::Bash, St::Ok, 2)], false, 2),
+            (vec![tool(Tk::Oth, St::Ok, 2)], true, 2),
+        ];
+        for (i, (bs, open, cut)) in cases.into_iter().enumerate() {
+            let mut a = App::new();
+            a.bs = bs;
+            a.open = open;
+            a.t = 10_000;
+            for w in [40, 41] {
+                let v = body(&a, w);
+                let t: Vec<String> = v.iter().map(ToString::to_string).collect();
+                let got = t
+                    .iter()
+                    .filter(|l| l.starts_with("    ") && l.ends_with('~'))
+                    .count();
+                assert_eq!(got, cut, "case {i} at {w}: {t:?}");
+                assert!(v.iter().all(|l| l.width() <= w), "case {i} at {w}: {t:?}");
+            }
+        }
     }
 
     fn count(v: &[String], s: &str) -> usize {

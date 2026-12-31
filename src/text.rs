@@ -328,18 +328,13 @@ pub fn askline(s: &str) -> String {
     defang(s).replace('\n', "\u{23ce}")
 }
 
-/// Cuts `s` into rows at most `w` columns wide and keeps every character, unlike `wrap`.
+/// Cuts `s` into rows at most `w` columns wide and keeps every character, unlike `wrap`. A
+/// grapheme, such as a joined emoji, stays in one row.
 pub fn chop(s: &str, w: usize) -> Vec<String> {
     let mut o = vec![];
     let mut l = String::new();
     let mut n = 0;
-    for c in s.chars() {
-        // U+FE0F turns the character before it into an emoji, which is one column wider
-        let x = if c == '\u{fe0f}' {
-            1
-        } else {
-            c.width().unwrap_or(0)
-        };
+    for (c, x) in s.chars().zip(charw(s)) {
         if n + x > w && n > 0 {
             o.push(std::mem::take(&mut l));
             n = 0;
@@ -349,6 +344,64 @@ pub fn chop(s: &str, w: usize) -> Vec<String> {
     }
     o.push(l);
     o
+}
+
+/// The start of `s` that takes at most `w` columns. It ends between two graphemes, so a joined
+/// emoji stays whole, and a control character counts as one column, as in `str::width`.
+pub fn head(s: &str, w: usize) -> &str {
+    let (mut end, mut n) = (0, 0);
+    for part in s.split_inclusive(char::is_control) {
+        let text = part.trim_end_matches(char::is_control);
+        for g in Span::raw(text).styled_graphemes(Style::new()) {
+            n += g.symbol.width();
+            if n > w {
+                return &s[..end];
+            }
+            end += g.symbol.len();
+        }
+        for c in part[text.len()..].chars() {
+            n += 1;
+            if n > w {
+                return &s[..end];
+            }
+            end += c.len_utf8();
+        }
+    }
+    s
+}
+
+/// The end of `s` that takes at most `w` columns, measured and cut like `head`.
+pub fn tail(s: &str, w: usize) -> &str {
+    let ws: Vec<usize> = s
+        .chars()
+        .zip(charw(s))
+        .map(|(c, x)| if c.is_control() { 1 } else { x })
+        .collect();
+    let mut n: usize = ws.iter().sum();
+    if n <= w {
+        return s;
+    }
+    for ((i, _), x) in s.char_indices().zip(ws) {
+        if n <= w && x > 0 {
+            return &s[i..];
+        }
+        n -= x;
+    }
+    ""
+}
+
+/// `s` in at most `w` columns, with `mark` where the rest is missing.
+pub fn fit_text(s: &str, w: usize, mark: char) -> String {
+    if head(s, w).len() == s.len() {
+        s.to_string()
+    } else {
+        format!("{}{mark}", head(s, w.saturating_sub(1)))
+    }
+}
+
+/// `s` followed by the spaces that fill it up to `w` columns, so the next column lines up.
+pub fn padded(s: &str, w: usize) -> String {
+    format!("{s}{}", " ".repeat(w.saturating_sub(s.width())))
 }
 
 /// Drops every control character, for text that goes into the window title.
@@ -408,6 +461,58 @@ mod tests {
                 assert!(n <= w, "{n} > {w}: {sp:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_joined_emoji_is_not_chopped_apart() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(
+            chop(&format!("ab{family}cd"), 4),
+            [format!("ab{family}"), "cd".into()]
+        );
+        assert_eq!(
+            chop(&format!("abc{family}"), 4),
+            ["abc".to_string(), family.into()]
+        );
+    }
+
+    #[test]
+    fn cuts_count_columns_and_keep_graphemes_whole() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let s = format!("a界{family}e\u{301}\u{2764}\u{fe0f}b");
+        for w in 0..12 {
+            for (part, whole) in [
+                (head(&s, w), s.starts_with(head(&s, w))),
+                (tail(&s, w), s.ends_with(tail(&s, w))),
+            ] {
+                assert!(whole && part.width() <= w, "{w}: {part:?}");
+                let halves = part.matches('\u{200d}').count();
+                assert!(halves == 0 || part.contains(family), "{w}: {part:?}");
+                assert!(!part.starts_with(['\u{301}', '\u{fe0f}']), "{w}: {part:?}");
+            }
+            let f = fit_text(&s, w, '~');
+            assert!(f.width() <= w.max(1), "{w}: {f:?}");
+        }
+        assert_eq!(head(&s, 5), format!("a界{family}"));
+        assert_eq!(tail(&s, 3), "\u{2764}\u{fe0f}b");
+        assert_eq!(tail(&s, 4), "e\u{301}\u{2764}\u{fe0f}b");
+    }
+
+    #[test]
+    fn ascii_is_cut_as_by_character_count() {
+        let s = "ab\tcd\nef";
+        for w in 0..10 {
+            let n = w.min(s.len());
+            assert_eq!(head(s, w), &s[..n], "{w}");
+            assert_eq!(tail(s, w), &s[s.len() - n..], "{w}");
+        }
+        assert_eq!(fit_text("abcdef", 6, '~'), "abcdef");
+        assert_eq!(fit_text("abcdef", 5, '…'), "abcd…");
+        assert_eq!(fit_text("abcdef", 0, '…'), "…");
+        assert_eq!(fit_text("", 0, '~'), "");
+        assert_eq!(padded("ab", 4), "ab  ");
+        assert_eq!(padded("界界", 6), "界界  ");
+        assert_eq!(padded("abc", 2), "abc");
     }
 
     #[test]
