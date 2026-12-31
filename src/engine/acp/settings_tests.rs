@@ -135,6 +135,42 @@ fn resume_is_gone_once_the_agent_cannot_list_sessions() {
     assert!(lists(&a));
 }
 
+#[test]
+fn a_named_tool_shows_its_name_and_what_it_works_on() {
+    let (mut a, _) = agent(|_| {});
+    start(&mut a, json!({"sessionId": "s1"}));
+    let cwd = std::env::current_dir().expect("cwd");
+    let update = |a: &mut App, u: Value| {
+        a.feed(json!({"method": "session/update", "params": {"sessionId": "s1", "update": u}}));
+    };
+    update(
+        &mut a,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "c", "name": "shell", "title": "shell",
+            "kind": "execute", "locations": [{"path": cwd}], "rawInput": {}}),
+    );
+    update(
+        &mut a,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "title": "ls -l",
+            "rawInput": {"command": "ls -l"}}),
+    );
+    let call = a.bs.iter().find_map(|b| match b {
+        B::Tl(t) => Some((t.nm.clone(), t.a.clone())),
+        _ => None,
+    });
+    assert_eq!(call, Some(("shell".into(), "ls -l".into())));
+    a.feed(
+        json!({"id": 9, "method": "session/request_permission", "params": {"sessionId": "s1",
+            "toolCall": {"toolCallId": "e", "name": "edit", "title": "note.txt", "kind": "edit",
+                "locations": [{"path": "note.txt"}]},
+            "options": [{"optionId": "once", "kind": "allow_once"}]}}),
+    );
+    let asked = a.bs.iter().find_map(|b| match b {
+        B::Ask(q) => Some(q.cmd.clone()),
+        _ => None,
+    });
+    assert_eq!(asked.as_deref(), Some("edit  note.txt"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_second_process_of_the_agent_lists_the_sessions_of_the_folder() {
