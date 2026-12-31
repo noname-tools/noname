@@ -14,6 +14,7 @@ mod md;
 mod own;
 pub mod perms;
 mod phone;
+mod proc;
 mod proj;
 #[cfg(test)]
 pub(crate) mod scratch;
@@ -4674,7 +4675,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     }
     sys::on_close(bye);
     #[cfg(unix)]
-    sys::on_hard(claude::killnow);
+    sys::on_hard(proc::killnow);
     sys::title_keep();
     enable_raw_mode()?;
     TERM_ON.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4720,7 +4721,7 @@ pub fn run<T: V + Clone>(mut v: T) -> io::Result<()> {
     proj::announce("");
     restore()?;
     sys::opacity_back();
-    claude::buried();
+    proc::buried();
     match r {
         Err(e) => {
             warn(format_args!("noname: {e}"));
@@ -5038,7 +5039,7 @@ fn lp<T: V>(term: &mut Terminal<CrosstermBackend<io::Stdout>>, v: &mut T) -> io:
         {
             let r = handoff(|| {
                 // both work on the same session file
-                claude::buried();
+                proc::buried();
                 claude::interactive(&c, &args)
             });
             a.lback(&c, r);
@@ -5394,7 +5395,7 @@ fn bye() {
     // the children go first and on their own thread: giving back a terminal that was just closed
     // can block in the write, and the two second exit timer would end noname before they are killed
     let k = std::thread::spawn(|| {
-        claude::killall();
+        proc::killall();
         sys::rmtmp(&std::env::temp_dir());
         proj::announce("");
     });
@@ -6068,7 +6069,7 @@ fn saved_model(args: &mut Vec<String>, emodel: String, claude: bool) {
     } else {
         ("-m", &["-m", "--model"])
     };
-    if !emodel.is_empty() && claude::fval(args, names).is_none() {
+    if !emodel.is_empty() && proc::fval(args, names).is_none() {
         args.extend([flag.to_string(), emodel]);
     }
 }

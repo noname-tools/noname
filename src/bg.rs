@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Style};
 
-use crate::engine::claude;
 use crate::pal::{BASE, CY, FA, LI, RD};
+use crate::proc;
 use crate::{grad, hsh, pulse};
 
 const NAMES: &[(&str, &str)] = &[
@@ -320,7 +320,7 @@ impl Bg {
         }
         let ch = c.spawn()?;
         drop(s);
-        claude::track_pid(ch.id() as i32);
+        proc::track_pid(ch.id() as i32);
         let ps = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
         let p2 = ps.clone();
         let mut f = File::from(m.try_clone()?);
@@ -923,7 +923,7 @@ impl Drop for Bg {
     fn drop(&mut self) {
         if let Some(p) = &mut self.pr {
             let id = p.ch.id() as i32;
-            claude::untrack_pid(id);
+            proc::untrack_pid(id);
             crate::sys::term(id);
             for _ in 0..10 {
                 if matches!(p.ch.try_wait(), Ok(Some(_))) {

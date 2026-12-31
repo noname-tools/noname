@@ -10,7 +10,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 use super::{Engine, Ev, Prompt, Reply, spawn_err};
-use crate::engine::claude;
+use crate::proc;
 
 /// The most bytes the engine log holds before it starts over.
 const MAXLOG: u64 = 32 << 20;
@@ -286,7 +286,7 @@ impl<P: Proto> Cli<P> {
 
     fn kill(&mut self) {
         if let Some(mut ch) = self.ch.take() {
-            claude::bury(&mut ch, || ());
+            proc::bury(&mut ch, || ());
         }
         self.rx = None;
         self.drop_imgs();
@@ -306,7 +306,7 @@ impl<P: Proto> Cli<P> {
 impl<P: Proto> Drop for Cli<P> {
     fn drop(&mut self) {
         if let Some(c) = &mut self.ch {
-            claude::bury(c, || ());
+            proc::bury(c, || ());
         }
     }
 }
@@ -359,7 +359,7 @@ impl<P: Proto> Engine for Cli<P> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-        claude::guard_pub(&mut cmd);
+        proc::guard(&mut cmd);
         let mut ch = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
@@ -367,7 +367,7 @@ impl<P: Proto> Engine for Cli<P> {
                 return Err(spawn_err(P::NAME, &e));
             }
         };
-        claude::track_child(&ch);
+        proc::track_child(&ch);
         if let (Some(mut si), Some(p)) = (ch.stdin.take(), inp) {
             thread::spawn(move || {
                 // lint-allow(drop-call-result): a child that closed stdin early explains itself on its output
@@ -452,7 +452,7 @@ impl<P: Proto> Engine for Cli<P> {
     fn ingest(&mut self, e: Value) -> Vec<Ev> {
         if e["type"] == "_eof" {
             let failed = self.ch.take().and_then(|mut ch| {
-                claude::untrack_pid(ch.id() as i32);
+                proc::untrack_pid(ch.id() as i32);
                 match ch.wait() {
                     Ok(s) if s.success() => None,
                     Ok(s) => Some(s.to_string()),

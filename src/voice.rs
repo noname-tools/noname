@@ -312,7 +312,7 @@ impl Rec {
             .spawn()
             // lint-allow(flattened-error): the error type is a String shown to the user
             .map_err(|e| format!("could not record: {e}"))?;
-        crate::engine::claude::track_child(&ch);
+        crate::proc::track_child(&ch);
         Ok(Rec {
             t: Instant::now(),
             ch,
@@ -372,7 +372,7 @@ impl Rec {
     fn reap(mut self) {
         for _ in 0..250 {
             if !matches!(self.ch.try_wait(), Ok(None)) {
-                crate::engine::claude::untrack_pid(self.ch.id() as i32);
+                crate::proc::untrack_pid(self.ch.id() as i32);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -386,7 +386,7 @@ impl Drop for Rec {
         if matches!(self.ch.try_wait(), Ok(None)) {
             let _ = self.ch.kill();
             let _ = self.ch.wait();
-            crate::engine::claude::untrack_pid(self.ch.id() as i32);
+            crate::proc::untrack_pid(self.ch.id() as i32);
             rm(&wav());
         }
         #[cfg(windows)]

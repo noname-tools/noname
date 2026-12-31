@@ -922,6 +922,38 @@ impl App {
         v
     }
 
+    fn subtxt(&mut self, p: &str, s: &str) {
+        let Some(&i) = self.keys.get(p) else {
+            return;
+        };
+        if let Some(B::Tl(t)) = self.bs.get_mut(i) {
+            for l in s.lines().filter(|l| !l.trim().is_empty()) {
+                t.body.push(Ln::C(0, one(l, 200)));
+            }
+            if t.body.len() > 600 {
+                t.body.drain(..t.body.len() - 600);
+            }
+        }
+    }
+
+    fn subact(&mut self, p: &str, line: String) {
+        if let Some(&i) = self.keys.get(p)
+            && let Some(B::Tl(t)) = self.bs.get_mut(i)
+        {
+            t.body.push(Ln::P(one(&line, 200)));
+            if t.body.len() > 600 {
+                t.body.remove(0);
+            }
+        }
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.tool == p) {
+            t.acts.push(one(&line, 200));
+            if t.acts.len() > 50 {
+                t.acts.remove(0);
+            }
+            t.last = one(&line, 200);
+        }
+    }
+
     /// Puts one engine event into the chat.
     pub(crate) fn apply(&mut self, ev: Ev) {
         let now = self.t.max(1);

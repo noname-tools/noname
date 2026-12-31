@@ -418,6 +418,97 @@ pub(crate) fn defang_buf(b: &mut Buffer) {
     }
 }
 
+/// The text of terminal output `s` as it would stay on screen: no escape sequences or control
+/// characters, tabs as spaces, and a line rewritten after a carriage return only once.
+pub(crate) fn strip(s: &str) -> String {
+    let mut o = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                while let Some(&n) = it.peek() {
+                    it.next();
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            } else if matches!(it.peek(), Some(']' | 'P' | 'X' | '^' | '_')) {
+                // OSC (hyperlink, title), DCS, SOS, PM and APC (sixel and kitty images, tmux
+                // passthrough) carry a string that runs to BEL or ESC \
+                it.next();
+                while let Some(n) = it.next() {
+                    if n == '\x07' {
+                        break;
+                    }
+                    if n == '\x1b' {
+                        if it.peek() == Some(&'\\') {
+                            it.next();
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // a charset switch such as ESC ( B has bytes between ESC and its final byte
+                while it.next_if(|n| (' '..='/').contains(n)).is_some() {}
+                it.next();
+            }
+        } else if c == '\r' {
+            // as in a terminal, the line only goes when something comes after the \r
+            if it.peek().is_some_and(|&n| n != '\n' && n != '\r') {
+                if let Some(p) = o.rfind('\n') {
+                    o.truncate(p + 1);
+                } else {
+                    o.clear();
+                }
+            }
+        } else if c == '\t' {
+            o.push_str("    ");
+        } else if !c.is_control() || c == '\n' {
+            o.push(c);
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip;
+
+    #[test]
+    fn osc_sequences_are_removed_whole() {
+        assert_eq!(
+            strip("a\x1b]8;;https://x.y\x1b\\link\x1b]8;;\x1b\\ b"),
+            "alink b"
+        );
+        assert_eq!(strip("\x1b]0;title\x07ok"), "ok");
+        assert_eq!(strip("\x1b[1mbold\x1b[0m"), "bold");
+    }
+
+    #[test]
+    fn strings_of_images_and_passthrough_are_removed_whole() {
+        // a sixel image (DCS), a kitty image (APC) and an OSC 52 wrapped for tmux
+        assert_eq!(strip("a\x1bPq#0;2;0;0;0#0~~\x1b\\b"), "ab");
+        assert_eq!(strip("x\x1b_Gf=24,s=1;AAAA\x1b\\y"), "xy");
+        assert_eq!(strip("1\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\2"), "12");
+        assert_eq!(strip("p\x1b^note\x1b\\q\x1bXs\x1b\\r"), "pqr");
+    }
+
+    #[test]
+    fn charset_escapes_are_removed_whole() {
+        // what tput sgr0 prints for xterm-256color
+        assert_eq!(strip("\x1b[1mbold\x1b(B\x1b[m"), "bold");
+        assert_eq!(strip("a\x1b)0b\x1b7c"), "abc");
+    }
+
+    #[test]
+    fn a_line_stays_until_text_after_a_carriage_return_replaces_it() {
+        assert_eq!(strip("Step 1\rStep 2\rStep 3\r"), "Step 3");
+        assert_eq!(strip("a\r\r\nb\r\r\n"), "a\nb\n");
+        assert_eq!(strip("50%\r100%\r\ndone\r\x1b[K"), "100%\n");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -615,7 +615,7 @@ fn run_cli(args: Vec<String>, arg: String) {
             }
             Err(e) => format!("opencode {}: {e}", args.join(" ")),
         };
-        let t = clean(&args, &arg, &crate::engine::claude::strip_pub(&t));
+        let t = clean(&args, &arg, &crate::text::strip(&t));
         OC_OUT.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     });
 }
@@ -676,11 +676,11 @@ fn output(mut cmd: Command, what: &str, wait: Duration) -> Result<(bool, String,
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::engine::claude::guard_pub(&mut cmd);
+    crate::proc::guard(&mut cmd);
     let mut ch = cmd.spawn().map_err(|e| super::spawn_err("opencode", &e))?;
-    crate::engine::claude::track_child(&ch);
+    crate::proc::track_child(&ch);
     let (Some(mut out), Some(mut err)) = (ch.stdout.take(), ch.stderr.take()) else {
-        crate::engine::claude::reap_pub(&mut ch);
+        crate::proc::reap(&mut ch);
         return Err(format!("{what} has no pipes"));
     };
     let eh = std::thread::spawn(move || {
@@ -707,15 +707,15 @@ fn output(mut cmd: Command, what: &str, wait: Duration) -> Result<(bool, String,
                 Ok(Some(s)) => status = Some(s),
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => {
-                    crate::engine::claude::reap_pub(&mut ch);
+                    crate::proc::reap(&mut ch);
                     return Err(format!("{what}: {e}"));
                 }
             }
         }
     }
     match status {
-        Some(_) => crate::engine::claude::untrack_pid(ch.id() as i32),
-        None => crate::engine::claude::reap_pub(&mut ch),
+        Some(_) => crate::proc::untrack_pid(ch.id() as i32),
+        None => crate::proc::reap(&mut ch),
     }
     match got {
         Ok(Ok((o, e))) => Ok((status.is_some_and(|s| s.success()), o, e)),
@@ -849,7 +849,7 @@ fn tool(p: &Value) -> Option<Ev> {
         "completed" => St::Ok,
         _ => St::Run,
     };
-    let out = crate::engine::claude::strip_pub(&if st == St::Err {
+    let out = crate::text::strip(&if st == St::Err {
         sv(s, "error")
     } else {
         sv(s, "output")

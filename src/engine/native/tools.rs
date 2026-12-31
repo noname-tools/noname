@@ -449,12 +449,12 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::engine::claude::guard_pub(&mut cmd);
+    crate::proc::guard(&mut cmd);
     let mut ch = match cmd.spawn() {
         Ok(ch) => ch,
         Err(e) => return Out::err(format!("shell failed to start: {e}")),
     };
-    crate::engine::claude::track_child(&ch);
+    crate::proc::track_child(&ch);
     let pipe = |r: Option<Box<dyn Read + Send>>| {
         let to = Arc::new(Mutex::new(Kept::default()));
         let kept = to.clone();
@@ -482,11 +482,11 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
             Ok(Some(st)) => break Some(st),
             Ok(None) if stop.load(Ordering::Relaxed) => {
                 stopped = true;
-                crate::engine::claude::reap_pub(&mut ch);
+                crate::proc::reap(&mut ch);
                 break None;
             }
             Ok(None) if t0.elapsed() > Duration::from_secs(secs) => {
-                crate::engine::claude::reap_pub(&mut ch);
+                crate::proc::reap(&mut ch);
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -497,14 +497,14 @@ fn bash(a: &Value, stop: &AtomicBool) -> Out {
     // would hold the output pipes open and the reads below would never end
     #[cfg(unix)]
     crate::sys::kill(ch.id() as i32);
-    crate::engine::claude::untrack_pid(ch.id() as i32);
+    crate::proc::untrack_pid(ch.id() as i32);
     // a daemon that left the group still holds them, so the wait for the rest has an end
     let t1 = Instant::now();
     while !(o.0.is_finished() && e.0.is_finished()) && t1.elapsed() < GRACE {
         std::thread::sleep(Duration::from_millis(5));
     }
     let got = |k: &Mutex<Kept>| k.lock().unwrap_or_else(PoisonError::into_inner).text();
-    let clean = |k: &Mutex<Kept>| crate::engine::claude::strip_pub(&got(k));
+    let clean = |k: &Mutex<Kept>| crate::text::strip(&got(k));
     let (out, er) = (clean(&o.1), clean(&e.1));
     // each keeps its own end, and gets what the other one leaves free
     let room = |other: &str| MAX - other.len().min(MAX / 2);

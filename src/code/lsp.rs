@@ -304,7 +304,7 @@ impl Lsp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = crate::sys::guard(&mut c).spawn()?;
-        crate::engine::claude::track_child(&child);
+        crate::proc::track_child(&child);
         let inp = child
             .stdin
             .take()
@@ -515,9 +515,9 @@ impl Lsp {
             ev.push(Event::Note(
                 "language server stopped: it does not read any more".into(),
             ));
-        } else if crate::engine::claude::exited(&mut self.child) {
+        } else if crate::proc::exited(&mut self.child) {
             #[cfg(unix)]
-            crate::engine::claude::reap_pub(&mut self.child);
+            crate::proc::reap(&mut self.child);
             if let Ok(Some(s)) = self.child.try_wait() {
                 let why = self.err.lock().map(|g| g.clone()).unwrap_or_default();
                 let why = if why.is_empty() { s.to_string() } else { why };
@@ -529,7 +529,7 @@ impl Lsp {
 
     /// Whether the server has exited or stopped reading, so it has to be dropped.
     pub fn dead(&mut self) -> bool {
-        self.inp.stuck() || crate::engine::claude::exited(&mut self.child)
+        self.inp.stuck() || crate::proc::exited(&mut self.child)
     }
 
     /// Sends `shutdown` and `exit`, on which a server also ends what it started outside its process
@@ -678,7 +678,7 @@ impl Drop for Lsp {
     fn drop(&mut self) {
         #[cfg(unix)]
         self.ask_to_quit();
-        crate::engine::claude::bury_after(&mut self.child, QUIT_GRACE, || ());
+        crate::proc::bury_after(&mut self.child, QUIT_GRACE, || ());
     }
 }
 
@@ -928,7 +928,7 @@ mod tests {
                 "{script}: the window waited {:?}",
                 t.elapsed()
             );
-            crate::engine::claude::buried();
+            crate::proc::buried();
             assert!(ends(kid), "{script}: the child runs on");
             assert!(!crate::sys::alive(server), "{script}: nobody waited");
         }
@@ -963,7 +963,7 @@ mod tests {
         l.poll();
         assert!(l.dead());
         drop(l);
-        crate::engine::claude::buried();
+        crate::proc::buried();
         assert!(ends(kid), "the child runs on");
         assert!(!crate::sys::alive(server), "nobody waited");
     }
@@ -976,7 +976,7 @@ mod tests {
             case $(cat) in *'"method":"shutdown"'*'"method":"exit"'*) kill $! ;; esac"#,
         );
         drop(l);
-        crate::engine::claude::buried();
+        crate::proc::buried();
         let ended = ends(kid);
         crate::sys::kill(kid);
         assert!(ended, "the server was not asked to end");
