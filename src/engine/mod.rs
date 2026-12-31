@@ -145,6 +145,17 @@ pub(crate) enum Ev {
     Claude(crate::engine::claude::ClaudeEv),
     /// Index of the running model in the model list.
     ModelIx(usize),
+    /// The tokens the context holds now and the size of the model's window, each where known.
+    Context {
+        used: Option<u64>,
+        window: Option<u64>,
+    },
+    /// A piece of the answer to the `/btw` side question.
+    Side(String),
+    /// The `/btw` side question is over, with why when it got no complete answer.
+    SideEnd(Option<String>),
+    /// The session is a copy of session `from` now.
+    Branched { from: String },
     /// What a turn cost: seconds, new and cached tokens, dollars where known.
     Cost {
         secs: f32,
@@ -152,6 +163,25 @@ pub(crate) enum Ev {
         cached: u64,
         usd: Option<f64>,
     },
+}
+
+/// A command of noname's own that only some engines can do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Can {
+    Compact,
+    Context,
+    Effort,
+    Btw,
+    Rename,
+    Branch,
+}
+
+/// The version of an engine, for `/status`.
+pub(crate) enum Version {
+    Known(String),
+    /// The first line that this program prints with `--version`.
+    Ask(&'static str),
+    Unknown,
 }
 
 /// A past session as (id, title, details) for the resume picker.
@@ -230,6 +260,59 @@ pub(crate) trait Engine {
     fn session(&self) -> Option<String>;
     /// Runs an engine specific slash command `c` with argument `arg`.
     fn command(&mut self, c: &str, arg: &str) -> Reply;
+    /// Whether the engine can do `c`, one of noname's own commands.
+    fn can(&self, _c: Can) -> bool {
+        false
+    }
+    /// Starts summarizing the conversation, keeping above all what `keep` asks for. It reports
+    /// and ends like a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when there is nothing it can start.
+    fn compact(&mut self, _keep: &str) -> Result<(), String> {
+        Err(format!("{} cannot compact its session", self.name()))
+    }
+    /// Reports what fills the context as a chat block.
+    fn context(&mut self) {}
+    /// The user picked another effort level.
+    fn effort_changed(&mut self) {}
+    /// The effort levels the running model takes, empty when it takes none.
+    fn effort_levels(&self) -> Vec<String> {
+        crate::EFF.iter().map(|e| e.to_string()).collect()
+    }
+    /// Asks the side question `q` on a copy of the session, which reports [`Ev::Side`] and
+    /// [`Ev::SideEnd`] and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when the question cannot be asked.
+    fn btw(&mut self, _q: &str, _effort: &str) -> Result<(), String> {
+        Err(format!("{} cannot ask on the side", self.name()))
+    }
+    /// The user closed the side question before its answer was complete.
+    fn btw_close(&mut self) {}
+    /// Names the session `title`; [`Ev::Title`] confirms it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when the session cannot be named.
+    fn rename(&mut self, _title: &str) -> Result<(), String> {
+        Err(format!("{} cannot name its session", self.name()))
+    }
+    /// Goes on in a copy of the session, named `name` unless that is empty; [`Ev::Branched`] says
+    /// when it has.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the chat when the session cannot be copied.
+    fn branch(&mut self, _name: &str) -> Result<(), String> {
+        Err(format!("{} cannot copy its session", self.name()))
+    }
+    /// The engine's version.
+    fn version(&self) -> Version {
+        Version::Unknown
+    }
     /// The engine's own slash commands as (name, description), for the command menu.
     fn commands(&self) -> Vec<(String, String)>;
     /// Whether the engine reports context and limit numbers for the usage bars.
@@ -340,31 +423,39 @@ pub(crate) fn carry_text(kept: &str) -> Option<String> {
 pub(crate) fn skills(dirs: &[std::path::PathBuf]) -> Vec<(String, String, std::path::PathBuf)> {
     let mut v = vec![];
     for d in dirs {
-        // lint-allow(swallowed-error): an environment without a skills folder simply has no skills
-        let Ok(rd) = std::fs::read_dir(d.join(".claude").join("skills")) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let f = e.path().join("SKILL.md");
-            // lint-allow(swallowed-error): a folder without a SKILL.md is not a skill
-            let Ok(t) = std::fs::read_to_string(&f) else {
-                continue;
-            };
-            let field = |k: &str| {
-                t.lines()
-                    .find_map(|l| l.strip_prefix(k))
-                    .map(|x| x.trim().trim_matches('"').to_string())
-            };
-            let name = field("name:").unwrap_or_else(|| e.file_name().to_string_lossy().into());
-            v.push((
-                name,
-                one(&field("description:").unwrap_or_default(), 200),
-                f,
-            ));
-        }
+        skills_in(&d.join(".claude").join("skills"), &mut v);
     }
     v.sort();
     v
+}
+
+/// Adds the skills of the skills folder `folder` to `v`, one folder with a `SKILL.md` each.
+pub(crate) fn skills_in(
+    folder: &std::path::Path,
+    v: &mut Vec<(String, String, std::path::PathBuf)>,
+) {
+    // lint-allow(swallowed-error): a folder that is not there simply has no skills
+    let Ok(rd) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let f = e.path().join("SKILL.md");
+        // lint-allow(swallowed-error): a folder without a SKILL.md is not a skill
+        let Ok(t) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        let field = |k: &str| {
+            t.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .map(|x| x.trim().trim_matches('"').to_string())
+        };
+        let name = field("name:").unwrap_or_else(|| e.file_name().to_string_lossy().into());
+        v.push((
+            name,
+            one(&field("description:").unwrap_or_default(), 200),
+            f,
+        ));
+    }
 }
 
 /// The skills as text for a model: when to use them and where each `SKILL.md` is.
@@ -787,6 +878,7 @@ impl App {
             self.h5 = -1.0;
             self.d7 = -1.0;
         }
+        self.fresh_counts();
         self.lgone("stopped: switched to another engine");
         self.effs = String::new();
         self.en = Some(e);
@@ -906,6 +998,7 @@ impl App {
         self.todo.clear();
         self.carry = None;
         self.snaps.clear();
+        self.fresh_counts();
         self.noproj = false;
         self.tc = self.t;
     }
@@ -1069,6 +1162,7 @@ impl App {
             Ev::Sys(t) => self.bs.push(B::Sys(t)),
             Ev::Err(t) => self.fail(t),
             Ev::Recap { tok, secs } => {
+                self.stok = self.stok.saturating_add(tok);
                 let secs = secs.unwrap_or((self.t - self.t0) as f32 * 0.033);
                 self.bs
                     .push(B::Rc(format!("{secs:.1}s  ·  {} tok", tokens(tok)), now));
@@ -1088,6 +1182,10 @@ impl App {
                 }
             }
             Ev::Title(t) => self.stitle = t,
+            Ev::Context { used, window } => self.set_context(used, window),
+            Ev::Side(t) => self.side_piece(&t),
+            Ev::SideEnd(why) => self.side_end(why),
+            Ev::Branched { from } => self.branched(&from),
             Ev::Retract { keys } => {
                 for k in keys {
                     if let Some(B::T(t) | B::Th(t)) =
