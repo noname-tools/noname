@@ -278,7 +278,7 @@ pub(crate) fn label(n: &str, a: &Value) -> (Tk, String) {
     }
 }
 
-fn cap(mut s: String) -> String {
+pub(super) fn cap(mut s: String) -> String {
     if s.len() > MAX {
         let mut i = MAX;
         while !s.is_char_boundary(i) {

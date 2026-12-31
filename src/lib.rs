@@ -3039,7 +3039,7 @@ impl App {
                 self.pk = None;
                 self.seteffort(&key);
             }
-            2 => self.mcpact(&key, alt),
+            2 => self.mcppick(&key, alt),
             6 => {
                 self.pk = None;
                 self.lprofile(&key);

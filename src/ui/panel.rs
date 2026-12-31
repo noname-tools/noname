@@ -495,6 +495,13 @@ pub(crate) fn panels(a: &App, w: usize, rows: u16) -> Vec<Line<'static>> {
                     Span::styled(rt.clone(), st(if on { MU() } else { rc })),
                 ]));
             }
+            if p.kind == 2 {
+                let log = p.pages.get(p.sel).map_or(&[][..], Vec::as_slice);
+                for (_, l) in log.iter().skip(log.len().saturating_sub(4)) {
+                    let l = fit_text(l, w.saturating_sub(4), '~');
+                    extra.push(Line::from(vec![pad(2), Span::styled(l, st(FA()))]));
+                }
+            }
             if p.kind == 7 || p.kind == 8 {
                 let what = if p.kind == 8 { "start with" } else { "switch" };
                 extra.push(Line::from(Span::styled(
@@ -857,6 +864,31 @@ mod tests {
 
     fn text(v: &[Line]) -> Vec<String> {
         v.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_mcp_panel_shows_the_last_stderr_lines_of_the_selected_server() {
+        let mut a = App::new();
+        let log = |n: &str| (0..6).map(|i| (' ', format!("{n} line {i}"))).collect();
+        a.pk = Some(noname::Pk {
+            kind: 2,
+            title: "mcp".into(),
+            items: ["one", "two"]
+                .map(|n| (n.into(), "failed".into(), n.into()))
+                .into(),
+            pages: vec![log("one"), log("two")],
+            sel: 1,
+            ..Default::default()
+        });
+        let shown = text(&panels(&a, 80, 40)).join("\n");
+        assert!(
+            shown.contains("two line 2") && shown.contains("two line 5"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("two line 1") && !shown.contains("one line"),
+            "{shown}"
+        );
     }
 
     /// An app with one panel open, by the panel's title.
