@@ -309,6 +309,10 @@ pub(crate) trait Engine {
     fn branch(&mut self, _name: &str) -> Result<(), String> {
         Err(format!("{} cannot copy its session", self.name()))
     }
+    /// The names of the MCP servers the engine's session uses, for `/status`.
+    fn mcp_servers(&self) -> Vec<String> {
+        vec![]
+    }
     /// The engine's version.
     fn version(&self) -> Version {
         Version::Unknown
