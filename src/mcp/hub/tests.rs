@@ -83,11 +83,13 @@ fn a_modern_http_request_says_in_its_headers_what_it_is() {
     );
     call(&h, "region", json!({"where": "us west"})).unwrap();
     let seen = w.seen.lock().unwrap().clone();
-    let (head, body) = seen.last().unwrap();
+    let (head, body) = seen
+        .iter()
+        .find(|(head, _)| head.contains("Mcp-Method: tools/call"))
+        .unwrap();
     for line in [
         "Authorization: Bearer sk-header-secret",
         "MCP-Protocol-Version: 2026-07-28",
-        "Mcp-Method: tools/call",
         "Mcp-Name: region",
         "Mcp-Param-Region: us west",
     ] {
