@@ -80,7 +80,6 @@ impl Conn {
         });
         thread::spawn(move || {
             let note = |t: String| {
-                // the receiver is gone only when the engine was dropped
                 let _ = tx.send(json!({"_note": t}));
             };
             let mut log = Log::from_env(&note);
@@ -92,7 +91,6 @@ impl Conn {
                     return;
                 }
             }
-            // why it ended is on stderr, which has to be read to its end first
             let _ = stderr.join();
             let _ = tx.send(json!({"_eof": true}));
         });
@@ -205,7 +203,6 @@ pub(super) fn hello() -> Value {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        // closing its stdin asks it to quit
         self.out = None;
         if let Some(mut ch) = self.child.take() {
             proc::bury(&mut ch, || ());
