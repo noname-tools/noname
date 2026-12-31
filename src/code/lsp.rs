@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -240,6 +241,11 @@ fn frame(v: &Value) -> Vec<u8> {
     o
 }
 
+const QUIT_GRACE: Duration = if cfg!(unix) {
+    Duration::from_secs(1)
+} else {
+    Duration::ZERO
+};
 const MAXMSG: usize = 64 << 20;
 const MAXHEAD: u64 = 8192;
 
@@ -506,27 +512,39 @@ impl Lsp {
             }
         }
         if self.inp.stuck() {
-            // reaped at once, so that `dead` says so in the same tick
-            if let Err(e) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
-                ev.push(Event::Note(format!(
-                    "language server: {}",
-                    crate::sys::why(&e)
-                )));
-            }
             ev.push(Event::Note(
                 "language server stopped: it does not read any more".into(),
             ));
-        } else if let Ok(Some(s)) = self.child.try_wait() {
-            let why = self.err.lock().map(|g| g.clone()).unwrap_or_default();
-            let why = if why.is_empty() { s.to_string() } else { why };
-            ev.push(Event::Note(format!("language server stopped: {why}")));
+        } else if crate::engine::claude::exited(&mut self.child) {
+            #[cfg(unix)]
+            crate::engine::claude::reap_pub(&mut self.child);
+            if let Ok(Some(s)) = self.child.try_wait() {
+                let why = self.err.lock().map(|g| g.clone()).unwrap_or_default();
+                let why = if why.is_empty() { s.to_string() } else { why };
+                ev.push(Event::Note(format!("language server stopped: {why}")));
+            }
         }
         ev
     }
 
-    /// Whether the server process has exited.
+    /// Whether the server has exited or stopped reading, so it has to be dropped.
     pub fn dead(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        self.inp.stuck() || crate::engine::claude::exited(&mut self.child)
+    }
+
+    /// Sends `shutdown` and `exit`, on which a server also ends what it started outside its process
+    /// group, as rust-analyzer does with `cargo check`.
+    #[cfg(unix)]
+    fn ask_to_quit(&mut self) {
+        self.id += 1;
+        for v in [
+            json!({"jsonrpc": "2.0", "id": self.id, "method": "shutdown"}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ] {
+            if self.write(&v).is_err() {
+                return;
+            }
+        }
     }
 
     fn handle(&mut self, v: &Value) -> Option<Event> {
@@ -658,8 +676,9 @@ impl Lsp {
 
 impl Drop for Lsp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        crate::engine::claude::untrack_pid(i32::try_from(self.child.id()).unwrap_or(0));
+        #[cfg(unix)]
+        self.ask_to_quit();
+        crate::engine::claude::bury_after(&mut self.child, QUIT_GRACE, || ());
     }
 }
 
@@ -861,6 +880,106 @@ mod tests {
             "{ev:?}"
         );
         assert!(l.dead());
+    }
+
+    /// A server run by `sh`, and the process whose id its script wrote to the file `kid`.
+    #[cfg(unix)]
+    fn with_child(script: &str) -> (crate::scratch::Scratch, Lsp, i32) {
+        let s = crate::scratch::Scratch::new("lsp");
+        let l = Lsp::start(&["sh", "-c", script], s.path()).unwrap();
+        let t = std::time::Instant::now();
+        loop {
+            let kid = std::fs::read_to_string(s.join("kid")).unwrap_or_default();
+            if let Some(kid) = kid.strip_suffix('\n') {
+                return (s, l, kid.parse().unwrap());
+            }
+            assert!(t.elapsed().as_secs() < 30, "the server started no child");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn ends(id: i32) -> bool {
+        let t = std::time::Instant::now();
+        while crate::sys::alive(id) && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !crate::sys::alive(id)
+    }
+
+    #[cfg(unix)]
+    fn pid(l: &Lsp) -> i32 {
+        i32::try_from(l.child.id()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_server_ends_its_group_and_waits_for_it() {
+        for script in [
+            "sleep 60 & echo $! > kid; wait",
+            "trap '' TERM; sleep 60 & echo $! > kid; wait",
+        ] {
+            let (_s, l, kid) = with_child(script);
+            let server = pid(&l);
+            let t = std::time::Instant::now();
+            drop(l);
+            assert!(
+                t.elapsed() < std::time::Duration::from_millis(500),
+                "{script}: the window waited {:?}",
+                t.elapsed()
+            );
+            crate::engine::claude::buried();
+            assert!(ends(kid), "{script}: the child runs on");
+            assert!(!crate::sys::alive(server), "{script}: nobody waited");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_exited_by_itself_leaves_no_child_behind() {
+        let (_s, mut l, kid) = with_child("sleep 60 & echo $! > kid; exit 3");
+        let server = pid(&l);
+        let t = std::time::Instant::now();
+        let mut ev = Vec::new();
+        while ev.is_empty() && t.elapsed().as_secs() < 30 {
+            ev = l.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(&ev[..], [Event::Note(m)] if m.ends_with("exit status: 3")),
+            "{ev:?}"
+        );
+        assert!(l.dead());
+        assert!(ends(kid), "the child runs on");
+        assert!(!crate::sys::alive(server), "nobody waited");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_server_takes_its_child_with_it() {
+        let (_s, mut l, kid) = with_child("sleep 60 & echo $! > kid; wait");
+        let server = pid(&l);
+        l.inp = Pipe::hung();
+        l.poll();
+        assert!(l.dead());
+        drop(l);
+        crate::engine::claude::buried();
+        assert!(ends(kid), "the child runs on");
+        assert!(!crate::sys::alive(server), "nobody waited");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_is_asked_to_end_so_it_can_stop_what_left_its_group() {
+        let (_s, l, kid) = with_child(
+            r#"setsid sleep 60 >/dev/null 2>&1 & echo $! > kid
+            case $(cat) in *'"method":"shutdown"'*'"method":"exit"'*) kill $! ;; esac"#,
+        );
+        drop(l);
+        crate::engine::claude::buried();
+        let ended = ends(kid);
+        crate::sys::kill(kid);
+        assert!(ended, "the server was not asked to end");
     }
 
     #[test]
