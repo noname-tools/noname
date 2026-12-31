@@ -28,7 +28,7 @@ These files are written by the `/noname` panel. [settings.md](settings.md) expla
 |---|---|---|
 | `autoupdate` | update track: `stable`, `nightly` or `off` | `nightly` |
 | `theme` | theme name | `tokyo-night` |
-| `model` | default engine and model, separated by a space; no file means Claude | `openrouter qwen/qwen3-coder` |
+| `model` | default engine and model, separated by a space; no file means Claude | `native openrouter/qwen/qwen3-coder` |
 | `permission` | default permission mode | `accept edits` |
 | `effort` | default effort for Claude: `low`, `medium`, `high`, `xhigh` or `max`; no file means Claude's own | `high` |
 | `background` | background name, or `off` | `snow` |
