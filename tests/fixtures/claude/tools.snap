@@ -62,6 +62,7 @@
             grant: [
                 "mode accept edits  ·  for this session",
             ],
+            save: [],
         },
     ),
     T(

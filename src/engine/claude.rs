@@ -3633,6 +3633,7 @@ impl App {
                 cmd: m.what,
                 ans: None,
                 grant: vec![],
+                save: vec![],
             }));
         }
         let n = m.opts.len();
@@ -3854,6 +3855,7 @@ impl App {
                 cmd: request(&name, &r["input"]),
                 ans: None,
                 grant,
+                save: vec![],
             }));
             self.ask = Some(self.bs.len() - 1);
             if let Some(l) = cl(&mut self.en) {

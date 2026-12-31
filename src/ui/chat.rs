@@ -266,6 +266,22 @@ mod tests {
     }
 
     #[test]
+    fn a_question_shows_the_rule_p_would_write() {
+        let mut a = asking("cargo test -p x");
+        let s = screen(&mut view(), &mut a, 80, 24).concat();
+        assert!(!s.contains("[p]") && s.contains("[a] always allow"), "{s}");
+        if let Some(B::Ask(k)) = a.bs.first_mut() {
+            k.save = vec!["Bash(cargo test *)".into()];
+        }
+        let rows = screen(&mut view(), &mut a, 80, 24);
+        let at = rows
+            .iter()
+            .position(|r| r.contains("[p] always in this project:"))
+            .expect("the row for p");
+        assert!(rows[at + 1].contains("Bash(cargo test *)"), "{rows:?}");
+    }
+
+    #[test]
     fn a_withdrawn_request_is_not_called_denied() {
         let mut a = asking("ls");
         if let Some(B::Ask(k)) = a.bs.first_mut() {

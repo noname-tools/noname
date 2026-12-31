@@ -18,8 +18,8 @@ mod own;
 pub mod perms;
 mod phone;
 mod proc;
-mod rules;
 mod proj;
+mod rules;
 #[cfg(test)]
 pub(crate) mod scratch;
 mod snap;
@@ -602,10 +602,13 @@ pub struct Tool {
 pub struct Ask {
     /// The command that needs permission.
     pub cmd: String,
-    /// The answer given: `y` yes, `n` no, `a` yes and always; `None` while waiting.
+    /// The answer given: `y` yes, `n` no, `a` yes and always, `p` yes and always in this project;
+    /// `None` while waiting.
     pub ans: Option<char>,
     /// What `a` allows from now on, one entry per line; empty when the engine does not say.
     pub grant: Vec<String>,
+    /// The rules `p` writes for this project; empty when `p` is not offered.
+    pub save: Vec<String>,
 }
 
 /// One question of a question dialog.
@@ -1709,7 +1712,20 @@ impl App {
         self.h5 = (self.h5 + 0.005).min(99.0);
     }
 
-    /// Answers the pending permission question with `y` (yes), `n` (no) or `a` (yes and always).
+    /// Whether the key `c` answers the open permission question.
+    fn answers(&self, c: char) -> bool {
+        match c {
+            'y' | 'n' | 'a' => true,
+            'p' => matches!(
+                self.ask.and_then(|i| self.bs.get(i)),
+                Some(B::Ask(a)) if !a.save.is_empty()
+            ),
+            _ => false,
+        }
+    }
+
+    /// Answers the pending permission question with `y` (yes), `n` (no), `a` (yes and always) or
+    /// `p` (yes and always in this project).
     pub fn answer(&mut self, c: char) {
         if self.en.is_some() {
             self.eanswer(c);
@@ -4282,7 +4298,7 @@ impl App {
                     && self.ask.is_some()
                     && self.inp.is_empty()
                     && self.armed()
-                    && matches!(c, 'y' | 'n' | 'a') =>
+                    && self.answers(c) =>
             {
                 self.answer(c)
             }
