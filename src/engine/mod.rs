@@ -233,7 +233,8 @@ pub(crate) trait Engine {
     fn commands(&self) -> Vec<(String, String)>;
     /// Whether the engine reports context and limit numbers for the usage bars.
     fn limits(&self) -> bool;
-    /// Whether [`Engine::sessions`] can list past sessions for the resume picker.
+    /// Whether `/resume` can offer past sessions: the engine lists them with [`Engine::sessions`], or,
+    /// for Claude, noname reads its transcripts.
     fn lists_sessions(&self) -> bool {
         false
     }
@@ -835,26 +836,6 @@ impl App {
         };
         match (c, rep) {
             (_, Reply::Claude) => self.lcmd(r),
-            ("clear" | "new", _) => {
-                if let Some(e) = &mut self.en {
-                    e.stop();
-                    e.reset();
-                }
-                self.eclear();
-            }
-            ("resume" | "continue", _) if arg.trim().is_empty() => self.eresume(),
-            ("resume", _) if !arg.trim().is_empty() => {
-                let id = arg.trim();
-                let Some(e) = &mut self.en else { return };
-                e.resume(id);
-                // an engine that finds no such session says so and stays in its own
-                if e.session().as_deref() == Some(id) {
-                    self.mname = e.model();
-                    self.eclear();
-                    self.proj_of(id);
-                    self.toast("next message resumes that session");
-                }
-            }
             ("quit" | "exit", _) => self.leave(),
             (_, Reply::Toast(t)) => self.toast(t),
             (_, Reply::Send(s)) => self.esubmit(s),
@@ -862,8 +843,17 @@ impl App {
                 self.toast(format!("next message runs on {m}"));
                 self.mname = m;
             }
-            (_, Reply::Unknown) => self.toast(format!("/{c} is not available with {}", self.eng())),
+            (_, Reply::Unknown) => self.unavailable(c),
         }
+    }
+
+    /// `/clear` of an engine other than Claude: forgets its session and empties the chat.
+    pub(crate) fn eanew(&mut self) {
+        if let Some(e) = &mut self.en {
+            e.stop();
+            e.reset();
+        }
+        self.eclear();
     }
 
     /// Empties the chat for another session, which ends the turn that ran in the old one.
@@ -879,15 +869,27 @@ impl App {
         self.tc = self.t;
     }
 
-    /// Opens the resume picker with the engine's past sessions.
-    fn eresume(&mut self) {
-        let Some(e) = &self.en else { return };
-        let got = if e.lists_sessions() {
-            e.sessions()
-        } else {
-            Err(format!("/resume is not available with {}", e.name()))
-        };
-        match got {
+    /// `/resume` of an engine other than Claude: goes to the session `id`, or without one opens the
+    /// picker with the engine's past sessions.
+    pub(crate) fn eresume(&mut self, id: &str) {
+        let id = id.trim();
+        let Some(e) = &mut self.en else { return };
+        if !id.is_empty() {
+            e.resume(id);
+            // an engine that finds no such session says so and stays in its own
+            if e.session().as_deref() == Some(id) {
+                self.mname = e.model();
+                self.eclear();
+                self.proj_of(id);
+                self.toast("next message resumes that session");
+            }
+            return;
+        }
+        if !e.lists_sessions() {
+            self.unavailable("resume");
+            return;
+        }
+        match e.sessions() {
             Ok(list) => self.rsopen(list),
             Err(m) => self.toast(m),
         }
@@ -908,18 +910,6 @@ impl App {
         for ev in evs {
             self.apply(ev);
         }
-    }
-
-    /// The engine's commands for the `/` menu, after `clear`.
-    pub(crate) fn ecmds(&self) -> Vec<(String, String)> {
-        let mut v = vec![(
-            "clear".to_string(),
-            format!("start a new {} thread", self.eng()),
-        )];
-        if let Some(e) = &self.en {
-            v.extend(e.commands());
-        }
-        v
     }
 
     fn subtxt(&mut self, p: &str, s: &str) {
@@ -1247,7 +1237,7 @@ mod tests {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         a.feed(json!({"type": "item.started", "item": msg("i1", "a")}));
         a.feed(json!({"type": "item.started", "item": msg("i2", "b")}));
-        a.ecmd("clear");
+        a.cmd("clear");
         assert!(a.bs.is_empty() && a.keys.is_empty());
         a.feed(json!({"type": "item.updated", "item": msg("i2", "c")}));
         assert_eq!(a.bs.len(), 1);
@@ -1296,7 +1286,7 @@ mod tests {
     fn resume_args_name_the_engine() {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         assert_eq!(a.resume_args(), "");
-        a.ecmd("resume abc");
+        a.cmd("resume abc");
         assert_eq!(a.resume_args(), "-r codex:abc");
     }
 
@@ -1305,12 +1295,12 @@ mod tests {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         a.apply(Ev::User("hi".into()));
         a.carry = Some("User: hi".into());
-        a.ecmd("resume abc");
+        a.cmd("resume abc");
         assert!(a.bs.is_empty() && a.carry.is_none());
         // the native engine has no session of that name, so everything stays
         let mut a = App::with_engine(by_name("native", vec![]).unwrap()).unwrap();
         a.apply(Ev::User("hi".into()));
-        a.ecmd("resume no-such-session");
+        a.cmd("resume no-such-session");
         a.epump();
         assert!(matches!(&a.bs[..], [B::U(..), B::Sys(m)] if m.contains("no-such-session")));
     }
@@ -1352,9 +1342,9 @@ mod tests {
         let a = App::with_engine(by_name("codex", args).unwrap()).unwrap();
         assert_eq!(a.proj, "orchard");
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
-        a.ecmd("resume proj-thread-1");
+        a.cmd("resume proj-thread-1");
         assert_eq!(a.proj, "orchard");
-        a.ecmd("resume proj-thread-none");
+        a.cmd("resume proj-thread-none");
         assert_eq!(a.proj, "");
     }
 
@@ -1483,7 +1473,7 @@ mod tests {
     fn clear_drops_the_chat_kept_from_an_engine_switch() {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         a.carry = Some("User: hi".into());
-        a.ecmd("clear");
+        a.cmd("clear");
         assert!(a.carry.is_none());
     }
 
@@ -1517,7 +1507,7 @@ mod tests {
         let mut a = App::with_engine(by_name("codex", vec![]).unwrap()).unwrap();
         a.apply(Ev::Ask("rm -rf x".into()));
         assert!(a.ask.is_some());
-        a.ecmd("clear");
+        a.cmd("clear");
         assert!(a.ask.is_none() && a.bs.is_empty());
         a.answer('y');
         assert!(a.bs.is_empty());

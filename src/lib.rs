@@ -6,6 +6,7 @@
 mod at;
 pub mod bg;
 mod cm;
+mod cmds;
 pub mod code;
 mod engine;
 pub mod free;
@@ -476,10 +477,10 @@ pub const CMDS: [(&str, &str); 12] = [
     ("effort", "switch effort level"),
     ("context", "show context usage"),
     ("resume", "pick an older session"),
-    ("status", "version, account, model and MCP servers"),
-    ("config", "settings in effect"),
-    ("usage", "plan limits"),
-    ("stats", "your Claude Code usage over time"),
+    ("status", cmds::STATUS),
+    ("config", cmds::CONFIG),
+    ("usage", cmds::USAGE),
+    ("stats", cmds::STATS),
     ("help", "keys and commands"),
 ];
 
@@ -2463,114 +2464,14 @@ impl App {
 
     /// Runs the slash command `r`, given without the leading `/`.
     pub fn cmd(&mut self, r: &str) {
-        let (c0, a0) = r.split_once(' ').unwrap_or((r, ""));
-        if c0 == "noname" {
-            self.ns = Some(0);
-            return;
-        }
-        if c0 == "code" {
-            self.code_open();
-            return;
-        }
-        if c0 == "project" {
-            self.projcmd(a0.trim());
-            return;
-        }
-        // noname's own setting, the same with every engine
-        if c0 == "clear-folder" {
-            match sweep::set_folder(a0) {
-                Ok(f) => self.toast(format!("move folder  {f}")),
-                Err(e) => self.fail(format!("move folder not changed: {e}")),
-            }
-            return;
-        }
-        if (c0 == "model" || c0 == "effort") && a0.trim().is_empty() && self.en.is_none() {
-            if c0 == "model" {
-                self.modelpicker()
-            } else {
-                self.effortpicker()
-            }
-            return;
-        }
-        if c0 == "model" && a0.trim().is_empty() && self.en.is_some() {
-            self.allmodels();
-            return;
-        }
-        if c0 == "tasks" || c0 == "bashes" {
-            if self.tasks.is_empty() {
-                self.toast("no tasks");
-            } else {
-                self.tk = Some((self.tasks.len() - 1, false));
-            }
-            return;
-        }
-        if c0 == "default-permission" {
-            let a0 = a0.trim();
-            if a0.is_empty() {
-                self.pp = Some(defmode().unwrap_or(0));
-            } else if let Some(i) = modeidx(a0) {
-                self.setdefmode(i);
-            } else {
-                self.toast(format!("unknown mode  {a0}"));
-            }
-            return;
-        }
-        if c0 == "theme" {
-            let a0 = a0.trim();
-            let bad = pal::reload();
-            if !bad.is_empty() {
-                self.toast(format!("theme file skipped  {}", bad.join(", ")));
-            }
-            if a0.is_empty() {
-                self.tp = Some((pal::cur(), pal::cur()));
-            } else if let Some(i) = pal::find(a0) {
-                self.settheme(i);
-            } else {
-                self.toast(format!("unknown theme  {a0}"));
-            }
-            return;
-        }
-        if c0 == "background" || c0 == "bg" {
-            let a0 = a0.trim();
-            if a0.is_empty() {
-                let v = bg::avail();
-                let i = v.iter().position(|k| Some(*k) == self.bgw).unwrap_or(0);
-                self.bp = Some((i, self.bgw));
-            } else if a0 == "off" {
-                self.setbg(None);
-            } else if let Some(k) = bg::canon(a0) {
-                self.setbg(Some(k));
-            } else {
-                self.toast(format!("unknown background  {a0}"));
-            }
-            return;
-        }
-        #[cfg(feature = "voice")]
-        if c0 == "voice" {
-            self.voice(a0.trim());
-            return;
-        }
-        if c0 == "phone" {
-            self.phone(a0.trim());
-            return;
-        }
-        if c0 == "copy" {
-            self.copylast(a0.trim() == "code");
-            return;
-        }
-        if matches!(c0, "rewind" | "checkpoint") && !self.listed(c0) {
-            self.rwopen();
-            return;
-        }
-        if c0 == "export" && !self.listed(c0) {
-            self.export(a0.trim());
+        let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
+        if self.tablecmd(c, arg) {
             return;
         }
         if self.en.is_some() {
             self.ecmd(r);
             return;
         }
-        let (c, arg) = r.split_once(' ').unwrap_or((r, ""));
         match c {
             "btw" => {
                 let q = if arg.is_empty() {
@@ -2601,6 +2502,7 @@ impl App {
                 self.model = (self.model + 1) % MODELS.len();
                 self.toast(format!("model  {}", MODELS[self.model]))
             }
+            "effort" if arg.trim().is_empty() => self.effortpicker(),
             "effort" => {
                 self.eff = (self.eff + 1) % EFF.len();
                 self.toast(format!("effort  {}", EFF[self.eff]))

@@ -1561,7 +1561,7 @@ mod tests {
         let (mut a, _s) = agent(0);
         ready(&mut a);
         a.carry = Some("other chat".into());
-        a.ecmd("resume abc");
+        a.cmd("resume abc");
         assert!(!a.busy);
         assert!(a.bs.is_empty() && a.carry.is_none());
         assert_eq!(a.resume_args(), "-r acp:opencode:abc");
