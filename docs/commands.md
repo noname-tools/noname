@@ -36,7 +36,7 @@ These commands are handled by noname itself. "All" means they work the same with
 | `/voice` | Starts dictation. `enter` puts the text in the input, `esc` cancels. Until you picked a speech model, it tells you how to pick one. Not on macOS. See [extras.md](extras.md#voice). | All |
 | `/voice whisper`, `/voice parakeet` | Picks the speech model and starts dictation. The first time, noname downloads the model and whisper.cpp once. noname remembers the choice. | All |
 | `/mcp` | Lists the MCP servers. From there you can reconnect, enable or disable them. | Claude Code |
-| `/diff` | Shows all changes in this workspace. | Claude Code |
+| `/diff` | Shows all changes in this workspace. See [Changes](#changes-with-diff). | All |
 | `/rename NAME` | Names this session. | Claude Code |
 | `/status`, `/config`, `/settings`, `/usage`, `/cost`, `/stats` | Opens the settings panel on the matching tab: Status, Config, Usage or Stats. `/settings` opens Config, `/cost` opens Usage. See [usage.md](usage.md). | Claude Code |
 | `/help` | Shows noname's keys. | Claude Code |
@@ -61,6 +61,15 @@ These commands are handled by noname itself. "All" means they work the same with
 `/voice` is missing from builds made with `--no-default-features`.
 
 A command marked "Claude Code" gives the note `/NAME is not available with ENGINE` on most other engines. opencode and Antigravity pass unknown commands on to the CLI, see [Commands from other engines](#commands-from-other-engines).
+
+### Changes with /diff
+
+On Claude, Claude Code lists the changes. On the other engines, and when Claude Code's request fails, noname computes them with git:
+
+- in a git repository: everything that differs from the last commit, staged or not, plus untracked files
+- outside a repository: everything that changed since the first [file snapshot](chat.md#file-snapshots) of this chat
+
+Binary files and files over 5 MB are only named, and long diffs are cut. External diff drivers, textconv filters and pagers never run.
 
 ## Commands from Claude Code
 

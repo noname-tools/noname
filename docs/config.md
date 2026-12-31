@@ -93,6 +93,7 @@ Claude Code, Codex, opencode and Antigravity keep their sessions in their own fo
 |---|---|
 | `panic.log` | details of each crash, see [troubleshooting.md](troubleshooting.md#reporting-a-bug) |
 | `src/` | a git checkout of noname's source, used to update a build that was made from source with `cargo`. Release builds download the new binary instead. |
+| `snapshots/` | [file snapshots](chat.md#file-snapshots) for rewinding, one git repository per working folder, readable only by you. Snapshots older than 7 days are removed. |
 
 During an update you may also see `update.lock` and a `dl-<number>` folder next to `src/`. noname removes them when it is done. An `update.lock` left by a noname that was closed during an update is ignored. Everything in the cache folder can be deleted.
 
