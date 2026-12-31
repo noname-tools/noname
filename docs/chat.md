@@ -198,7 +198,7 @@ Long tool output is cut short, with a hint like `+40 lines · ctrl+o`. Press `ct
 
 Three or more commands in a row show as one line, like `Ran 12 commands`. When the same error comes up several times in a row, it shows once with a count, like `x15`. `ctrl+o` shows every call.
 
-**Search.** `ctrl+f` opens a search bar. Type to search. Case does not matter. `enter` or `up` goes to the previous match, `down` or `shift+enter` to the next. `ctrl+u` clears the search, `esc` closes it.
+**Search.** `ctrl+f` opens a search bar. Type to search. A search wider than the bar shows its end after `…`, next to the hit count. Case does not matter. `enter` or `up` goes to the previous match, `down` or `shift+enter` to the next. `ctrl+u` clears the search, `esc` closes it.
 
 ## Links and copying
 

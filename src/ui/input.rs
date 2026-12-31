@@ -2,6 +2,7 @@
 
 use super::geo::Geo;
 use crate::*;
+use unicode_width::UnicodeWidthStr;
 
 /// The input wrapped to the window, and the cursor as (column, line) in it.
 pub(super) type Wrapped = (Vec<String>, (usize, usize));
@@ -9,11 +10,7 @@ pub(super) type Wrapped = (Vec<String>, (usize, usize));
 /// Wraps what is typed, or the search text while a search is open, to `iw` columns.
 pub(super) fn wrapped(a: &App, iw: usize) -> Wrapped {
     match &a.fs {
-        Some((q, _)) => (
-            vec![q.clone()],
-            // the bar cuts a longer search at its edge, the cursor stays there too
-            (unicode_width::UnicodeWidthStr::width(q.as_str()).min(iw), 0),
-        ),
+        Some((q, _)) => (vec![q.clone()], (0, 0)),
         None => inwrap(&a.inp, a.cur, iw),
     }
 }
@@ -45,13 +42,16 @@ pub(super) fn draw_rule(f: &mut Frame, a: &App, g: &Geo) {
 /// Draws the input or the search bar and places the cursor.
 pub(super) fn draw_input(f: &mut Frame, a: &App, g: &Geo, (il, (cx, cy)): &Wrapped) {
     let sk = cy.saturating_sub(g.ih - 1);
-    let ls = match &a.fs {
-        Some((q, _)) => vec![find_bar(a, q, g.w)],
-        None => input_lines(a, g, il, sk),
+    let (ls, cx) = match &a.fs {
+        Some((q, _)) => {
+            let (bar, cx) = find_bar(a, q, g.w);
+            (vec![bar], cx)
+        }
+        None => (input_lines(a, g, il, sk), *cx),
     };
     f.render_widget(Paragraph::new(ls), g.col(g.iy, g.ih as u16));
     a.ig.set((g.iy, g.ih as u16, g.w - 2));
-    setcur(f, a, g.x0 + 2 + *cx as u16, g.iy + (cy - sk) as u16);
+    setcur(f, a, g.x0 + 2 + cx as u16, g.iy + (cy - sk) as u16);
 }
 
 /// The visible lines of the input `il`, of which the first `sk` are scrolled out.
@@ -158,29 +158,38 @@ fn hint(a: &App, j: usize, sk: usize, ih: usize, n: usize) -> Vec<Span<'static>>
     v
 }
 
-/// The bar that replaces the input during a search for `q`.
-fn find_bar(a: &App, q: &str, w: usize) -> Line<'static> {
+/// The bar that replaces the input during a search for `q`, and the column of the cursor in it
+/// behind the sign. A search wider than the bar shows its end, where one types.
+fn find_bar(a: &App, q: &str, w: usize) -> (Line<'static>, usize) {
     let hits = a.fhits();
     let n = hits.len();
-    let r = if q.is_empty() {
-        "type to search  ·  esc close".to_string()
+    let (count, mut keys) = if q.is_empty() {
+        (String::new(), "type to search  ·  esc close")
     } else if n == 0 {
-        "no match  ·  esc close".to_string()
+        ("no match".to_string(), "  ·  esc close")
     } else {
-        format!(
-            "{}/{n}  ·  enter older  ·  shift+enter newer  ·  esc close ",
-            a.fsel(&hits) + 1
+        (
+            format!("{}/{n}", a.fsel(&hits) + 1),
+            "  ·  enter older  ·  shift+enter newer  ·  esc close ",
         )
     };
-    lr(
+    let room = w.saturating_sub(count.width() + 3);
+    let mut shown = q.to_string();
+    if tail(q, room).len() < q.len() {
+        shown = format!("…{}", tail(q, room.saturating_sub(1)));
+        keys = "";
+    }
+    let cx = shown.width();
+    let line = lr(
         vec![
             Span::styled("/", st(LI()).bold()),
             pad(1),
-            Span::styled(q.to_string(), st(WH())),
+            Span::styled(shown, st(WH())),
         ],
-        vec![Span::styled(r, st(FA()))],
+        vec![Span::styled(count + keys, st(FA()))],
         w,
-    )
+    );
+    (line, cx)
 }
 
 #[cfg(test)]
@@ -198,6 +207,81 @@ mod tests {
             let v = sent(&a, 40).unwrap_or_default();
             assert!(sw(&v) <= 36, "{t}: {}", sw(&v));
         }
+    }
+
+    /// Draws `a` searching for `q` and returns the row of the bar, and the part of it that is
+    /// left of the cursor.
+    fn bar_row(a: &mut App, q: &str, w: u16) -> (String, String) {
+        a.fs = Some((q.into(), (usize::MAX, 0)));
+        let mut v = V1 {
+            db: [0.0; 3],
+            lt: 0,
+            sf: 0.0,
+            bg: None,
+            sh: Sheet::default(),
+        };
+        let mut t = Terminal::new(TestBackend::new(w, 24)).expect("the test backend cannot fail");
+        for _ in 0..2 {
+            t.draw(|f| v.draw(f, a))
+                .expect("the test backend cannot fail");
+        }
+        let (x, y) = a.cp.get().expect("the cursor shows");
+        let b = t.backend().buffer();
+        let read = |to: u16| {
+            let mut s = String::new();
+            let mut skip = 0;
+            for x in 0..to {
+                let c = b[(x, y)].symbol();
+                if skip == 0 {
+                    s += c;
+                    skip = c.width();
+                }
+                skip = skip.saturating_sub(1);
+            }
+            s
+        };
+        (read(w), read(x))
+    }
+
+    #[test]
+    fn a_wide_search_shows_its_end_and_that_nothing_matches() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let q = format!("始{}{family}末尾", "界".repeat(60));
+        for w in [24, 25, 80, 81] {
+            let (row, left) = bar_row(&mut App::new(), &q, w);
+            assert!(left.trim_start().starts_with("/ …"), "{w}: {row:?}");
+            assert!(left.ends_with(&format!("{family}末尾")), "{w}: {row:?}");
+            assert!(
+                row.contains("no match") && !row.contains('始'),
+                "{w}: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wide_search_keeps_the_hit_count_in_view() {
+        let q = format!("{}END", "a".repeat(67));
+        let mut a = App::new();
+        a.bs = vec![B::T(q.clone())];
+        let (row, left) = bar_row(&mut a, &q, 80);
+        assert!(left.ends_with("END") && left.contains("/ …a"), "{row:?}");
+        assert!(row.trim_end().ends_with(" 1/1"), "{row:?}");
+    }
+
+    #[test]
+    fn a_search_that_fits_looks_as_before() {
+        let (row, left) = bar_row(&mut App::new(), "abc", 80);
+        assert!(left.ends_with("/ abc"), "{row:?}");
+        assert!(
+            row.trim_end().ends_with("no match  ·  esc close"),
+            "{row:?}"
+        );
+        let q = "a".repeat(80 - 6 - 3 - "no match".len());
+        let (row, left) = bar_row(&mut App::new(), &q, 80);
+        assert!(left.ends_with(&format!("/ {q}")), "{row:?}");
+        assert!(row.contains("no match") && !row.contains('…'), "{row:?}");
+        let (row, _) = bar_row(&mut App::new(), &format!("{q}a"), 80);
+        assert!(row.contains('…') && row.contains("no match"), "{row:?}");
     }
 
     #[test]
