@@ -13,8 +13,13 @@ pub(crate) struct Scratch(PathBuf);
 impl Scratch {
     /// Makes a new empty folder; `tag` only helps a human tell leftovers apart.
     pub(crate) fn new(tag: &str) -> Self {
+        Self::under(&std::env::temp_dir(), tag)
+    }
+
+    /// Like [`Scratch::new`], inside the folder `base`.
+    pub(crate) fn under(base: &Path, tag: &str) -> Self {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("nn-{tag}-{}-{n}", std::process::id()));
+        let p = base.join(format!("nn-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&p)
             .unwrap_or_else(|e| panic!("cannot create scratch dir {}: {e}", p.display()));
         Self(p)
