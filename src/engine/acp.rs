@@ -206,6 +206,13 @@ impl Acp {
         }
     }
 
+    /// The agent `name`, started with the command line `cmd`.
+    pub(crate) fn with_command(name: &str, cmd: Vec<String>) -> Self {
+        let mut a = Acp::new(name, vec![]);
+        a.cmd = cmd;
+        a
+    }
+
     fn start(&mut self) -> Result<(), String> {
         let Some(bin) = self.cmd.first() else {
             return Err("the engine needs an agent name or a command".into());
@@ -267,6 +274,34 @@ impl Acp {
         self.initialized = false;
         self.call(Want::Init, "initialize", handshake());
         Ok(())
+    }
+
+    /// Whether the agent's process runs.
+    pub(crate) fn running(&self) -> bool {
+        self.out.is_some()
+    }
+
+    /// Whether the agent answered `initialize` since it was last started.
+    pub(crate) fn initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// The messages of the agent that came in and were not read yet.
+    pub(crate) fn drain(&mut self) -> Vec<Value> {
+        self.rx
+            .as_ref()
+            .map(|r| r.try_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// The events that came up without a message of the agent.
+    pub(crate) fn notes(&mut self) -> Vec<Ev> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// Whether a message is being answered.
+    pub(crate) fn prompting(&self) -> bool {
+        self.prompt.is_some()
     }
 
     /// The model the session runs on, else the picked one.
