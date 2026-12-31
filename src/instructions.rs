@@ -86,14 +86,8 @@ pub(crate) fn docs(engine: &str, at: &Places) -> Option<Vec<Doc>> {
         // only one file, from the working folder alone
         "native" => project_docs(std::iter::once(at.cwd.as_path()), &NATIVE, 0),
         "codex" => {
-            let mut v = vec![global(&[
-                at.codex.join("AGENTS.md"),
-                at.codex.join("AGENTS.override.md"),
-            ])];
-            let over = at.codex.join("AGENTS.override.md");
-            if over.is_file() {
-                v[0] = doc(over, ALL);
-            }
+            let user = first(&at.codex, &["AGENTS.override.md", "AGENTS.md"]);
+            let mut v = vec![doc(user.unwrap_or_else(|| at.codex.join("AGENTS.md")), ALL)];
             let dirs = at.project();
             v.extend(project_docs(
                 dirs.into_iter(),
